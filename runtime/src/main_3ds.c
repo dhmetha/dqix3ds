@@ -130,7 +130,7 @@ void platform_log(int level, const char *cat, const char *msg) {
 
 static void draw_text(u16 *fb, int x, int y, const char *text, u16 color) {
     const ConsoleFont *font = &consoleGetDefault()->font;
-    for (; *text; text++, x += 8) {
+    for (; *text && x <= 400 - 8; text++, x += 8) {   /* (cut at the screen's edge) */
         unsigned c = (unsigned char)*text;
         if (c < font->asciiOffset || c >= font->asciiOffset + font->numChars) c = '?';
         const u8 *glyph = font->gfx + 8 * (c - font->asciiOffset);
@@ -173,6 +173,87 @@ void platform_pictures(int top_engine) {
     pictures_ready = true;
 }
 
+/* Smoothness: the time between two pictures put on the screens (present()), in 0.25 ms steps,
+ * for the "1 % low" (the slowest 1 % of the pictures shown): the average hides the jolts. */
+#define SM_BUCKETS 1024   /* up to 256 ms; the last one holds the longer ones */
+typedef struct {
+    u32 n[SM_BUCKETS];
+    u32 count, hitches;   /* hitches: more than 50 ms */
+    u64 sum, worst;
+} Smooth;
+static Smooth sm_window, sm_session;
+static u64 last_present;
+
+static void smooth_add(Smooth *s, u64 ticks) {
+    u64 b = ticks * 4000 / (u64)TICKS_PER_SECOND;
+    s->n[b < SM_BUCKETS ? b : SM_BUCKETS - 1]++;
+    s->count++;
+    s->sum += ticks;
+    if (ticks > s->worst) s->worst = ticks;
+    if (ticks > (u64)(TICKS_PER_SECOND / 20)) s->hitches++;
+}
+
+static double ticks_ms(u64 t) { return (double)t * 1000.0 / TICKS_PER_SECOND; }
+
+/* The average length (ms) of the slowest 1 % of the intervals. */
+static double smooth_low(const Smooth *s) {
+    u32 want = (s->count + 99) / 100, got = 0;
+    double total = 0;
+    for (int b = SM_BUCKETS - 1; b >= 0 && got < want; b--) {
+        u32 take = s->n[b] < want - got ? s->n[b] : want - got;
+        double ms = b == SM_BUCKETS - 1 ? ticks_ms(s->worst) : (b + 0.5) * 0.25;
+        total += take * ms;
+        got += take;
+    }
+    return got ? total / got : 0;
+}
+
+static void smooth_text(const Smooth *s, char *out, size_t size) {
+    if (!s->count) {
+        snprintf(out, size, "aucune image affichée");
+        return;
+    }
+    double mean = ticks_ms(s->sum) / s->count, low = smooth_low(s);
+    snprintf(out, size, "%.1f ms entre deux images affichées (%.1f img/s), 1 %% les plus lentes %.1f ms (%.1f img/s), "
+             "pire %.1f ms, %lu à-coups de plus de 50 ms sur %lu images",
+             mean, mean > 0 ? 1000.0 / mean : 0, low, low > 0 ? 1000.0 / low : 0, ticks_ms(s->worst),
+             (unsigned long)s->hitches, (unsigned long)s->count);
+}
+
+void platform_smoothness(char *out, size_t size) { smooth_text(&sm_session, out, size); }
+
+/* A DS frame that took long (over 80 ms of the console's time) is logged with what took the
+ * time during it; at most one a second. */
+static u64 jolt_last, jolt_prev[HT_COUNT], jolt_present, jolt_present_prev, jolt_logged;
+static u32 jolt_misses_prev;
+
+static void jolt_check(u64 now) {
+    u64 frame = jolt_last ? now - jolt_last : 0;
+    jolt_last = now;
+    u64 d[HT_COUNT];
+    for (int i = 0; i < HT_COUNT; i++) {
+        d[i] = g_total_ticks[i] - jolt_prev[i];
+        jolt_prev[i] = g_total_ticks[i];
+    }
+    u64 present_d = jolt_present - jolt_present_prev;
+    jolt_present_prev = jolt_present;
+    u32 misses = g_cart_misses - jolt_misses_prev;
+    jolt_misses_prev = g_cart_misses;
+    u32 seq = g_frame_seq;
+    g_frame_seq = seq + 1;   /* the sampler's next samples go to the next frame */
+    if (frame < (u64)(TICKS_PER_SECOND / 12.5) || frame > (u64)(2 * TICKS_PER_SECOND) || !video_on || show_log) return;
+    if (jolt_logged && g_frame < jolt_logged + 60) return;
+    jolt_logged = g_frame;
+    char top[400];
+    sampler_frame_top(seq, top, sizeof top);
+    u64 known = d[HT_CART] + d[HT_WAIT_2D] + d[HT_INTERP] + present_d;
+    LOGI("à-coup", "image %llu : %.0f ms (ROM lue sur la carte %.0f ms, %lu morceaux ; attente de la 2D %.0f ms ; "
+         "interpréteur %.0f ms ; affichage %.0f ms ; reste, le jeu et sa 3D : %.0f ms)%s%s",
+         (unsigned long long)g_frame, ticks_ms(frame), ticks_ms(d[HT_CART]), (unsigned long)misses,
+         ticks_ms(d[HT_WAIT_2D]), ticks_ms(d[HT_INTERP]), ticks_ms(present_d), ticks_ms(frame > known ? frame - known : 0),
+         top[0] ? " ; échantillons : " : "", top);
+}
+
 static void present(void) {
     u16 w, h;
     u16 *top_fb = (u16 *)gfxGetFramebuffer(GFX_TOP, GFX_LEFT, &w, &h);
@@ -213,6 +294,13 @@ static void present(void) {
     }
     gfxFlushBuffers();
     gfxSwapBuffers();
+    u64 t = svcGetSystemTick();
+    /* (a pause longer than 2 s: the HOME menu or the end screen, not the game) */
+    if (last_present && video_on && !show_log && t - last_present < (u64)(2 * TICKS_PER_SECOND)) {
+        smooth_add(&sm_window, t - last_present);
+        smooth_add(&sm_session, t - last_present);
+    }
+    last_present = t;
 }
 
 static void refresh_screens(void) {
@@ -264,6 +352,7 @@ void platform_exit(int code) {
 void platform_vblank(void) {
     u64 now = svcGetSystemTick();
     stat_busy += now - run_start;
+    jolt_check(now);
 
     if (!aptMainLoop()) {   /* closed from the HOME menu: no time for the end screen */
         closing = true;
@@ -334,15 +423,25 @@ void platform_vblank(void) {
         double fps = elapsed > 0 ? stat_frames / elapsed : 0;
         double load = 100.0 * (double)stat_busy / TICKS_PER_SECOND / (stat_frames / 59.8261);
         double shown = elapsed > 0 ? stat_shown / elapsed : 0;
-        snprintf(status_text, sizeof status_text, "%4.1f images/s (%.0f affichees)  charge %3.0f %%", fps, shown, load);
-        if (g_frame % 600 == 0) LOGI("vitesse", "%.1f images/s (%.0f affichées), charge %.0f %%", fps, shown, load);
+        double low = smooth_low(&sm_window);
+        /* the game's speed (100 % = the DS's 59.8 frames per second), then what reaches the
+         * screens: pictures per second, and the slowest 1 % of them */
+        snprintf(status_text, sizeof status_text, "jeu %3.0f%%  ecran %2.0f img/s  1%% bas %2.0f  chg %3.0f%%",
+                 fps * 100.0 / 59.8261, shown, low > 0 ? 1000.0 / low : 0, load);
+        if (g_frame % 600 == 0) {
+            LOGI("vitesse", "%.1f images/s (%.0f affichées), charge %.0f %%", fps, shown, load);
+            char text[200];
+            smooth_text(&sm_window, text, sizeof text);
+            LOGI("fluidité", "%s", text);
+            memset(&sm_window, 0, sizeof sm_window);
+        }
         stat_frames = 0;
         stat_shown = 0;
         stat_busy = 0;
         stat_start = now;
     }
 
-    bool drawn = !g_gpu2d_skip;
+    bool drawn = gpu2d_shown_drawn();
     if (drawn) {
         if (!video_on) full_clears = 2;
         video_on = true;
@@ -351,8 +450,10 @@ void platform_vblank(void) {
         u64 spent = svcGetSystemTick() - before;
         stat_busy += spent;   /* drawing the screens counts in the load */
         g_prof_ticks[PROF_PRESENT] += spent;
+        jolt_present += spent;
         stat_shown++;
     }
+    gpu2d_after_present();
 
     /* On time, wait for the console's VBlank (the next frame starts in step with the screen).
      * Late, go on at once without drawing the next frame (never two in a row), to catch up, if
@@ -368,7 +469,7 @@ void platform_vblank(void) {
         g_gpu2d_skip = false;
     } else {
         if (now > deadline + 4 * (u64)FRAME_TICKS) deadline = now;
-        g_gpu2d_skip = drawn && gpu2d_skip_helps();
+        g_gpu2d_skip = gpu2d_may_skip();
     }
     run_start = svcGetSystemTick();
 }

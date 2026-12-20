@@ -48,6 +48,8 @@ typedef struct GxList {
     u8 *pal_slot[6];     /* and of the six texture palette slots (16 KiB) */
     u32 tex_gen;         /* changes when texture or palette memory may have changed */
     int state;           /* render3d.c's bookkeeping */
+    u8 *saved_tex[4];    /* render3d.c: copies of slots the game took back before the list was drawn */
+    u8 *saved_pal[6];
 } GxList;
 
 /* What render3d.c keeps per pixel besides colour and depth, for the outlines and the fog. */

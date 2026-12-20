@@ -10,5 +10,10 @@ void sampler_start(const char *path, const volatile unsigned long long *frame_co
 #include <stdio.h>
 void sampler_console_start(void);
 void sampler_report(FILE *f);
+/* The three keys sampled most often in frame `seq` of g_frame_seq (main_3ds.c counts the
+ * frames), with their share: "name 40 %, ...", empty without samples. */
+#include <stdint.h>
+extern volatile uint32_t g_frame_seq;
+void sampler_frame_top(uint32_t seq, char *out, size_t size);
 
 #endif

@@ -247,6 +247,10 @@ void live_file(const char *name) {
     if (live_state == LIVE_CONNECTED) queue_file(name);
 }
 
+void live_whole(const char *name, const void *data, size_t size) {
+    if (live_state == LIVE_CONNECTED) queue_record('F', name, data, size, NULL);
+}
+
 /* The whole session folder, when the link starts. */
 static void queue_snapshot(void) {
     const char *dir = diag_session_dir();
@@ -502,21 +506,27 @@ static bool pilot_install(int s, u32 size, const char *sha_hex) {
     u32 off = 0, tenth = 0;
     bool link_ok = true;
     while (off < size) {
-        u32 want = size - off < sizeof net_buf ? size - off : (u32)sizeof net_buf, n;
-        if (in_len) {
-            n = in_len < want ? (u32)in_len : want;
-            memcpy(net_buf, in_buf, n);
-            memmove(in_buf, in_buf + n, in_len - n);
-            in_len -= n;
-        } else {
-            ssize_t k = recv(s, net_buf, want, 0);
+        /* a whole buffer at a time (the last one excepted): AM refuses some writes of odd sizes
+         * at odd offsets (E0E083F2), such as the few bytes that came with the request */
+        u32 want = size - off < sizeof net_buf ? size - off : (u32)sizeof net_buf, n = 0;
+        while (n < want) {
+            if (in_len) {
+                u32 k = in_len < want - n ? (u32)in_len : want - n;
+                memcpy(net_buf + n, in_buf, k);
+                memmove(in_buf, in_buf + k, in_len - k);
+                in_len -= k;
+                n += k;
+                continue;
+            }
+            ssize_t k = recv(s, net_buf + n, want - n, 0);
             if (k <= 0) {
                 drop_errno = errno;
                 link_ok = false;
                 break;
             }
-            n = (u32)k;
+            n += (u32)k;
         }
+        if (!link_ok) break;
         sha256_update(&c, net_buf, n);
         if (writing) {
             u32 written = 0;

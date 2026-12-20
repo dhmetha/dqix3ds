@@ -25,10 +25,14 @@ typedef struct {
 static Piece pieces[PIECES];
 static u32 clock_;
 static u64 file_reads, piece_hits;
+u32 g_cart_misses;
 
 bool cart_open(const char *path) {
     rom = fopen(path, "rb");
     if (!rom) return false;
+    /* no stdio buffer: a 64 KiB piece is then one read from the card, instead of 64 reads of
+     * 1 KiB (10 ms a piece on the console) */
+    setvbuf(rom, NULL, _IONBF, 0);
     fseek(rom, 0, SEEK_END);
     rom_size = (u32)ftell(rom);
     fseek(rom, 0, SEEK_SET);
@@ -66,8 +70,11 @@ static const u8 *piece(u32 base) {
     }
     u32 n = rom_size - base < PIECE ? rom_size - base : PIECE;
     slot->base = ~0u;
+    u64 t0 = host_ticks();
     fseek(rom, (long)base, SEEK_SET);
     if (fread(slot->data, 1, n, rom) != n) fatal("lecture de la ROM impossible à %08X", base);
+    g_total_ticks[HT_CART] += host_ticks() - t0;
+    g_cart_misses++;
     file_reads++;
     slot->base = base;
     slot->used = ++clock_;

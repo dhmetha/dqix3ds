@@ -57,6 +57,8 @@ static C3D_TexEnv env_color, env_tex, env_decal;
 
 /* statistics, for the report */
 static u64 frames, polys_drawn, batches, uploads, upload_bytes, evictions, wait_ticks, wait_max;
+static u64 tex_no_slot, tex_init_failed;
+static bool rgba8_broken;   /* found by the test: translucent textures then go as RGBA5551 */
 static float cmdbuf_peak;
 
 /* ---------------------------------------------------------------------------------------------
@@ -126,7 +128,7 @@ static void tex_trim(void) {
 
 static C3D_Tex *texture(const GxList *l, u32 tex, u32 pal, u32 w, u32 h) {
     u32 fmt = (tex >> 26) & 7;
-    u32 key = (tex & 0x3FF0FFFFu) | 1u;   /* address, size, format, colour 0 (never 0) */
+    u32 key = tex & 0x3FF0FFFFu;   /* address, size, format, colour 0 */
     if (fmt == 7) pal = 0;
     u32 hash = (key * 2654435761u ^ pal * 40503u) % GTEX_N;
     GTex *slot = NULL;
@@ -138,11 +140,20 @@ static C3D_Tex *texture(const GxList *l, u32 tex, u32 pal, u32 w, u32 h) {
         }
         if (!slot && (!e->used || e->last + 1 < frames)) slot = e;   /* free, or not used lately */
     }
-    if (!slot) return NULL;   /* (drawn without its texture this time) */
+    if (!slot) {   /* (drawn without its texture this time) */
+        if (tex_no_slot++ < 3) LOGW("3d", "texture %08lX sans place dans le cache : dessinée sans", (unsigned long)tex);
+        return NULL;
+    }
     bool fresh = !(slot->used && slot->key == key && slot->pal == pal);
     if (fresh) {
         if (slot->used) tex_free(slot);
-        if (!C3D_TexInit(&slot->tex, (u16)w, (u16)h, fmt == 1 || fmt == 6 ? GPU_RGBA8 : GPU_RGBA5551)) return NULL;
+        bool rgba8 = (fmt == 1 || fmt == 6) && !rgba8_broken;
+        if (!C3D_TexInit(&slot->tex, (u16)w, (u16)h, rgba8 ? GPU_RGBA8 : GPU_RGBA5551)) {
+            if (tex_init_failed++ < 3)
+                LOGW("3d", "texture %08lX (%lux%lu) refusée par citro3d, mémoire linéaire libre %lu Kio : dessinée sans",
+                     (unsigned long)tex, (unsigned long)w, (unsigned long)h, (unsigned long)(linearSpaceFree() >> 10));
+            return NULL;
+        }
         C3D_TexSetFilter(&slot->tex, GPU_NEAREST, GPU_NEAREST);
         slot->used = true;
         slot->key = key;
@@ -387,27 +398,17 @@ static void set_blend(bool blend) {
 
 /* The test: an 8x8 texture, red rows on top and green ones below, on a square over the top-left
  * quarter of the DS picture, at depth 0.5, with stencil 0x85. */
-static bool self_test(void) {
-    static u32 img[64];
-    for (int i = 0; i < 64; i++) img[i] = i < 32 ? 0x1F00003Fu : 0x1F003F00u;
-    C3D_Tex t;
-    if (!C3D_TexInit(&t, 8, 8, GPU_RGBA5551)) return false;
-    C3D_TexSetFilter(&t, GPU_NEAREST, GPU_NEAREST);
-    C3D_TexSetWrap(&t, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
-    tex_flip = false;
-    tex_store(&t, img, 8, 8, false);
-
-    if (!begin()) {
-        C3D_TexDelete(&t);
-        return false;
-    }
+/* The test's square: the texture t over the top-left quarter of the DS picture (rows 0-95,
+ * columns 0-127), read back with its depth. */
+static bool draw_test_quad(C3D_Tex *t) {
+    if (!begin()) return false;
     C3D_RenderTargetClear(target, C3D_CLEAR_ALL, 0, 0xFFFFFFFFu);
     C3D_FrameDrawOn(target);
     C3D_DepthMap(true, -1.0f, 0.0f);
     set_blend(false);
     State s;
     memset(&s, 0, sizeof s);
-    s.tex = &t;
+    s.tex = t;
     s.wrap = GPU_TEXTURE_WRAP_S(GPU_CLAMP_TO_EDGE) | GPU_TEXTURE_WRAP_T(GPU_CLAMP_TO_EDGE);
     s.env = ENV_TEX;
     s.ref = 0x85;
@@ -430,7 +431,21 @@ static bool self_test(void) {
     ni = 6;
     draw(&s, PASS_OPAQUE, 0, 6);
     finish(true);
+    return true;
+}
+
+static bool self_test(void) {
+    static u32 img[64];
+    for (int i = 0; i < 64; i++) img[i] = i < 32 ? 0x1F00003Fu : 0x1F003F00u;
+    C3D_Tex t;
+    if (!C3D_TexInit(&t, 8, 8, GPU_RGBA5551)) return false;
+    C3D_TexSetFilter(&t, GPU_NEAREST, GPU_NEAREST);
+    C3D_TexSetWrap(&t, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
+    tex_flip = false;
+    tex_store(&t, img, 8, 8, false);
+    bool drawn = draw_test_quad(&t);
     C3D_TexDelete(&t);
+    if (!drawn) return false;
 
     /* where the square came out: top-left (DS rows 0-95) or bottom-left */
     u32 top = rb_color[10 * W + 10], bottom = rb_color[(H - 1 - 10) * W + 10];
@@ -455,6 +470,25 @@ static bool self_test(void) {
     LOGI("3d", "test de la puce graphique %s : image %s, textures %s, profondeur %08lX (fond %08lX), couleurs %08lX %08lX",
          ok ? "réussi" : "raté", rows_flip ? "à l'envers" : "à l'endroit", tex_flip ? "à l'envers" : "à l'endroit",
          (unsigned long)ds, (unsigned long)ds_clear, (unsigned long)near, (unsigned long)far);
+    if (ok) {
+        /* the translucent formats (A3I5, A5I3) go as RGBA8: the same square with such a texture */
+        C3D_Tex t8;
+        bool good = false;
+        u32 n8 = 0, f8 = 0;
+        if (C3D_TexInit(&t8, 8, 8, GPU_RGBA8)) {
+            C3D_TexSetFilter(&t8, GPU_NEAREST, GPU_NEAREST);
+            tex_store(&t8, img, 8, 8, true);
+            if (draw_test_quad(&t8)) {
+                n8 = rb_color[row10 * W + 10];
+                f8 = rb_color[row80 * W + 10];
+                good = (n8 >> 24) > 0xC0 && ((n8 >> 16) & 0xFF) < 0x40 && (f8 >> 24) < 0x40 && ((f8 >> 16) & 0xFF) > 0xC0;
+            }
+            C3D_TexDelete(&t8);
+        }
+        rgba8_broken = !good;
+        LOGI("3d", "textures RGBA8 %s (couleurs %08lX %08lX)", good ? "justes" : "fausses : envoyées en RGBA5551",
+             (unsigned long)n8, (unsigned long)f8);
+    }
     return ok;
 }
 
@@ -567,9 +601,10 @@ void pica3d_describe(char *out, size_t size) {
     }
     double wait = frames ? (double)wait_ticks * 1000.0 / SYSCLOCK_ARM11 / (double)frames : 0;
     snprintf(out, size, "puce graphique : %llu images, %llu polygones, %llu lots ; attente du dessin %.2f ms par image "
-             "(pire %.2f ms) ; textures : %llu envois (%llu Kio), %llu retirées, %lu Kio gardés ; commandes %.0f %% au plus",
+             "(pire %.2f ms) ; textures : %llu envois (%llu Kio), %llu retirées, %lu Kio gardés, %llu sans place, "
+             "%llu refusées ; commandes %.0f %% au plus",
              (unsigned long long)frames, (unsigned long long)polys_drawn, (unsigned long long)batches, wait,
              (double)wait_max * 1000.0 / SYSCLOCK_ARM11, (unsigned long long)uploads,
              (unsigned long long)(upload_bytes >> 10), (unsigned long long)evictions, (unsigned long)(gtex_bytes >> 10),
-             (double)cmdbuf_peak * 100.0);
+             (unsigned long long)tex_no_slot, (unsigned long long)tex_init_failed, (double)cmdbuf_peak * 100.0);
 }

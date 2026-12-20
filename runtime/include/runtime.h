@@ -4,6 +4,7 @@
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdio.h>
 
 #include "recomp.h"
 
@@ -12,7 +13,8 @@ enum { LOG_ERROR, LOG_WARN, LOG_INFO, LOG_DEBUG, LOG_TRACE };
 extern int g_log_level;
 void log_open(const char *path);
 const char *log_level_name(int level);
-void log_flush(void);
+void log_flush(void);        /* now (end of the run, captures) */
+void log_flush_soon(void);   /* soon, without waiting for the card */
 void log_msg(int level, const char *cat, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
 _Noreturn void fatal(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 #define LOGE(cat, ...) log_msg(LOG_ERROR, cat, __VA_ARGS__)
@@ -97,7 +99,11 @@ const u16 *io_regs16(u32 off);   /* where the registers from that offset are sto
 extern u16 g_screen[2][192 * 256];
 void gpu2d_init(void);                   /* the drawing thread, on the New 3DS */
 void gpu2d_line(int line);               /* HBlank of a visible line: drawn now or by the thread */
-void gpu2d_vblank(void);                 /* VBlank: waits for the thread to finish the frame */
+void gpu2d_vblank(void);                 /* VBlank: copies what the frame is drawn from (New 3DS) */
+void gpu2d_after_present(void);          /* the screens are updated: the thread draws the next frame */
+bool gpu2d_shown_drawn(void);            /* the frame the screens get at this VBlank was drawn */
+bool gpu2d_may_skip(void);               /* the next frame may go undrawn */
+void gpu2d_copy_stats(double *ms, double *kib);   /* the copy at each VBlank: time, size */
 bool gpu2d_async(void);                  /* lines drawn by the thread */
 bool gpu2d_skip_helps(void);             /* not drawing a frame would let the game catch up */
 u64 gpu2d_take_worker_ticks(void);       /* the thread's drawing time since the last call */
@@ -118,6 +124,9 @@ u32 gpu3d_gxstat(void);                  /* GXSTAT (0x04000600) */
 void gpu3d_gxstat_write(u32 value);      /* bit 15: clears the matrix stack error */
 u32 gpu3d_ram_count(void);               /* RAM_COUNT (0x04000604): polygons and vertices of the frame */
 void gpu3d_vram_changed(void);           /* VRAMCNT changed: textures may have changed */
+/* VRAMCNT of bank `bank` (0-6: A-G) is about to change: a 3D list not drawn yet keeps a copy of
+ * the texture or palette slots it has in that bank, before the game writes new ones there. */
+void render3d_vram_changing(int bank);
 u16 gpu3d_clear_color(void);             /* colour of the empty 3D picture, bit 15 = opaque */
 void gpu3d_describe(char *out, size_t size);   /* commands seen, by name, for the report */
 
@@ -202,6 +211,13 @@ void diag_flush(void);               /* writes out what the session files hold i
  * the end of a session file, or a file of the session written whole. */
 void live_append(const char *name, const void *data, size_t size);
 void live_file(const char *name);
+void live_whole(const char *name, const void *data, size_t size);   /* a whole file, from memory */
+/* Session files (diag.c, log.c): on the console, the game's thread never waits for the SD card;
+ * what it writes is kept in memory and written by a thread of its own. At once on PC. */
+void session_write(FILE *f, const void *data, size_t size);
+void session_flush(FILE *f);   /* soon on the console, at once on PC */
+void session_sync(void);       /* everything waiting, now */
+void session_forget(FILE *f);  /* before fclose(f) */
 bool diag_is_session_name(const char *name);   /* the name of a session folder */
 
 /* Local time <-> seconds since 1970 (no time zone: the DS clock has none). */
@@ -239,6 +255,11 @@ extern volatile u8 g_core2_2d, g_core2_3d;
 #define PROF_PHASE(id) void (*const prof_saved_)(void) = g_prof_fn; g_prof_fn = (void (*)(void))(uintptr_t)(id)
 #define PROF_END() (g_prof_fn = prof_saved_)
 extern u64 g_prof_ticks[PROF_COUNT];
+/* Host time since the start, never reset, for the jolts (main_3ds.c: a picture that came late
+ * is explained by the parts that took long during it). */
+enum { HT_CART, HT_WAIT_2D, HT_INTERP, HT_COUNT };
+extern u64 g_total_ticks[HT_COUNT];
+extern u32 g_cart_misses;   /* pieces of the ROM read from the card */
 extern u64 g_halted_cycles;
 extern char g_prof_summary[96];
 

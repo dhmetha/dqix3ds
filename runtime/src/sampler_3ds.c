@@ -23,6 +23,14 @@ typedef struct {
 
 static Slot slots[SLOTS];
 static volatile u32 total, lost;
+
+/* The last 2 seconds of samples, each with the number of the frame it fell in (g_frame_seq),
+ * so that a frame that took long can be explained (sampler_frame_top). */
+#define RING 4096
+static u32 ring_key[RING];
+static u16 ring_seq[RING];
+static volatile u32 ring_pos;
+volatile u32 g_frame_seq;
 static u32 core2[C2_COUNT];
 static Thread thread;
 
@@ -34,6 +42,10 @@ static void sampler_main(void *arg) {
         if (a == C2_IDLE) a = g_core2_3d;
         if (a < C2_COUNT) core2[a]++;
         u32 k = (u32)(uintptr_t)g_prof_fn;
+        u32 rp = ring_pos;
+        ring_key[rp & (RING - 1)] = k;
+        ring_seq[rp & (RING - 1)] = (u16)g_frame_seq;
+        __atomic_store_n(&ring_pos, rp + 1, __ATOMIC_RELEASE);
         u32 h = (k * 2654435761u) >> 18;
         for (u32 probe = 0;; probe++, h = (h + 1) & (SLOTS - 1)) {
             if (slots[h].key == k || (!slots[h].key && !slots[h].count)) {
@@ -86,6 +98,58 @@ static void name_top(const Slot *top, int n, char names[][160]) {
                     break;
                 }
         }
+    }
+}
+
+/* "name (module address)" of a game function, or the name of a phase. */
+static void name_key(u32 key, char *out, size_t size) {
+    if (key < PH_COUNT) {
+        snprintf(out, size, "%s", phase_names[key]);
+        return;
+    }
+    snprintf(out, size, "code %08lX", (unsigned long)key);
+    for (int m = 0; m < g_module_count; m++) {
+        const GuestModule *mod = &g_modules[m];
+        for (int f = 0; f < mod->func_count; f++)
+            if ((u32)(uintptr_t)mod->funcs[f].fn == key) {
+                snprintf(out, size, "%s (%s %08lX)", mod->funcs[f].name ? mod->funcs[f].name : "?", mod->name,
+                         (unsigned long)mod->funcs[f].addr);
+                return;
+            }
+    }
+}
+
+void sampler_frame_top(u32 seq, char *out, size_t size) {
+    out[0] = 0;
+    if (!thread) return;
+    enum { KEYS = 48 };
+    u32 keys[KEYS], counts[KEYS], n = 0, all = 0;
+    u32 end = __atomic_load_n(&ring_pos, __ATOMIC_ACQUIRE);
+    for (u32 i = end > RING ? end - RING : 0; i < end; i++) {
+        if (ring_seq[i & (RING - 1)] != (u16)seq) continue;
+        u32 k = ring_key[i & (RING - 1)], j = 0;
+        all++;
+        while (j < n && keys[j] != k) j++;
+        if (j == n) {
+            if (n == KEYS) continue;
+            keys[n] = k;
+            counts[n++] = 0;
+        }
+        counts[j]++;
+    }
+    if (!all) return;
+    size_t len = 0;
+    for (int t = 0; t < 3; t++) {
+        u32 best = 0;
+        for (u32 j = 1; j < n; j++)
+            if (counts[j] > counts[best]) best = j;
+        if (!n || !counts[best]) break;
+        char name[160];
+        name_key(keys[best], name, sizeof name);
+        int w = snprintf(out + len, size - len, "%s%s %u %%", t ? ", " : "", name, (unsigned)(100 * counts[best] / all));
+        if (w < 0 || (size_t)w >= size - len) break;
+        len += (size_t)w;
+        counts[best] = 0;
     }
 }
 

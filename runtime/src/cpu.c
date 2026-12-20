@@ -190,6 +190,7 @@ void rt_tick(u32 loop_addr) {
 }
 
 u64 g_prof_ticks[PROF_COUNT];
+u64 g_total_ticks[HT_COUNT];
 u64 g_halted_cycles;
 void (*volatile g_prof_fn)(void);
 u32 g_irq_count;

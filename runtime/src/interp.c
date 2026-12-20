@@ -675,6 +675,7 @@ void interp_run(u32 entry) {
     PROF_END();
     u64 spent = host_ticks() - t0;
     g_prof_ticks[PROF_INTERP] += spent;
+    g_total_ticks[HT_INTERP] += spent;
     if (!interpreted_module) diag_named(DN_INTERP, entry & ~1u, spent);
     if (first) LOGD("interp", "%08X : retour r0=%08X après %llu instructions", entry, cpu.r[0], (unsigned long long)count);
 }

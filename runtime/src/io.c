@@ -552,7 +552,9 @@ void io_write8(u32 addr, u32 value) {
             g_wramcnt = (u8)value;
             mem_map_wram();
         } else {
-            g_vramcnt[off < 0x247 ? off - 0x240 : off - 0x241] = (u8)value;
+            int bank = off < 0x247 ? off - 0x240 : off - 0x241;
+            if (g_vramcnt[bank] != (u8)value) render3d_vram_changing(bank);
+            g_vramcnt[bank] = (u8)value;
             mem_map_vram();
             gpu3d_vram_changed();
         }

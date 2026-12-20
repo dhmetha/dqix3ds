@@ -25,16 +25,20 @@ static void vlog(int level, const char *cat, const char *fmt, va_list ap) {
                          cat, msg);
         if (n >= (int)sizeof line) n = (int)sizeof line - 1;
         if (n > 0) {
-            fwrite(line, 1, (size_t)n, log_file);
+            session_write(log_file, line, (size_t)n);         /* (3DS: written by diag.c's thread) */
             live_append("journal.log", line, (size_t)n);   /* the live copy on the PC (3DS) */
         }
-        if (level <= LOG_WARN) fflush(log_file);
+        if (level <= LOG_WARN) session_flush(log_file);
     }
 }
 
 const char *log_level_name(int level) { return level_names[level]; }
 
+/* Every second (boot.c): on the console, written by diag.c's thread, the game does not wait. */
+void log_flush_soon(void) { session_flush(log_file); }
+
 void log_flush(void) {
+    session_sync();
     if (log_file) fflush(log_file);
 }
 
@@ -56,6 +60,7 @@ void fatal(const char *fmt, ...) {
     snprintf(why, sizeof why, "arrêt sur erreur : %s", msg);
     diag_close(why);
     if (log_file) {
+        session_forget(log_file);
         fclose(log_file);
         log_file = NULL;
     }

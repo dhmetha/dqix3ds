@@ -237,6 +237,9 @@ Environment variables for testing:
 | `DQIX_DUMP_VRAM=1` | with `DQIX_SHOTS`: also writes the VRAM, the palettes, the OAM and the registers (`vram_000600.bin`) |
 | `DQIX_WATCH_IO=04001000-04001010` | writes to the log every write by the game to these registers |
 | `DQIX_SELFTEST=interp` | compares the interpreter with the recompiled code on functions of the game, then stops |
+| `DQIX_2D_COPY=1` | draws the 2D at the VBlank from a copy of the graphics memory, as the New 3DS does |
+| `DQIX_3D_LATE=1` | draws the 3D one frame late, as the New 3DS does (`2`: without copying the textures the game replaces meanwhile) |
+| `DQIX_DUMP_POLYS=1200` | writes the polygons of the first 3D frame from that frame on to stderr (`DQIX_DUMP_VERTS=1`: with their vertices) |
 | `DQIX_PROFILE=profil.bin` | records 4,000 times per second where the program is; `python tools/profile.py dqix3ds.exe profil.bin --frames 1700-3400` lists the functions where the time goes (Windows) |
 
 ## Layout

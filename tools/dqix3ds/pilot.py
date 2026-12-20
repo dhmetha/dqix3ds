@@ -215,6 +215,9 @@ class Pilot:
         record = command_record(key, nonce, counter, command)
         conn.sendall(record)
         if cia is not None:
+            # the request alone first: consoles before this fix wrote the bytes that came with it
+            # as one small write, which AM may refuse
+            time.sleep(0.5)
             self._write_state(f"envoi de {cia.name} à la console {client}...")
             with open(cia, "rb") as f:
                 for chunk in iter(lambda: f.read(1 << 16), b""):

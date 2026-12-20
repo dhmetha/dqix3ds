@@ -178,9 +178,23 @@ of its time is spent in the interpreter (see the lead in phase 2).
       - memory-to-memory DMA copies are done in whole pages.
       Measured on New 3DS on 2026-12-20 with the graphics chip: 20 to 25 ms per frame in the
       field and in battle. The core running the game waits for the 2D a third of the time: it
-      computes the frame, then waits for the third core to draw it. Next lead: draw each frame
-      while the game computes the next one. PC profiler: `DQIX_PROFILE=<file>`, then
-      `tools/profile.py`
+      computes the frame, then waits for the third core to draw it. Since then:
+      - the 2D of each frame is drawn on the third core while the game computes the next one,
+        from a copy taken at the VBlank of what the 2D reads (VRAM pages of the backgrounds and
+        sprites, extended palettes, palettes, OAM: about 200 KiB per frame); checked on PC
+        (`DQIX_2D_COPY=1`): pixel-identical pictures;
+      - the session files are written to the SD card by a thread of their own (system core):
+        writing the report used to stop the game 120 to 150 ms every 10 seconds;
+      - the ROM is read without a stdio buffer: a 64 KiB piece is one read from the card
+        instead of 64 (10 ms each on the console);
+      - smoothness is measured on the console: time between two pictures shown, the slowest
+        1 % ("1 % low"), and each frame over 80 ms is logged with what took the time
+        (ROM reads, wait for the 2D, interpreter, the game's own code and its most sampled
+        functions);
+      - while a 3D list waits to be drawn, a texture bank the game takes back is copied for it
+        first (`render3d_vram_changing`); `DQIX_3D_LATE=1` draws the 3D one frame late on PC,
+        as on the console.
+      PC profiler: `DQIX_PROFILE=<file>`, then `tools/profile.py`
 - [x] `.cia` with icon and title taken from your ROM (banner: the top of the title screen,
       logo in the game's 5 languages), installed and launched on New 3DS; since 2026-12-19,
       it is the only form of the application (no more `.3dsx`), makerom and bannertool are

@@ -39,6 +39,9 @@ int pilot_take_action(void);
 /* The 2D thread (gpu2d.c, New 3DS) has drawn a frame: its pictures go to the screens' back
  * buffers from that thread, the VBlank then only adds the text. */
 void platform_pictures(int top_engine);
+/* 3DS: how evenly the pictures reached the screens over the session (the "1 % low"), for the
+ * report. */
+void platform_smoothness(char *out, size_t size);
 
 /* The interpreter self-test runs at frame 30 when this is set (selftest.c). */
 extern bool g_selftest_interp;

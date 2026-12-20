@@ -158,7 +158,7 @@ void frontend_vblank(void) {
         LOGD("image", "image %llu", (unsigned long long)g_frame);
         profile_report();
         diag_prof_reset();
-        log_flush();
+        log_flush_soon();
         if (g_frame % 600 == 0) {
             threads_report();
             coro_report();

@@ -46,6 +46,7 @@ void platform_log(int level, const char *cat, const char *msg) {
 /* No live copy of the session on PC: its folder is already here. */
 void live_append(const char *name, const void *data, size_t size) { (void)name, (void)data, (void)size; }
 void live_file(const char *name) { (void)name; }
+void live_whole(const char *name, const void *data, size_t size) { (void)name, (void)data, (void)size; }
 
 void platform_exit(int code) {
     diag_close(code ? "arrêt sur erreur" : "fin normale");

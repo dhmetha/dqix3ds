@@ -18,8 +18,12 @@
 #define MAKE_DIR(p) mkdir(p, 0777)
 #endif
 
+#ifdef __3DS__
+#include <3ds.h>
+#endif
 #include "dispatch.h"
 #include "gx.h"
+#include "platform.h"
 #include "sampler.h"
 #include "runtime.h"
 
@@ -62,6 +66,176 @@ static char dir[700];
 static FILE *keys_file, *speed_file, *hash_file;
 static char platform_name[32], session_name[32];
 
+/* ---------------------------------------------------------------------------------------------
+ * Writing the session files. The console's SD card can keep a write waiting for a tenth of a
+ * second or more, and the game showed it: every 10 seconds, the report and the files' buffers
+ * went out and a picture stayed on the screens 130 to 250 ms. On the console, the game's
+ * thread only copies what it writes into memory; a thread of its own writes it to the card
+ * (on the system core when the system lends it, else below the game: it runs while the game
+ * waits for the VBlank or the 2D). On PC, written at once. */
+
+#ifdef __3DS__
+#define PEND_FILES 8
+#define PEND_MAX (512 << 10)   /* beyond, the game's thread writes it out itself */
+typedef struct {
+    FILE *f;
+    char *data;
+    size_t len, cap;
+} Pend;
+static Pend pend[PEND_FILES];         /* under pend_lock */
+static size_t pend_total;             /* under pend_lock */
+static char *pend_report;             /* the latest report, not written yet (under pend_lock) */
+static size_t pend_report_len;
+static LightLock pend_lock, io_lock;  /* io_lock: whoever writes to the card */
+static LightEvent io_event;
+static Thread io_thread;
+static volatile bool io_quit;
+static bool io_ready;
+static int io_core = -1;
+static u64 io_rounds, io_ticks, io_worst;
+
+static void write_report_file(const char *data, size_t len);
+
+/* Writes out what waits (io_lock held). */
+static void io_write_out(void) {
+    Pend taken[PEND_FILES];
+    LightLock_Lock(&pend_lock);
+    memcpy(taken, pend, sizeof pend);
+    for (int i = 0; i < PEND_FILES; i++) {
+        pend[i].data = NULL;
+        pend[i].len = pend[i].cap = 0;
+    }
+    pend_total = 0;
+    char *report = pend_report;
+    size_t report_len = pend_report_len;
+    pend_report = NULL;
+    LightLock_Unlock(&pend_lock);
+    u64 t0 = svcGetSystemTick();
+    for (int i = 0; i < PEND_FILES; i++) {
+        if (taken[i].f && taken[i].len) {
+            fwrite(taken[i].data, 1, taken[i].len, taken[i].f);
+            fflush(taken[i].f);
+        }
+        free(taken[i].data);
+    }
+    if (report) {
+        write_report_file(report, report_len);
+        free(report);
+    }
+    u64 t = svcGetSystemTick() - t0;
+    io_rounds++;
+    io_ticks += t;
+    if (t > io_worst) io_worst = t;
+}
+
+static void io_main(void *arg) {
+    (void)arg;
+    while (!io_quit) {
+        LightEvent_Wait(&io_event);
+        LightLock_Lock(&io_lock);
+        io_write_out();
+        LightLock_Unlock(&io_lock);
+    }
+}
+
+static void session_io_start(void) {
+    if (io_ready) return;
+    LightLock_Init(&pend_lock);
+    LightLock_Init(&io_lock);
+    LightEvent_Init(&io_event, RESET_ONESHOT);
+    s32 prio = 0x30;
+    svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
+    if (R_SUCCEEDED(APT_SetAppCpuTimeLimit(20)) && (io_thread = threadCreate(io_main, NULL, 0x4000, prio, 1, false)))
+        io_core = 1;
+    else if ((io_thread = threadCreate(io_main, NULL, 0x4000, prio < 0x3F ? prio + 1 : prio, -2, false)))
+        io_core = 0;
+    io_ready = io_thread != NULL;
+    LOGI("diag", "fichiers de la session écrits %s", io_core == 1 ? "par un fil sur le cœur du système"
+                                                   : io_core == 0 ? "par un fil sous le jeu, sur son cœur"
+                                                                  : "par le fil du jeu");
+}
+#endif
+
+/* Everything waiting goes to the card now, from the calling thread. */
+void session_sync(void) {
+#ifdef __3DS__
+    if (!io_ready) return;
+    LightLock_Lock(&io_lock);
+    io_write_out();
+    LightLock_Unlock(&io_lock);
+#endif
+}
+
+void session_write(FILE *f, const void *data, size_t n) {
+    if (!f || !n) return;
+#ifdef __3DS__
+    if (io_ready) {
+        LightLock_Lock(&pend_lock);
+        Pend *p = NULL;
+        for (int i = 0; i < PEND_FILES && !p; i++)
+            if (pend[i].f == f) p = &pend[i];
+        for (int i = 0; i < PEND_FILES && !p; i++)
+            if (!pend[i].f) (p = &pend[i])->f = f;
+        bool kept = false;
+        if (p && p->len + n > p->cap) {
+            size_t cap = p->cap ? p->cap * 2 : 4096;
+            while (cap < p->len + n) cap *= 2;
+            char *grown = realloc(p->data, cap);
+            if (grown) {
+                p->data = grown;
+                p->cap = cap;
+            }
+        }
+        if (p && p->len + n <= p->cap) {
+            memcpy(p->data + p->len, data, n);
+            p->len += n;
+            pend_total += n;
+            kept = true;
+        }
+        bool full = pend_total > PEND_MAX;
+        LightLock_Unlock(&pend_lock);
+        if (kept) {
+            if (full) session_sync();
+            return;
+        }
+        session_sync();   /* (no room: in order, at once) */
+    }
+#endif
+    fwrite(data, 1, n, f);
+}
+
+/* What `f` holds goes to the card: soon, on the console; at once on PC. */
+void session_flush(FILE *f) {
+    if (!f) return;
+#ifdef __3DS__
+    if (io_ready) {
+        LightEvent_Signal(&io_event);
+        return;
+    }
+#endif
+    fflush(f);
+}
+
+/* Before fclose(f): its pending bytes are written and its slot freed. */
+void session_forget(FILE *f) {
+    if (!f) return;
+    session_sync();
+#ifdef __3DS__
+    if (!io_ready) return;
+    LightLock_Lock(&io_lock);
+    LightLock_Lock(&pend_lock);
+    for (int i = 0; i < PEND_FILES; i++)
+        if (pend[i].f == f) {
+            if (pend[i].len) fwrite(pend[i].data, 1, pend[i].len, f);
+            pend_total -= pend[i].len;
+            free(pend[i].data);
+            memset(&pend[i], 0, sizeof pend[i]);
+        }
+    LightLock_Unlock(&pend_lock);
+    LightLock_Unlock(&io_lock);
+#endif
+}
+
 /* Writes to a session file, and to its live copy on the PC (live_append). */
 static void out(FILE *f, const char *name, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
 static void out(FILE *f, const char *name, const char *fmt, ...) {
@@ -73,7 +247,7 @@ static void out(FILE *f, const char *name, const char *fmt, ...) {
     va_end(ap);
     if (n <= 0) return;
     if (n >= (int)sizeof buf) n = (int)sizeof buf - 1;
-    fwrite(buf, 1, (size_t)n, f);
+    session_write(f, buf, (size_t)n);
     live_append(name, buf, (size_t)n);
 }
 
@@ -306,9 +480,33 @@ typedef struct {
 static Capture captures[100];
 static int capture_count;
 
+#ifdef __3DS__
+/* rapport.txt, replaced whole (a reader never sees half of it). */
+static void write_report_file(const char *data, size_t len) {
+    FILE *f = open_in_dir("rapport.txt.tmp", "w");
+    if (!f) return;
+    fwrite(data, 1, len, f);
+    fclose(f);
+    char from[800], to[800];
+    snprintf(from, sizeof from, "%s/rapport.txt.tmp", dir);
+    snprintf(to, sizeof to, "%s/rapport.txt", dir);
+    remove(to);
+    rename(from, to);
+}
+#endif
+
 static void write_report(const char *end) {
     if (!active) return;
+#ifdef __3DS__
+    /* written in memory: the card is the writer thread's business, and the PC gets it from here */
+    char *mem = NULL;
+    size_t mem_len = 0;
+    FILE *f = io_ready && !end ? open_memstream(&mem, &mem_len) : NULL;
+    bool in_memory = f != NULL;
+    if (!f) f = open_in_dir("rapport.txt.tmp", "w");
+#else
     FILE *f = open_in_dir("rapport.txt.tmp", "w");
+#endif
     if (!f) return;
     char name[400], cmds[1600];
     double secs = (double)g_frame / DS_FPS;
@@ -338,7 +536,23 @@ static void write_report(const char *end) {
     fprintf(f, "Rendu 3D : %s\n", cmds);
     cart_describe(cmds, sizeof cmds);
     fprintf(f, "Cartouche : %s\n", cmds);
+    {
+        double copy_ms, copy_kib;
+        gpu2d_copy_stats(&copy_ms, &copy_kib);
+        if (copy_kib > 0)
+            fprintf(f, "2D : mémoire graphique copiée à chaque VBlank pour être dessinée pendant l'image suivante : "
+                    "%.0f Kio, %.2f ms\n", copy_kib, copy_ms);
+    }
 #ifdef __3DS__
+    if (io_ready)
+        fprintf(f, "Fichiers de la session : écrits sur la carte SD par un fil à part (cœur %d), %llu fois, "
+                "%.1f ms en moyenne, pire %.1f ms (sans faire attendre le jeu)\n", io_core,
+                (unsigned long long)io_rounds, io_rounds ? (double)io_ticks / io_rounds * 1000.0 / SYSCLOCK_ARM11 : 0.0,
+                (double)io_worst * 1000.0 / SYSCLOCK_ARM11);
+#endif
+#ifdef __3DS__
+    platform_smoothness(cmds, sizeof cmds);
+    fprintf(f, "Fluidité sur la session : %s\n", cmds);
     sampler_report(f);
 #endif
 
@@ -405,7 +619,19 @@ static void write_report(const char *end) {
                 captures[i].file, captures[i].file);
     fprintf(f, "\nEmpreintes de la mémoire pour le rejeu : empreintes.txt ; vitesse seconde par seconde : vitesse.csv\n");
     fclose(f);
-
+#ifdef __3DS__
+    if (in_memory) {
+        if (!mem) return;
+        live_whole("rapport.txt", mem, mem_len);
+        LightLock_Lock(&pend_lock);
+        free(pend_report);
+        pend_report = mem;
+        pend_report_len = mem_len;
+        LightLock_Unlock(&pend_lock);
+        LightEvent_Signal(&io_event);
+        return;
+    }
+#endif
     char from[800], to[800];
     snprintf(from, sizeof from, "%s/rapport.txt.tmp", dir);
     snprintf(to, sizeof to, "%s/rapport.txt", dir);
@@ -415,9 +641,9 @@ static void write_report(const char *end) {
 }
 
 static void flush_all(void) {
-    if (keys_file) fflush(keys_file);
-    if (speed_file) fflush(speed_file);
-    if (hash_file) fflush(hash_file);
+    session_flush(keys_file);
+    session_flush(speed_file);
+    session_flush(hash_file);
 }
 
 /* FNV-1a over the words of main RAM: the same run gives the same values on every platform. */
@@ -655,18 +881,32 @@ const char *diag_open(const DiagStart *st) {
                             "images 3D dessinées,ms par dessin 3D,pire dessin 3D ms\n");
     active = true;
     LOGI("diag", "session %s", dir);
+#ifdef __3DS__
+    session_io_start();
+#endif
     return dir;
 }
 
 const char *diag_session_name(void) { return active && session_name[0] ? session_name : NULL; }
 const char *diag_session_dir(void) { return active ? dir : NULL; }
-void diag_flush(void) { flush_all(); }
+void diag_flush(void) {
+#ifdef __3DS__
+    if (io_ready) {
+        session_sync();
+        return;
+    }
+#endif
+    flush_all();
+}
 
 void diag_close(const char *why) {
     if (!active) return;
     speed_second();
     write_report(why);
     active = false;
+    session_forget(keys_file);
+    session_forget(speed_file);
+    session_forget(hash_file);
     if (keys_file) fclose(keys_file);
     if (speed_file) fclose(speed_file);
     if (hash_file) fclose(hash_file);

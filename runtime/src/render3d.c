@@ -55,8 +55,11 @@ static Picture pics[3];
 static int pic_shown = -1, pic_latest = -1;
 static bool async;
 
+static GxList *queued;   /* the next list for the worker (PC with DQIX_3D_LATE: drawn at the next VBlank) */
+static GxList *drawing;  /* the list the worker is drawing */
+static int late;         /* PC: DQIX_3D_LATE=1, drawn a frame late like on the New 3DS, to test it
+                          * (=2: without render3d_vram_changing's copies, to see what they prevent) */
 #ifdef __3DS__
-static GxList *queued;   /* the next list for the worker */
 static LightLock lock;
 static LightEvent wake;
 static Thread worker;
@@ -70,9 +73,11 @@ static Thread worker;
 /* ---------------------------------------------------------------------------------------------
  * Textures */
 
+/* The slots are read at each access: the game's thread may point them to a copy meanwhile
+ * (render3d_vram_changing). */
 static inline u8 tex_byte(const GxList *l, u32 addr) {
     addr &= 0x7FFFF;
-    const u8 *s = l->tex_slot[addr >> 17];
+    const u8 *s = __atomic_load_n(&l->tex_slot[addr >> 17], __ATOMIC_ACQUIRE);
     return s ? s[addr & 0x1FFFF] : 0;
 }
 
@@ -81,7 +86,7 @@ static inline u16 tex_half(const GxList *l, u32 addr) { return (u16)(tex_byte(l,
 static inline u16 pal_color(const GxList *l, u32 addr) {
     addr &= 0x1FFFE;
     u32 slot = addr >> 14;
-    const u8 *s = slot < 6 ? l->pal_slot[slot] : NULL;
+    const u8 *s = slot < 6 ? __atomic_load_n(&l->pal_slot[slot], __ATOMIC_ACQUIRE) : NULL;
     if (!s) return 0;
     const u8 *p = s + (addr & 0x3FFF);
     return (u16)(p[0] | p[1] << 8);
@@ -873,12 +878,14 @@ static void worker_main(void *arg) {
         LOCK();
         GxList *l = queued;
         queued = NULL;
+        drawing = l;
         int target = free_picture();
         UNLOCK();
         if (!l) continue;
         render(l, &pics[target]);
         LOCK();
         pic_latest = target;
+        drawing = NULL;
         l->state = L_FREE;
         UNLOCK();
     }
@@ -886,6 +893,9 @@ static void worker_main(void *arg) {
 #endif
 
 void render3d_init(void) {
+#ifndef __3DS__
+    late = getenv("DQIX_3D_LATE") ? atoi(getenv("DQIX_3D_LATE")) : 0;
+#endif
 #ifdef __3DS__
     LightLock_Init(&lock);
     bool n3ds = false;
@@ -934,7 +944,55 @@ GxList *render3d_new_list(void) {
 
 void render3d_drop_list(GxList *l) { release(l); }
 
+#ifndef __3DS__
+/* DQIX_DUMP_POLYS=<frame> (PC): the polygons of the first 3D frame from that frame on, to stderr. */
+static void dump_polys(const GxList *l) {
+    static long at = -2;
+    if (at == -2) {
+        const char *e = getenv("DQIX_DUMP_POLYS");
+        at = e ? atol(e) : -1;
+    }
+    if (at < 0 || g_frame < (u64)at) return;
+    at = -1;
+    fprintf(stderr, "== polygones de l'image %llu : %u polygones, %u sommets, disp3dcnt %08X\n",
+            (unsigned long long)g_frame, l->np, l->nv, l->disp3dcnt);
+    for (u32 k = 0; k < l->np; k++) {
+        const GxPolygon *p = &l->p[k];
+        s32 smin = 1 << 30, smax = -(1 << 30), tmin = smin, tmax = smax;
+        for (u32 i = 0; i < p->count; i++) {
+            const GxVertex *v = &l->v[p->first + i];
+            if (v->s < smin) smin = v->s;
+            if (v->s > smax) smax = v->s;
+            if (v->t < tmin) tmin = v->t;
+            if (v->t > tmax) tmax = v->t;
+        }
+        u32 fmt = (p->tex >> 26) & 7;
+        fprintf(stderr, "%4u attr %08X tex %08X (format %u, %ux%u, adresse %05X) pal %04X : %u sommets%s, s %d..%d t %d..%d\n",
+                k, p->attr, p->tex, fmt, 8u << ((p->tex >> 20) & 7), 8u << ((p->tex >> 23) & 7), (p->tex & 0xFFFF) << 3,
+                p->pal, p->count, p->translucent ? ", translucide" : "", smin, smax, tmin, tmax);
+        if (getenv("DQIX_DUMP_VERTS"))   /* screen position of each vertex (viewport applied, x and y in pixels) */
+            for (u32 i = 0; i < p->count; i++) {
+                const GxVertex *v = &l->v[p->first + i];
+                u32 vp = p->viewport;
+                double x1 = vp & 0xFF, y1 = (vp >> 8) & 0xFF, x2 = (vp >> 16) & 0xFF, y2 = (vp >> 24) & 0xFF;
+                double w = v->w ? v->w : 1;
+                double sx = (v->x / w + 1) * (x2 - x1 + 1) / 2 + x1, sy = 191 - ((v->y / w + 1) * (y2 - y1 + 1) / 2 + y1);
+                fprintf(stderr, "       sommet x %.3f y %.3f w %d s %.2f t %.2f\n", sx, sy, v->w, v->s / 16.0, v->t / 16.0);
+            }
+    }
+}
+#endif
+
 void render3d_submit(GxList *l) {
+#ifndef __3DS__
+    dump_polys(l);
+#endif
+    if (late) {   /* the previous list now, this one at the next VBlank */
+        GxList *prev = queued;
+        queued = l;
+        if (!prev) return;
+        l = prev;
+    }
     if (!async) {
         int target = free_picture();
         u64 t0 = host_ticks();
@@ -951,6 +1009,48 @@ void render3d_submit(GxList *l) {
     UNLOCK();
     LightEvent_Signal(&wake);
 #endif
+}
+
+static u64 slots_saved;
+
+/* Keeps, in the list's own copy, the slots of `l` that lie in [lo, hi). */
+static void save_slots(GxList *l, const u8 *lo, const u8 *hi) {
+    for (int i = 0; i < 4; i++) {
+        u8 *p = l->tex_slot[i];
+        if (!p || p < lo || p >= hi) continue;
+        if (!l->saved_tex[i] && !(l->saved_tex[i] = malloc(0x20000))) fatal("mémoire insuffisante pour la 3D");
+        memcpy(l->saved_tex[i], p, 0x20000);
+        __atomic_store_n(&l->tex_slot[i], l->saved_tex[i], __ATOMIC_RELEASE);
+        slots_saved++;
+    }
+    for (int i = 0; i < 6; i++) {
+        u8 *p = l->pal_slot[i];
+        if (!p || p < lo || p >= hi) continue;
+        if (!l->saved_pal[i] && !(l->saved_pal[i] = malloc(0x4000))) fatal("mémoire insuffisante pour la 3D");
+        memcpy(l->saved_pal[i], p, 0x4000);
+        __atomic_store_n(&l->pal_slot[i], l->saved_pal[i], __ATOMIC_RELEASE);
+        slots_saved++;
+    }
+}
+
+/* The game is about to remap a VRAM bank, to write new textures in it (it can write them no
+ * other way). The lists the third core has not drawn yet still read their textures from that
+ * memory: they get a copy of what it holds now, the textures of their frame. On the console the
+ * 3D is drawn a frame late; without this, a cutscene that loads textures every frame showed
+ * them half written (big flat squares instead of clouds). */
+void render3d_vram_changing(int bank) {
+    if ((!async && !late) || late == 2) return;
+    static const u32 bank_offset[7] = {0x00000, 0x20000, 0x40000, 0x60000, 0x80000, 0x90000, 0x94000};
+    static const u32 bank_size[7] = {0x20000, 0x20000, 0x20000, 0x20000, 0x10000, 0x4000, 0x4000};
+    if (bank < 0 || bank > 6) return;
+    const u8 *lo = g_vram + bank_offset[bank], *hi = lo + bank_size[bank];
+    /* Only this thread makes lists (render3d_new_list): one the worker frees meanwhile is not
+     * reused before this returns, and copying into it is harmless. */
+    LOCK();
+    GxList *a = queued, *b = drawing;
+    UNLOCK();
+    if (a) save_slots(a, lo, hi);
+    if (b && b != a) save_slots(b, lo, hi);
 }
 
 void render3d_begin_frame(void) {
@@ -978,10 +1078,12 @@ void render3d_take_stats(u64 *ticks, u32 *frames, u64 *max) {
 void render3d_describe(char *out, size_t size) {
     double avg = frames_drawn ? (double)ticks_drawn * 1000.0 / (double)g_host_tick_hz / (double)frames_drawn : 0;
     int n = snprintf(out, size, "%llu images 3D dessinées%s, %.2f ms par image en moyenne (%llu par la puce graphique), "
-                     "%llu polygones en logiciel ; textures : %llu décodages (%llu Ktexels), cache vidé %llu fois",
+                     "%llu polygones en logiciel ; textures : %llu décodages (%llu Ktexels), cache vidé %llu fois, "
+                     "%llu emplacements copiés avant d'être réécrits",
                      (unsigned long long)frames_drawn, async ? " sur le troisième cœur" : "", avg,
                      (unsigned long long)frames_gpu, (unsigned long long)polys_drawn, (unsigned long long)tex_decodes,
-                     (unsigned long long)(tex_decoded_texels >> 10), (unsigned long long)tex_flushes);
+                     (unsigned long long)(tex_decoded_texels >> 10), (unsigned long long)tex_flushes,
+                     (unsigned long long)slots_saved);
 #ifdef __3DS__
     if (n > 0 && (size_t)n + 4 < size) {
         out[n++] = ' ';

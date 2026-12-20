@@ -6,9 +6,13 @@
  * which takes the registers of the line, so registers the game changes during the frame
  * (HBlank DMA, VCount interrupts) show up on the right lines, as on the console.
  *
- * The line is drawn from them at once (PC, Old 3DS), or on the New 3DS by a thread on the third
- * core while the game goes on; at the VBlank the game waits for the last line (gpu2d_vblank),
- * before it changes the graphics memory for the next frame.
+ * The line is drawn from them at once (PC, Old 3DS). On the New 3DS, a thread on the third core
+ * draws the frame while the game computes the next one: at the VBlank (gpu2d_vblank), before the
+ * game changes anything for the next frame, the graphics memory the 2D reads (the VRAM pages of
+ * the backgrounds and sprites, the extended palettes, the palettes, the OAM) is copied, and the
+ * thread draws the 192 lines from that copy and from the registers taken at each HBlank. The
+ * screens then show a frame one VBlank later than the game made it; the game no longer waits
+ * for the drawing (it used to, a third of its time).
  *
  * Each engine writes its lines to g_screen[engine], in the DS colour format (15 bits, red in
  * the low bits). POWCNT1 bit 15 says which engine goes to the top screen (gpu2d_top_engine).
@@ -23,6 +27,7 @@
  * Not drawn yet: mosaic, display capture and main memory display. What the game uses of them is
  * counted for the session report (diag.c). */
 
+#include <stdlib.h>
 #include <string.h>
 
 #include "gx.h"
@@ -64,6 +69,15 @@ static Engine engines[2] = {
      {0}, {0}},
 };
 
+/* What the drawing reads the graphics memory through: the live memory, or the copy made at the
+ * VBlank (snapshot). vtab: the pages of 0x06000000-0x068FFFFF. */
+#define VPAGE_FIRST (0x06000000u >> PAGE_SHIFT)
+#define VPAGES ((0x06900000u - 0x06000000u) >> PAGE_SHIFT)
+#define VPAGE_SIZE (1u << PAGE_SHIFT)
+static u8 *const *vtab = g_rpage + VPAGE_FIRST;
+static const u8 *vcnt = g_vramcnt;
+static const u8 *vbase = g_vram;
+
 /* What a line is drawn from, taken at its HBlank. */
 typedef struct {
     u16 regs[2][0x38];        /* 0x04000000-0x0400006F and 0x04001000-0x0400106F */
@@ -71,8 +85,15 @@ typedef struct {
     u16 clear3d;              /* gpu3d_clear_color() */
     s32 ref_x[2][2], ref_y[2][2];
 } LineRegs;
-static LineRegs line_regs[192];
-static bool frame_skip;       /* g_gpu2d_skip for the frame being drawn */
+
+/* A frame: its lines, and whether it is drawn at all (g_gpu2d_skip). Two: the game takes the
+ * lines of one while the thread draws the other. */
+typedef struct {
+    LineRegs lines[192];
+    bool skip;
+} FrameRegs;
+static FrameRegs frames[2];
+static int taking;            /* the frame whose lines the game takes */
 static u16 line_clear3d;
 
 /* Line buffers. Colours carry bit 15 when the pixel is opaque. The BG lines have 8 pixels of
@@ -104,16 +125,16 @@ static inline u32 rd32(const u8 *p) {
 /* The VRAM at a DS address, valid up to the end of its 16 KiB page (a tile row or a row of a
  * map never crosses one), or NULL where nothing is mapped. */
 static inline const u8 *vram_at(u32 addr) {
-    const u8 *p = g_rpage[addr >> PAGE_SHIFT];
+    const u8 *p = vtab[(addr >> PAGE_SHIFT) - VPAGE_FIRST];
     return p ? p + (addr & PAGE_MASK) : NULL;
 }
 
 static inline u8 vram8(u32 addr) {
-    const u8 *p = g_rpage[addr >> PAGE_SHIFT];
+    const u8 *p = vtab[(addr >> PAGE_SHIFT) - VPAGE_FIRST];
     return p ? p[addr & PAGE_MASK] : 0;
 }
 static inline u16 vram16(u32 addr) {
-    const u8 *p = g_rpage[addr >> PAGE_SHIFT];
+    const u8 *p = vtab[(addr >> PAGE_SHIFT) - VPAGE_FIRST];
     return p ? *(const u16 *)(p + (addr & PAGE_MASK & ~1u)) : 0;
 }
 static inline u8 bg8(const Engine *e, u32 off) { return vram8(e->bg_vram + (off & e->bg_mask)); }
@@ -127,30 +148,30 @@ static inline u16 obj16(const Engine *e, u32 off) { return vram16(e->obj_vram + 
 static const u32 bank_offset[9] = {0x00000, 0x20000, 0x40000, 0x60000, 0x80000,
                                    0x90000, 0x94000, 0x98000, 0xA0000};
 
-static bool bank_mode(int bank, int mst) { return (g_vramcnt[bank] & 0x87) == (0x80 | mst); }
+static bool bank_mode(int bank, int mst) { return (vcnt[bank] & 0x87) == (0x80 | mst); }
 
 /* One of the four 8 KiB slots of BG extended palettes (16 palettes of 256 colours). */
 static const u8 *bg_ext_palette(const Engine *e, int slot) {
     if (e->id == 0) {
-        if (bank_mode(4, 4)) return g_vram + bank_offset[4] + 0x2000 * slot;
+        if (bank_mode(4, 4)) return vbase + bank_offset[4] + 0x2000 * slot;
         for (int b = 5; b <= 6; b++) {
-            int first = (g_vramcnt[b] >> 3) & 1 ? 2 : 0;
+            int first = (vcnt[b] >> 3) & 1 ? 2 : 0;
             if (bank_mode(b, 4) && slot >= first && slot < first + 2)
-                return g_vram + bank_offset[b] + 0x2000 * (slot - first);
+                return vbase + bank_offset[b] + 0x2000 * (slot - first);
         }
     } else if (bank_mode(7, 2)) {
-        return g_vram + bank_offset[7] + 0x2000 * slot;
+        return vbase + bank_offset[7] + 0x2000 * slot;
     }
     return zero_palette;
 }
 
 static const u8 *obj_ext_palette(const Engine *e) {
     if (e->id == 0) {
-        if (bank_mode(5, 5)) return g_vram + bank_offset[5];
-        if (bank_mode(6, 5)) return g_vram + bank_offset[6];
-        if (bank_mode(4, 5)) return g_vram + bank_offset[4];
+        if (bank_mode(5, 5)) return vbase + bank_offset[5];
+        if (bank_mode(6, 5)) return vbase + bank_offset[6];
+        if (bank_mode(4, 5)) return vbase + bank_offset[4];
     } else if (bank_mode(8, 3)) {
-        return g_vram + bank_offset[8];
+        return vbase + bank_offset[8];
     }
     return zero_palette;
 }
@@ -686,7 +707,7 @@ static void engine_line(Engine *e, int line, u16 powcnt) {
     } else if (display == 0 || (display == 1 && (dispcnt & 0x80))) {
         for (int x = 0; x < 256; x++) out[x] = 0x7FFF;           /* off, or forced blank: white */
     } else if (display == 2) {
-        const u8 *src = g_vram + 0x20000 * ((dispcnt >> 18) & 3) + line * 512;
+        const u8 *src = vbase + 0x20000 * ((dispcnt >> 18) & 3) + line * 512;
         for (int x = 0; x < 256; x++) out[x] = rd16(src + 2 * x) & 0x7FFF;
         master_brightness(e, out);
     } else if (display == 3) {
@@ -698,10 +719,10 @@ static void engine_line(Engine *e, int line, u16 powcnt) {
 }
 
 /* Draws a line from what was taken at its HBlank. */
-static void draw_line(int line) {
+static void draw_line(const FrameRegs *fr, int line) {
     if (line == 0) render3d_begin_frame();
-    if (frame_skip) return;   /* not drawn: g_screen keeps the last frame */
-    const LineRegs *s = &line_regs[line];
+    if (fr->skip) return;   /* not drawn: g_screen keeps the last frame */
+    const LineRegs *s = &fr->lines[line];
     line_clear3d = s->clear3d;
     for (int i = 0; i < 2; i++) {
         Engine *e = &engines[i];
@@ -715,14 +736,101 @@ static void draw_line(int line) {
 }
 
 /* ---------------------------------------------------------------------------------------------
- * The drawing thread (New 3DS): lines are numbered from the start, so that it knows the frame;
- * it draws line `lines_done % 192` while lines_done < lines_taken. */
+ * The copy of the graphics memory a frame is drawn from (New 3DS; on PC with DQIX_2D_COPY=1, to
+ * check it gives the same pictures). */
 
-static volatile u32 lines_taken, lines_done;
+static const u32 bank_size[9] = {0x20000, 0x20000, 0x20000, 0x20000, 0x10000, 0x4000, 0x4000, 0x8000, 0x4000};
+static u8 *snap_vram;                      /* the size of g_vram: a page sits at its offset there */
+static u8 snap_pal[0x800], snap_oam[0x800], snap_cnt[9];
+static u8 *snap_page[VPAGES];
+static bool copying;                       /* the drawing reads the copy */
+static u64 copy_ticks, copy_bytes, copy_frames;
+
+/* The DS address ranges the 2D reads VRAM at: BG and OBJ of both engines. */
+static const u32 range2d[4][2] = {
+    {0x06000000, 0x06080000}, {0x06200000, 0x06220000}, {0x06400000, 0x06440000}, {0x06600000, 0x06620000}};
+
+static void need_bank(bool *need, int b) {
+    for (u32 o = bank_offset[b]; o < bank_offset[b] + bank_size[b]; o += VPAGE_SIZE) need[o >> PAGE_SHIFT] = true;
+}
+
+/* At the VBlank, before the game changes anything: what frame `fr` will be drawn from. */
+static void snapshot(const FrameRegs *fr) {
+    u64 t0 = host_ticks();
+    bool need[sizeof g_vram >> PAGE_SHIFT];
+    memset(need, 0, sizeof need);
+    memset(snap_page, 0, sizeof snap_page);
+    for (int r = 0; r < 4; r++)
+        for (u32 a = range2d[r][0]; a < range2d[r][1]; a += VPAGE_SIZE) {
+            u32 k = (a >> PAGE_SHIFT) - VPAGE_FIRST;
+            u8 *p = g_rpage[a >> PAGE_SHIFT];
+            if (p >= g_vram && p < g_vram + sizeof g_vram) {
+                u32 off = (u32)(p - g_vram);
+                need[off >> PAGE_SHIFT] = true;
+                snap_page[k] = snap_vram + off;
+            } else {
+                snap_page[k] = p;   /* (nothing mapped) */
+            }
+        }
+    /* extended palettes (bg_ext_palette, obj_ext_palette) */
+    for (int b = 4; b <= 8; b++) {
+        int mst = g_vramcnt[b] & 0x87;
+        bool ext = (b <= 6 && (mst == 0x84 || mst == 0x85)) || (b == 7 && mst == 0x82) || (b == 8 && mst == 0x83);
+        if (ext) need_bank(need, b);
+    }
+    /* the VRAM displayed directly (display mode 2 of engine A) */
+    for (int line = 0; line < 192; line++) {
+        u32 d = fr->lines[line].regs[0][0] | (u32)fr->lines[line].regs[0][1] << 16;
+        if (((d >> 16) & 3) == 2) need_bank(need, (int)((d >> 18) & 3));
+    }
+    u32 bytes = 0;
+    for (u32 k = 0; k < sizeof need; k++)
+        if (need[k]) {
+            memcpy(snap_vram + (k << PAGE_SHIFT), g_vram + (k << PAGE_SHIFT), VPAGE_SIZE);
+            bytes += VPAGE_SIZE;
+        }
+    memcpy(snap_pal, g_palette, sizeof snap_pal);
+    memcpy(snap_oam, g_oam, sizeof snap_oam);
+    memcpy(snap_cnt, g_vramcnt, sizeof snap_cnt);
+    copy_bytes += bytes;
+    copy_frames++;
+    copy_ticks += host_ticks() - t0;
+}
+
+/* From now on the drawing reads the copy. */
+static bool use_copy(void) {
+    snap_vram = malloc(sizeof g_vram);
+    if (!snap_vram) return false;
+    vtab = snap_page;
+    vcnt = snap_cnt;
+    vbase = snap_vram;
+    engines[0].bg_pal = snap_pal;
+    engines[0].obj_pal = snap_pal + 0x200;
+    engines[0].oam = snap_oam;
+    engines[1].bg_pal = snap_pal + 0x400;
+    engines[1].obj_pal = snap_pal + 0x600;
+    engines[1].oam = snap_oam + 0x400;
+    copying = true;
+    return true;
+}
+
+/* ---------------------------------------------------------------------------------------------
+ * The drawing thread (New 3DS): it draws frame `handed` when frames_handed > frames_done. */
+
 static bool async;
+static volatile u32 frames_handed, frames_done;
+#ifdef __3DS__
+static int handed;                  /* the frame given to the thread */
+static bool hand_pending;           /* taken at the VBlank, given after the screens were updated */
+#endif
+static bool shown_drawn;            /* the frame the screens get at this VBlank was drawn */
 static volatile u64 worker_ticks;   /* drawing time, for the profile */
 volatile u8 g_core2_2d;
 static u64 last_wait;               /* how long the game waited for the thread at the last VBlank */
+
+static void draw_frame(const FrameRegs *fr) {
+    for (int line = 0; line < 192; line++) draw_line(fr, line);
+}
 
 #ifdef __3DS__
 static LightEvent taken_ev, done_ev;
@@ -731,23 +839,23 @@ static Thread worker;
 static void worker_main(void *arg) {
     (void)arg;
     for (;;) {
-        u32 done = lines_done;
-        if (done == __atomic_load_n(&lines_taken, __ATOMIC_ACQUIRE)) {
+        u32 done = frames_done;
+        if (done == __atomic_load_n(&frames_handed, __ATOMIC_ACQUIRE)) {
             g_core2_2d = C2_IDLE;
             LightEvent_Wait(&taken_ev);
             continue;
         }
+        const FrameRegs *fr = &frames[handed];
         g_core2_2d = C2_2D_LINES;
         u64 t0 = svcGetSystemTick();
-        int line = (int)(done % 192);
-        draw_line(line);
-        if (line == 191 && !frame_skip) {
+        draw_frame(fr);
+        if (!fr->skip) {
             g_core2_2d = C2_2D_PICTURES;
-            platform_pictures((line_regs[191].powcnt & 0x8000) ? 0 : 1);
+            platform_pictures((fr->lines[191].powcnt & 0x8000) ? 0 : 1);
         }
         worker_ticks += svcGetSystemTick() - t0;
-        __atomic_store_n(&lines_done, done + 1, __ATOMIC_RELEASE);
-        if (done % 192 == 191) LightEvent_Signal(&done_ev);
+        __atomic_store_n(&frames_done, done + 1, __ATOMIC_RELEASE);
+        LightEvent_Signal(&done_ev);
     }
 }
 #endif
@@ -757,29 +865,79 @@ void gpu2d_init(void) {
     bool n3ds = false;
     APT_CheckNew3DS(&n3ds);
     if (!n3ds) return;
+    if (!use_copy()) {
+        LOGW("gpu2d", "pas de mémoire pour la copie de la VRAM : 2D dessinée par le cœur du jeu");
+        return;
+    }
     LightEvent_Init(&taken_ev, RESET_ONESHOT);
     LightEvent_Init(&done_ev, RESET_ONESHOT);
     s32 prio = 0x30;
     svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
-    /* above the 3D's thread on the same core (render3d.c): the lines are waited for at the VBlank */
+    /* above the 3D's thread on the same core (render3d.c) */
     worker = threadCreate(worker_main, NULL, 0x4000, prio - 1, 2, true);
     async = worker != NULL;
-    LOGI("gpu2d", "%s", async ? "2D dessinée sur le troisième cœur" : "2D dessinée par le cœur du jeu");
+    LOGI("gpu2d", "%s", async ? "2D dessinée sur le troisième cœur, pendant que le jeu calcule l'image suivante"
+                              : "2D dessinée par le cœur du jeu");
+#else
+    if (getenv("DQIX_2D_COPY") && use_copy()) LOGI("gpu2d", "2D dessinée à la VBlank depuis une copie de la VRAM (test)");
 #endif
 }
 
-/* The game reaches the VBlank: every line of the frame must be drawn before it goes on. */
+/* The game reaches the VBlank, before it changes the graphics for the next frame. */
 void gpu2d_vblank(void) {
+    FrameRegs *fr = &frames[taking];
+    if (!async) {
+        if (copying) {   /* (PC test: the whole frame now, from the copy) */
+            if (!fr->skip) snapshot(fr);
+            draw_frame(fr);
+        }
+        shown_drawn = !fr->skip;
+        return;
+    }
 #ifdef __3DS__
-    if (!async) return;
+    /* the frame before must be drawn: the copy is about to be replaced */
     last_wait = 0;
-    if (__atomic_load_n(&lines_done, __ATOMIC_ACQUIRE) == lines_taken) return;
-    PROF_PHASE(PH_WAIT_2D);
-    u64 t0 = svcGetSystemTick();
-    while (__atomic_load_n(&lines_done, __ATOMIC_ACQUIRE) != lines_taken) LightEvent_Wait(&done_ev);
-    last_wait = svcGetSystemTick() - t0;
-    PROF_END();
+    if (__atomic_load_n(&frames_done, __ATOMIC_ACQUIRE) != frames_handed) {
+        PROF_PHASE(PH_WAIT_2D);
+        u64 t0 = svcGetSystemTick();
+        while (__atomic_load_n(&frames_done, __ATOMIC_ACQUIRE) != frames_handed) LightEvent_Wait(&done_ev);
+        last_wait = svcGetSystemTick() - t0;
+        g_total_ticks[HT_WAIT_2D] += last_wait;
+        PROF_END();
+    }
+    shown_drawn = frames_handed && !frames[handed].skip;   /* what the thread just finished */
+    /* this frame goes to the thread (after the screens are updated: gpu2d_after_present) */
+    if (!fr->skip) {
+        PROF_PHASE(PH_VBLANK);
+        snapshot(fr);
+        PROF_END();
+    }
+    handed = taking;
+    hand_pending = true;
+    taking ^= 1;
 #endif
+}
+
+/* After the screens got the frame drawn before (platform): the thread may start the next one. */
+void gpu2d_after_present(void) {
+#ifdef __3DS__
+    if (!async || !hand_pending) return;
+    hand_pending = false;
+    __atomic_store_n(&frames_handed, frames_handed + 1, __ATOMIC_RELEASE);
+    LightEvent_Signal(&taken_ev);
+#endif
+}
+
+/* The screens get, at this VBlank, a frame that was drawn (not skipped). */
+bool gpu2d_shown_drawn(void) { return shown_drawn; }
+
+/* The frame just taken was drawn: the next one may be skipped (never two in a row), if the
+ * drawing is what holds the game back. */
+bool gpu2d_may_skip(void) { return !frames[taking ^ (async ? 1 : 0)].skip && gpu2d_skip_helps(); }
+
+void gpu2d_copy_stats(double *ms, double *kib) {
+    *ms = copy_frames ? (double)copy_ticks * 1000.0 / (double)g_host_tick_hz / (double)copy_frames : 0;
+    *kib = copy_frames ? (double)copy_bytes / 1024.0 / (double)copy_frames : 0;
 }
 
 u64 gpu2d_take_worker_ticks(void) {
@@ -795,8 +953,9 @@ bool gpu2d_skip_helps(void) { return !async || last_wait > g_host_tick_hz / 1000
 
 /* The HBlank of a visible line (game's thread): what the line is drawn from. */
 void gpu2d_line(int line) {
+    FrameRegs *fr = &frames[taking];
     if (line == 0) {
-        frame_skip = g_gpu2d_skip;
+        fr->skip = g_gpu2d_skip;
         for (int i = 0; i < 2; i++) {
             latch_affine(i, 0, true, true);
             latch_affine(i, 1, true, true);
@@ -811,7 +970,7 @@ void gpu2d_line(int line) {
             }
         }
     }
-    LineRegs *s = &line_regs[line];
+    LineRegs *s = &fr->lines[line];
     memcpy(s->regs[0], io_regs16(0x0000), sizeof s->regs[0]);
     memcpy(s->regs[1], io_regs16(0x1000), sizeof s->regs[1]);
     s->powcnt = (u16)io_reg16(0x304);
@@ -823,19 +982,12 @@ void gpu2d_line(int line) {
             ref_x[i][k] += (s16)io_reg16(i * 0x1000u + 0x22 + 0x10 * k);
             ref_y[i][k] += (s16)io_reg16(i * 0x1000u + 0x26 + 0x10 * k);
         }
-    if (!frame_skip) {   /* the 3D picture on this line, for the report */
+    if (!fr->skip) {   /* the 3D picture on this line, for the report */
         u32 d = s->regs[0][0] | (u32)s->regs[0][1] << 16;
         if ((s->powcnt & 3) == 3 && ((d >> 16) & 3) == 1 && !(d & 0x80) && (d & 0x100) && ((d & 8) || (d & 7) == 6))
             diag_hit(DIAG_3D_SHOWN);
     }
-    if (!async) {
-        draw_line(line);
-        return;
-    }
-#ifdef __3DS__
-    __atomic_store_n(&lines_taken, lines_taken + 1, __ATOMIC_RELEASE);
-    if (line % 16 == 15) LightEvent_Signal(&taken_ev);   /* (the thread wakes for 16 lines at a time) */
-#endif
+    if (!async && !copying) draw_line(fr, line);   /* (otherwise drawn from the copy) */
 }
 
 int gpu2d_top_engine(void) { return (io_reg16(0x304) & 0x8000) ? 0 : 1; }
