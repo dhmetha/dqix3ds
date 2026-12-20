@@ -131,8 +131,12 @@ static void switch_to(u32 ctx) {
     account();
     g_thread_switches++;
     current = next;
+    /* the profiler's "function running": this thread's again when it comes back (otherwise the
+     * resumed thread's work is counted on the last function called before the switch) */
+    void (*prof)(void) = g_prof_fn;
     coro_switch(next->coro);
     /* Back in this thread. */
+    g_prof_fn = prof;
     load_regs(&me->regs);
 }
 
@@ -140,6 +144,14 @@ void threads_init(void) {
     memset(threads, 0, sizeof threads);
     current = alloc_thread(0);
     current->coro = coro_self();
+}
+
+/* The divider's registers of a thread, saved or reloaded (not counted as the running function by
+ * the profiler: the thread's own work follows). */
+static void cp_call(u32 fn, u32 ctx) {
+    void (*prof)(void) = g_prof_fn;
+    cpu_call(fn, ctx + CTX_CP, 0, 0, 0);
+    g_prof_fn = prof;
 }
 
 /* SaveContext(ctx): the current thread is about to be switched out. Returns 0, as the SDK's
@@ -152,7 +164,7 @@ void hook_SaveContext(void) {
         if (old && old != current) old->used = false;
         current->ctx = ctx;
     }
-    cpu_call(CP_SAVE_CONTEXT, ctx + CTX_CP, 0, 0, 0);
+    cp_call(CP_SAVE_CONTEXT, ctx);
     cpu.r[0] = 0;
 }
 
@@ -160,7 +172,7 @@ void hook_SaveContext(void) {
  * thread is resumed, and its caller (SwitchContext) then returns, as after SaveContext. */
 void hook_RestoreContext(void) {
     u32 ctx = cpu.r[0];
-    cpu_call(CP_RESTORE_CONTEXT, ctx + CTX_CP, 0, 0, 0);
+    cp_call(CP_RESTORE_CONTEXT, ctx);
     switch_to(ctx);
 }
 
@@ -211,8 +223,8 @@ void hook_IrqThreadSwitch(void) {
             }
             WR32A(SDK_THREAD_STATE + 4, next);
             if (current->ctx == 0) current->ctx = cur;
-            cpu_call(CP_SAVE_CONTEXT, cur + CTX_CP, 0, 0, 0);
-            cpu_call(CP_RESTORE_CONTEXT, next + CTX_CP, 0, 0, 0);
+            cp_call(CP_SAVE_CONTEXT, cur);
+            cp_call(CP_RESTORE_CONTEXT, next);
             pending_switch = next;
         }
     }

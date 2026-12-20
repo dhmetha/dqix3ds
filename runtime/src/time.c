@@ -25,6 +25,7 @@ void io_display_hblank(u32 line);
 void io_timers_update(u64 now);
 u64 io_timers_next_event(u64 now);
 void frontend_vblank(void);
+void frontend_render3d(void);
 void arm7_vblank(void);
 
 u64 time_now(void) {
@@ -51,6 +52,8 @@ static void display_event(void) {
         g_frame++;
         arm7_vblank();
         frontend_vblank();
+    } else if (line == 215) {
+        frontend_render3d();
     }
     io_display_line(line);
 }

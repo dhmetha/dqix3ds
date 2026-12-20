@@ -384,8 +384,37 @@ static u32 card_read_data(void) {
     return v;
 }
 
+/* The usual card DMA (a word at each request, from the card's data register to memory going
+ * up, repeated, no interrupt of its own): the rest of the block at once, as the words one by one
+ * would leave it. False if channel `ch` is set otherwise, or the memory is not plain. */
+static bool card_dma_block(int ch) {
+    Dma *d = &dma[ch];
+    u32 ctl = d->cnt >> 16;
+    if ((d->cnt & 0x1FFFFF) != 1 || !(ctl & (1 << 10)) || !(ctl & (1 << 9)) || (ctl & (1 << 14)) ||
+        ((ctl >> 5) & 3) != 0 || ((ctl >> 7) & 3) != 2 || (d->cur_src & ~3u) != 0x04100010u ||
+        (card_pos & 3) || ((card_len - card_pos) & 3))
+        return false;
+    u32 t = d->cur_dst & ~3u, bytes = card_len - card_pos;
+    for (u32 a = t; a < t + bytes; a = (a | PAGE_MASK) + 1)
+        if (!g_wpage[a >> PAGE_SHIFT]) return false;
+    for (u32 done = 0; done < bytes;) {
+        u32 a = t + done, room = PAGE_MASK + 1 - (a & PAGE_MASK), n = bytes - done < room ? bytes - done : room;
+        memcpy(g_wpage[a >> PAGE_SHIFT] + (a & PAGE_MASK), card_buf + card_pos + done, n);
+        done += n;
+    }
+    d->cur_dst = t + bytes;
+    card_pos = card_len;
+    card_finish();
+    return true;
+}
+
 /* A DMA channel set to "cartridge" start mode copies each word as the card delivers it. */
 static void card_dma_pump(void) {
+    for (int ch = 0; ch < 4; ch++)
+        if (dma_enabled(ch) && dma_mode(ch) == 5) {
+            if ((romctrl & (1u << 31)) && card_pos < card_len && card_dma_block(ch)) return;
+            break;
+        }
     for (int guard = 0; (romctrl & (1u << 31)) && card_pos < card_len && guard < 0x10000; guard++) {
         int ch;
         for (ch = 0; ch < 4; ch++)
@@ -396,7 +425,13 @@ static void card_dma_pump(void) {
 }
 
 /* ---------------------------------------------------------------------------------------------
- * Divider and square root */
+ * Divider and square root
+ *
+ * Worked out when a result (or DIVCNT) is read, not at each write of a parameter: a 64-bit
+ * division set up by 32-bit writes was otherwise made 9 times, and the 3DS has no division
+ * instruction (the game's Vector3fix_Normalize alone took 2 % of the game's time). */
+
+static bool div_dirty, sqrt_dirty;
 
 static void math_div(void) {
     u32 cnt = REG16(0x280);
@@ -445,6 +480,20 @@ static void math_sqrt(void) {
     REG32(0x2B4) = (u32)res;
 }
 
+/* The results, before register `off` is read. */
+static inline void math_settle(u32 off) {
+    if (off < 0x280 || off >= 0x2C0) return;
+    if (off < 0x2B0) {
+        if (div_dirty) {
+            div_dirty = false;
+            math_div();
+        }
+    } else if (sqrt_dirty) {
+        sqrt_dirty = false;
+        math_sqrt();
+    }
+}
+
 /* ---------------------------------------------------------------------------------------------
  * Register access */
 
@@ -487,6 +536,7 @@ u32 io_read16(u32 addr) {
     case 0x606: return (u16)(gpu3d_ram_count() >> 16);
     }
     if (off >= 0x620 && off < 0x6A4) return gpu3d_read(off & ~1u) & 0xFFFF;   /* test and matrix results */
+    math_settle(off);
     return REG16(off & ~1u);
 }
 
@@ -635,8 +685,8 @@ static void write_reg16(u32 off, u32 value) {
         else dma_write_cnt(ch, REG32(0xB8 + 12 * ch));
         return;
     }
-    if (off >= 0x280 && off < 0x2B0) math_div();
-    else if (off >= 0x2B0 && off < 0x2C0) math_sqrt();
+    if (off >= 0x280 && off < 0x2B0) div_dirty = true;
+    else if (off >= 0x2B0 && off < 0x2C0) sqrt_dirty = true;
 }
 
 void io_init(void) {
@@ -647,6 +697,7 @@ void io_init(void) {
         watch_hi = *end == '-' ? IO_OFF((u32)strtoul(end + 1, NULL, 16)) : watch_lo + 2;
     }
     memset(regs, 0, sizeof regs);
+    div_dirty = sqrt_dirty = false;
     ime = ie = iflags = 0;
     REG16(0x130) = 0x3FF;
     REG32(0x304) = 0x0003; /* POWCNT1: LCDs and 2D engine A on */
@@ -655,5 +706,9 @@ void io_init(void) {
 
 void io_set_keys(u16 keys) { keyinput = keys; }
 
-u32 io_reg16(u32 off) { return off < sizeof regs ? REG16(off & ~1u) : 0; }
+u32 io_reg16(u32 off) {
+    if (off >= sizeof regs) return 0;
+    math_settle(off);
+    return REG16(off & ~1u);
+}
 const u16 *io_regs16(u32 off) { return (const u16 *)&regs[off & 0x1FFE]; }

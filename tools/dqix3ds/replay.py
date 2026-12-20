@@ -131,6 +131,8 @@ def replay(session: Path, rom: Path | None, until: int | None, extra_frames: lis
     env["DQIX_MAX_FRAMES"] = str(until)
     if info.get("horloge"):
         env["DQIX_RTC"] = info["horloge"]
+    if info.get("son") != "durees":   # recorded before the sequences played out their length
+        env["DQIX_SND_INSTANT"] = "1"
     if shots:
         env["DQIX_SHOTS"] = ",".join(str(f) for f in shots)
     cmd = [str(exe), str(rom), "--save", str(save), "--lang", info.get("langue", "2")]

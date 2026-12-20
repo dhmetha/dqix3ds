@@ -72,6 +72,41 @@ def broadcast_targets(addresses: list[str]) -> list[str]:
     return targets
 
 
+def announce_sockets(addresses: list[str]) -> list[socket.socket]:
+    """The sockets the announcement leaves by: one bound to each private address of the PC, and
+    one left to the system. With cable and Wi-Fi on the same network, the system sends a
+    broadcast by one of them only, and a box may not pass it on to the Wi-Fi."""
+    socks = []
+    for a in [None] + [a for a in addresses if a]:
+        if a is not None:
+            try:
+                ip = ipaddress.ip_address(a)
+            except ValueError:
+                continue
+            if ip.version != 4 or not ip.is_private or ip.is_loopback:
+                continue
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            if a is not None:
+                s.bind((a, 0))
+        except OSError:
+            s.close()
+            continue
+        socks.append(s)
+    return socks
+
+
+def announce(socks: list[socket.socket], targets: list[str], msg: bytes) -> None:
+    """Sends the announcement once, by each socket to each target."""
+    for s in socks:
+        for t in targets:
+            try:
+                s.sendto(msg, (t, ANNOUNCE_PORT))
+            except OSError:
+                pass
+
+
 def parse_file_line(line: bytes, ops: str = "F") -> tuple[str, str, int]:
     """'F <session>/<name> <size>' -> (session, name, size), checked."""
     return parse_record(line, ops)[1:]
@@ -225,10 +260,12 @@ class ReportReceiver:
 
         self._stop = threading.Event()
         self.targets: list[str] = []
+        self.addresses: list[str] = []
         if announce:
             if addresses is None:
                 from .netinstall import local_addresses
                 addresses = local_addresses()
+            self.addresses = list(addresses)
             self.targets = broadcast_targets(addresses)
             threading.Thread(target=self._announce, daemon=True).start()
 
@@ -243,15 +280,14 @@ class ReportReceiver:
 
     def _announce(self) -> None:
         msg = announce_message(self.port)
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-            s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        socks = announce_sockets(self.addresses)
+        try:
             while not self._stop.is_set():
-                for t in self.targets:
-                    try:
-                        s.sendto(msg, (t, ANNOUNCE_PORT))
-                    except OSError:
-                        pass
+                announce(socks, self.targets, msg)
                 self._stop.wait(1.0)
+        finally:
+            for s in socks:
+                s.close()
 
     def close(self) -> None:
         self._stop.set()

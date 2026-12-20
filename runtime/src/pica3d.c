@@ -38,7 +38,8 @@ typedef struct {
     float u, v;
 } Vtx;
 
-#define MAX_INDICES (GX_MAX_POLYS * 8 * 3)   /* a polygon has 10 vertices at most: 8 triangles */
+#define MAX_INDICES (GX_MAX_POLYS * 8 * 3 + 16384)   /* a polygon has 10 vertices at most: 8 triangles; */
+#define MAX_VERTS (GX_MAX_VERTS + 8192)              /* and room for the edge rings (render3d_inset) */
 
 static enum { G_OFF, G_READY, G_BROKEN } gstate;
 static DVLB_s *dvlb;
@@ -57,7 +58,7 @@ static C3D_TexEnv env_color, env_tex, env_decal;
 
 /* statistics, for the report */
 static u64 frames, polys_drawn, batches, uploads, upload_bytes, evictions, wait_ticks, wait_max;
-static u64 tex_no_slot, tex_init_failed;
+static u64 tex_no_slot, tex_init_failed, edge_splits;
 static bool rgba8_broken;   /* found by the test: translucent textures then go as RGBA5551 */
 static float cmdbuf_peak;
 
@@ -65,7 +66,8 @@ static float cmdbuf_peak;
  * Textures */
 
 typedef struct {
-    u32 key, pal, gen;
+    u32 key, pal, stamp;
+    u64 hash;         /* render3d_texture_changed() */
     u32 last;         /* frame it was last used in */
     bool used;
     C3D_Tex tex;
@@ -158,11 +160,10 @@ static C3D_Tex *texture(const GxList *l, u32 tex, u32 pal, u32 w, u32 h) {
         slot->used = true;
         slot->key = key;
         slot->pal = pal;
-        slot->gen = l->tex_gen + 1;   /* (decoded below) */
         gtex_bytes += slot->tex.size;
     }
     slot->last = (u32)frames;
-    if (slot->gen != l->tex_gen) {
+    if (render3d_texture_changed(l, tex, pal, w, h, fresh, &slot->stamp, &slot->hash)) {
         if (scratch_size < w * h) {
             free(scratch);
             scratch = malloc((size_t)w * h * 4);
@@ -171,7 +172,6 @@ static C3D_Tex *texture(const GxList *l, u32 tex, u32 pal, u32 w, u32 h) {
         }
         render3d_decode_texture(l, scratch, tex, pal, w, h);
         tex_store(&slot->tex, scratch, w, h, slot->tex.fmt == GPU_RGBA8);
-        slot->gen = l->tex_gen;
         uploads++;
         upload_bytes += slot->tex.size;
     }
@@ -245,10 +245,49 @@ static void batch_flush(void) {
     }
 }
 
+/* The polygons that follow are drawn with state s. */
+static void use_state(const State *s) {
+    if (!batch_open || memcmp(s, &batch, sizeof *s) != 0) {
+        batch_flush();
+        batch = *s;
+        batch_first = ni;
+        batch_open = true;
+    }
+}
+
 /* ---------------------------------------------------------------------------------------------
  * Polygons */
 
 static bool wbuffer, highlight;
+
+static inline float clamp01(float v) { return v < 0.0f ? 0.0f : v > 1.0f ? 1.0f : v; }
+
+/* A convex polygon given on the screen (gx.h), as triangles: for the two parts of a polygon with
+ * holes. */
+static void emit_screen(const GxSV *v, int n, u8 va, float tw, float th) {
+    u32 base = nv;
+    for (int k = 0; k < n; k++) {
+        Vtx *o = &vbuf[nv++];
+        float wr = 1.0f / v[k].iw, wc = wr * (1.0f / 4096.0f);
+        o->x = (v[k].x * (1.0f / 128.0f) - 1.0f) * wc;
+        o->y = ((192.0f - v[k].y) * (1.0f / 96.0f) - 1.0f) * wc;
+        o->w = wc;
+        if (wbuffer) o->z = -clamp01(wr * (1.0f / 16777215.0f));
+        else o->z = -clamp01(v[k].z * (1.0f / 16777215.0f)) * wc;
+        float k8 = wr * (255.0f / 63.0f / 65536.0f);
+        o->r = (u8)(clamp01(v[k].r * k8 * (1.0f / 255.0f)) * 255.0f + 0.5f);
+        o->g = (u8)(clamp01(v[k].g * k8 * (1.0f / 255.0f)) * 255.0f + 0.5f);
+        o->b = (u8)(clamp01(v[k].b * k8 * (1.0f / 255.0f)) * 255.0f + 0.5f);
+        o->a = va;
+        o->u = v[k].s * wr * (1.0f / 65536.0f) / tw;
+        o->v = v[k].t * wr * (1.0f / 65536.0f) / th;
+    }
+    for (int k = 1; k + 1 < n; k++) {
+        ibuf[ni++] = (u16)base;
+        ibuf[ni++] = (u16)(base + k);
+        ibuf[ni++] = (u16)(base + k + 1);
+    }
+}
 
 static GPU_TEXTURE_WRAP_PARAM wrap_mode(u32 tex, int axis) {
     if (!((tex >> (16 + axis)) & 1)) return GPU_CLAMP_TO_EDGE;
@@ -278,18 +317,18 @@ static void polygon(const GxList *l, const GxPolygon *p) {
     } else {
         s.pass = PASS_OPAQUE;
     }
-    if (!batch_open || memcmp(&s, &batch, sizeof s) != 0) {
-        batch_flush();
-        batch = s;
-        batch_first = ni;
-        batch_open = true;
-    }
+    /* a polygon with holes: the ring of its edge pixels, which may get an outline, then its inside
+     * (stencil without 0x80), which may not (render3d_inset) */
+    bool split = render3d_has_holes(l, p) && nv + 5u * p->count <= MAX_VERTS &&
+                 ni + 9u * p->count <= MAX_INDICES;
+    GxSV sv[10], in[10];
+    if (!split) use_state(&s);
 
     u32 vp = p->viewport;
     float x1 = (float)(vp & 0xFF), y1 = (float)((vp >> 8) & 0xFF);
     float hw = 0.5f * (float)((int)((vp >> 16) & 0xFF) - (int)(vp & 0xFF) + 1);
     float hh = 0.5f * (float)((int)(vp >> 24) - (int)((vp >> 8) & 0xFF) + 1);
-    float su = 1.0f / (16.0f * (float)tw), sv = 1.0f / (16.0f * (float)th);
+    float su = 1.0f / (16.0f * (float)tw), sv_ = 1.0f / (16.0f * (float)th);
     u8 va = (u8)a8(alpha);
     u32 base = nv;
     for (u32 k = 0; k < p->count; k++) {
@@ -334,7 +373,47 @@ static void polygon(const GxList *l, const GxPolygon *p) {
         o->b = to8(b);
         o->a = va;
         o->u = (float)v->s * su;
-        o->v = (float)v->t * sv;
+        o->v = (float)v->t * sv_;
+        if (split) {   /* the same vertex on the screen, for render3d_inset */
+            GxSV *q = &sv[k];
+            q->x = sx;
+            q->y = 192.0f - sy;
+            q->z = ((float)v->z * iw * 16384.0f + 16383.0f) * 512.0f;
+            q->iw = iw;
+            q->r = (float)r * 65536.0f * iw;
+            q->g = (float)g * 65536.0f * iw;
+            q->b = (float)b * 65536.0f * iw;
+            q->s = (float)v->s * 4096.0f * iw;
+            q->t = (float)v->t * 4096.0f * iw;
+        }
+    }
+    if (split) {
+        int n = (int)p->count;
+        nv = base;   /* (drawn from sv[] instead) */
+        if (render3d_inset(sv, n, in) == n) {
+            edge_splits++;
+            State inside = s;
+            inside.ref &= (u8)~0x80;
+            /* every other polygon starts with its inside: consecutive ones share their batches */
+            bool inside_first = (edge_splits & 1) != 0;
+            for (int part = 0; part < 2; part++) {
+                if ((part == 0) == inside_first) {
+                    use_state(&inside);
+                    emit_screen(in, n, va, (float)tw, (float)th);
+                } else {
+                    use_state(&s);
+                    for (int k = 0; k < n; k++) {
+                        GxSV ring[4] = {sv[k], sv[(k + 1) % n], in[(k + 1) % n], in[k]};
+                        emit_screen(ring, 4, va, (float)tw, (float)th);
+                    }
+                }
+            }
+        } else {   /* all edge */
+            use_state(&s);
+            emit_screen(sv, n, va, (float)tw, (float)th);
+        }
+        polys_drawn++;
+        return;
     }
     for (u32 k = 1; k + 1 < p->count; k++) {
         ibuf[ni++] = (u16)base;
@@ -507,7 +586,7 @@ static bool init(void) {
     target = C3D_RenderTargetCreate(W, H, GPU_RB_RGBA8, GPU_RB_DEPTH24_STENCIL8);
     rb_color = linearAlloc(W * H * 4);
     rb_depth = linearAlloc(W * H * 4);
-    vbuf = linearAlloc(GX_MAX_VERTS * sizeof(Vtx));
+    vbuf = linearAlloc(MAX_VERTS * sizeof(Vtx));
     ibuf = linearAlloc(MAX_INDICES * sizeof(u16));
     if (!target || !rb_color || !rb_depth || !vbuf || !ibuf) {
         LOGW("3d", "pas assez de mémoire pour la puce graphique : 3D en logiciel");
@@ -602,9 +681,10 @@ void pica3d_describe(char *out, size_t size) {
     double wait = frames ? (double)wait_ticks * 1000.0 / SYSCLOCK_ARM11 / (double)frames : 0;
     snprintf(out, size, "puce graphique : %llu images, %llu polygones, %llu lots ; attente du dessin %.2f ms par image "
              "(pire %.2f ms) ; textures : %llu envois (%llu Kio), %llu retirées, %lu Kio gardés, %llu sans place, "
-             "%llu refusées ; commandes %.0f %% au plus",
+             "%llu refusées ; commandes %.0f %% au plus ; %llu polygones à trous en deux parties (bord, intérieur)",
              (unsigned long long)frames, (unsigned long long)polys_drawn, (unsigned long long)batches, wait,
              (double)wait_max * 1000.0 / SYSCLOCK_ARM11, (unsigned long long)uploads,
              (unsigned long long)(upload_bytes >> 10), (unsigned long long)evictions, (unsigned long)(gtex_bytes >> 10),
-             (unsigned long long)tex_no_slot, (unsigned long long)tex_init_failed, (double)cmdbuf_peak * 100.0);
+             (unsigned long long)tex_no_slot, (unsigned long long)tex_init_failed, (double)cmdbuf_peak * 100.0,
+             (unsigned long long)edge_splits);
 }

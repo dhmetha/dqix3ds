@@ -152,7 +152,7 @@ void frontend_vblank(void) {
     gpu2d_vblank();   /* the frame's last lines drawn, before the game changes the graphics */
     if (g_selftest_interp && g_frame == 30) selftest_interp();
     dispatch_track_overlays();
-    gpu3d_frame();
+    gpu3d_vblank();
     diag_frame();
     if (g_frame % 60 == 0) {
         LOGD("image", "image %llu", (unsigned long long)g_frame);
@@ -166,6 +166,11 @@ void frontend_vblank(void) {
     }
     platform_vblank();
     PROF_END();
+}
+
+/* time.c calls this at line 215, where a DS starts rendering the 3D. */
+void frontend_render3d(void) {
+    gpu3d_frame();
 }
 
 void input_set(u32 buttons, bool touching, int x, int y) {

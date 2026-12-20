@@ -58,7 +58,13 @@ Next:
   another through computed jumps that do not return: only its entry point `02195F78` is
   recompiled (`extra_functions` in `config/game.toml`), the rest goes through the interpreter.
   To recompile it, it will have to be treated as a single function whose computed jumps become
-  a `switch` over their known targets.
+  a `switch` over their known targets. Seen on 2026-12-20: it also calls its routines by
+  setting lr itself (`add lr, pc, #4` then `add pc, r8, r3` through a table of offsets, or
+  `b` into the middle of another routine), so everything after the first such call is
+  interpreted; the opening video then runs at 22 to 30 frames per second on New 3DS. In the
+  single function, a call within the decoder becomes "set lr, goto the target" and every
+  return (`bx lr`, `pop {..., pc}`, `ldr pc, [sp], #4`) a `goto` through the `switch`; only
+  a return to the decoder's caller leaves the C function.
 
 Resolved in phase 4: the game did not react to buttons because the simulated ARM7 wrote X, Y
 and the debug button in the layout of the hardware register; the game saw them as permanently
@@ -71,7 +77,10 @@ pressed and closed the title screen.
 - [ ] Recompiled ARM7, communication between the two processors. For now, a simulated ARM7
       (`runtime/src/arm7.c`) answers the startup synchronization, save requests, the touch
       screen, the clock (console date and time) and the sound command lists (without playing
-      any sound)
+      any sound). Since 2026-12-20 each music and jingle still lasts as long as on a DS (the
+      sequences are timed, players active, tick counters and variables kept): the game waits on
+      them, and the church save never completed while every tune ended at once. Sessions
+      recorded before replay with the old timing (`son=` line of `session.txt`)
 
 **Expected result:** the game runs on PC, goes through its frames one after another and reads
 its files.
@@ -193,7 +202,41 @@ of its time is spent in the interpreter (see the lead in phase 2).
         functions);
       - while a 3D list waits to be drawn, a texture bank the game takes back is copied for it
         first (`render3d_vram_changing`); `DQIX_3D_LATE=1` draws the 3D one frame late on PC,
-        as on the console.
+        as on the console;
+      - on the third core, the 3D's thread goes before the 2D's: with the 2D first, the world
+        was redrawn only 5 to 20 times a second;
+      - the game no longer waits for the 2D past the end of its frame: a frame the 2D's thread
+        cannot take is not drawn. With 3D (the game draws it every other frame), only the
+        frames that bring a new 3D picture are given to the 2D, which first waits for that
+        picture; the status line shows the new 3D pictures per second;
+      - the sprites on each line are listed once per frame (they were looked for among the
+        128 at each line); without any layer a pixel could be blended with, the layer under
+        each pixel is not kept;
+      - while the game reads a file, the next pieces of the ROM are read ahead by a thread;
+        the pieces are now 16 KiB (48 kept): entering an area, the game reads a few KiB in six
+        places at once, and six 64 KiB pieces took 50 ms;
+      - on the third core, less work per picture: the GPU's picture goes straight to the
+        compositor's form where neither outline nor fog applies, empty runs of a layer are
+        skipped four pixels at a time, the pixels no effect can change are copied as they are,
+        and the pictures go to the console's screens two pixels per write;
+      - the console's sampler counts the 3D when it runs (it was counted as 2D when it
+        interrupted it) and splits the 2D into sprites, backgrounds and composition;
+      - the 3D list swapped at a VBlank goes to the renderer at line 215, where a DS starts
+        drawing it: the textures the game uploads during the VBlank are then in place (taken
+        at the VBlank, a list showed the old contents of a fresh texture for one frame). Each
+        2D frame shows the 3D list handed over before its VBlank, as on a DS, whatever the
+        timing of the threads;
+      - outlines follow the DS: only the pixels on the edge of the polygon that drew them can
+        get one. A polygon whose texture has holes is drawn as the ring of its edge pixels and
+        its inside (`render3d_inset`); the text, 16×16 textured squares, was otherwise
+        outlined inside each letter, dark and hard to read;
+      - the divider and square root registers are worked out when read: a 64-bit division
+        set up by 32-bit writes was made 9 times (2 % of the game's time in
+        `Vector3fix_Normalize` alone); the usual card DMA copies a whole block at once;
+      - at each new link with the PC, the network thread reads the session files itself:
+        read by the game's thread, they held it up 150 to 300 ms;
+      - after a switch between the game's threads, the sampler counts the time to the thread
+        that resumes (it went to the divider's context function).
       PC profiler: `DQIX_PROFILE=<file>`, then `tools/profile.py`
 - [x] `.cia` with icon and title taken from your ROM (banner: the top of the title screen,
       logo in the game's 5 languages), installed and launched on New 3DS; since 2026-12-19,

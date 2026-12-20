@@ -541,7 +541,9 @@ static void write_report(const char *end) {
         gpu2d_copy_stats(&copy_ms, &copy_kib);
         if (copy_kib > 0)
             fprintf(f, "2D : mémoire graphique copiée à chaque VBlank pour être dessinée pendant l'image suivante : "
-                    "%.0f Kio, %.2f ms\n", copy_kib, copy_ms);
+                    "%.0f Kio, %.2f ms ; images non dessinées : %llu sans nouvelle image 3D, %llu le fil de la 2D étant "
+                    "encore sur la précédente\n",
+                    copy_kib, copy_ms, (unsigned long long)gpu2d_sync_skips(), (unsigned long long)gpu2d_busy_drops());
     }
 #ifdef __3DS__
     if (io_ready)
@@ -857,6 +859,7 @@ const char *diag_open(const DiagStart *st) {
     fprintf(f, "jeu=%s\n", g_version.code);   /* the version of the game: replay takes the same ROM */
     fprintf(f, "horloge=%04d-%02d-%02d %02d:%02d:%02d\n", y, mo, d, h, mi, s);
     fprintf(f, "langue=%d\n", st->language);
+    fprintf(f, "son=durees\n");   /* the sequences play out their length (an older session: at once) */
     fprintf(f, "nom=");
     for (int i = 0; i < 10 && st->user_name && st->user_name[i]; i++) fprintf(f, "%04X", st->user_name[i]);
     fprintf(f, "\n");

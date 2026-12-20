@@ -38,8 +38,9 @@ static void sampler_main(void *arg) {
     (void)arg;
     for (;;) {
         svcSleepThread(500000);   /* 0.5 ms: each look also costs the third core a thread switch */
-        u8 a = g_core2_2d;
-        if (a == C2_IDLE) a = g_core2_3d;
+        /* the 3D's thread, when it computes, is the one running (higher priority) */
+        u8 d3 = g_core2_3d, d2 = g_core2_2d;
+        u8 a = (d3 == C2_3D_POLYGONS || d3 == C2_3D_AFTER) ? d3 : d2 != C2_IDLE ? d2 : d3;
         if (a < C2_COUNT) core2[a]++;
         u32 k = (u32)(uintptr_t)g_prof_fn;
         u32 rp = ring_pos;
@@ -189,7 +190,12 @@ void sampler_report(FILE *f) {
     if (lost) fprintf(f, "(%lu échantillons perdus : table pleine)\n", (unsigned long)lost);
     static const char *const core2_names[C2_COUNT] = {
         [C2_IDLE] = "libre",
-        [C2_2D_LINES] = "2D : lignes",
+        [C2_2D_LINES] = "2D : lignes (le reste : luminosité, préparation)",
+        [C2_2D_OBJS] = "2D : sprites et fenêtres",
+        [C2_2D_BGS] = "2D : fonds et ligne 3D",
+        [C2_2D_COMPOSE] = "2D : superposition, fond de couleur",
+        [C2_2D_PAINT] = "2D : superposition, couches posées",
+        [C2_2D_FINAL] = "2D : superposition, mélanges et effets",
         [C2_2D_PICTURES] = "2D : images vers les écrans de la console",
         [C2_3D_POLYGONS] = "3D : polygones et textures pour la puce graphique",
         [C2_3D_GPU] = "3D : attente de la puce graphique (libre)",

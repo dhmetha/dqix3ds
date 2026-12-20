@@ -119,7 +119,9 @@ changes nothing lets time advance to the next interrupt.
   as a fallback. DS textures, which use palettes that the PICA200 does not support, are
   converted and cached.
 - DS effects: outlines (edge marking) and fog are applied afterwards on the read-back image,
-  using depth and stencil; toon shading, transparency and shadow polygons follow the DS.
+  using depth and stencil; toon shading, transparency and shadow polygons follow the DS. As on
+  a DS, only pixels on the edge of their polygon can be outlined: the stencil's top bit marks
+  them, and a polygon with transparent texels is drawn as an edge ring and an inside.
 
 **Sound.** The ARM7 is recompiled like the ARM9. Its 16 sound channels are mixed by the runtime
 and then played by the 3DS DSP. All of this runs on a core separate from the game.

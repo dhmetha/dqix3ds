@@ -53,6 +53,10 @@ typedef struct {
 } Picture;
 static Picture pics[3];
 static int pic_shown = -1, pic_latest = -1;
+static u32 pic_seq[3];         /* the list each picture was drawn from */
+static int pic_target = -1;    /* the picture being drawn (3DS worker) */
+static u64 late_pairs;         /* frames that showed a newer 3D picture: theirs was gone */
+static volatile u32 drawn_seq; /* the newest list drawn (3DS: by the worker) */
 static bool async;
 
 static GxList *queued;   /* the next list for the worker (PC with DQIX_3D_LATE: drawn at the next VBlank) */
@@ -93,7 +97,8 @@ static inline u16 pal_color(const GxList *l, u32 addr) {
 }
 
 typedef struct {
-    u32 key, pal, gen;
+    u32 key, pal, stamp;
+    u64 hash;
     u32 w, h;
     u32 *texels;
 } TexEntry;
@@ -106,7 +111,7 @@ static u32 TEX_BUDGET = 2u << 20;   /* texels kept, at most (4 bytes each); less
 #endif
 static TexEntry tex_cache[TEX_ENTRIES];
 static u32 tex_texels;
-static u64 tex_decodes, tex_decoded_texels, tex_flushes;
+static u64 tex_decodes, tex_decoded_texels, tex_flushes, tex_checked, tex_same;
 
 static void tex_flush(void) {
     tex_flushes++;
@@ -221,6 +226,103 @@ void render3d_decode_texture(const GxList *l, u32 *out, u32 tex, u32 pal, u32 w,
     decode(l, out, tex, tex >> 26 == 7 ? 0 : pal, w, h);
 }
 
+/* The bytes a texture reads, hashed: words, two 32-bit hashes side by side. */
+static inline u64 mix_words(u64 h, const u32 *p, u32 n) {
+    u32 a = (u32)h, b = (u32)(h >> 32);
+    for (u32 i = 0; i < n; i++) {
+        a = (a ^ p[i]) * 0x01000193u;
+        b = ((b << 5) | (b >> 27)) + p[i] * 0x9E3779B1u;
+    }
+    return (u64)b << 32 | a;
+}
+
+/* Texture memory: four slots of 128 KiB (addresses wrap at 512 KiB, as tex_byte()). The
+ * addresses and sizes of textures are multiples of 4. */
+static u64 hash_tex_mem(const GxList *l, u32 addr, u32 size, u64 h) {
+    while (size) {
+        addr &= 0x7FFFF;
+        u32 in = 0x20000 - (addr & 0x1FFFF), n = size < in ? size : in;
+        const u8 *s = __atomic_load_n(&l->tex_slot[addr >> 17], __ATOMIC_ACQUIRE);
+        if (s) h = mix_words(h, (const u32 *)(const void *)(s + (addr & 0x1FFFF)), n / 4);
+        else h = mix_words(h ^ 0x5A5A5A5Au, &n, 1);
+        addr += n;
+        size -= n;
+    }
+    return h;
+}
+
+/* Palette memory: six slots of 16 KiB (as pal_color()). */
+static u64 hash_pal_mem(const GxList *l, u32 addr, u32 size, u64 h) {
+    while (size) {
+        addr &= 0x1FFFF;
+        u32 slot = addr >> 14, in = 0x4000 - (addr & 0x3FFF), n = size < in ? size : in;
+        const u8 *s = slot < 6 ? __atomic_load_n(&l->pal_slot[slot], __ATOMIC_ACQUIRE) : NULL;
+        if (s) h = mix_words(h, (const u32 *)(const void *)(s + (addr & 0x3FFF)), n / 4);
+        else h = mix_words(h ^ 0xA5A5A5A5u, &n, 1);
+        addr += n;
+        size -= n;
+    }
+    return h;
+}
+
+/* The newest generation among the slots of [addr, addr + size). */
+static u32 newest_gen(const u32 *gens, u32 slots, u32 shift, u32 addr, u32 size) {
+    u32 m = 0, span = 1u << shift;
+    for (u32 off = 0; off < size;) {
+        u32 a = addr + off, slot = (a >> shift) % slots;
+        if (gens[slot] > m) m = gens[slot];
+        off += span - (a & (span - 1));
+    }
+    return m;
+}
+
+bool render3d_texture_changed(const GxList *l, u32 tex, u32 palbase, u32 w, u32 h, bool fresh, u32 *stamp, u64 *hash) {
+    static const u8 bits[8] = {0, 8, 2, 4, 8, 2, 8, 16};   /* per texel, by format */
+    static const u16 pal_bytes[8] = {0, 64, 8, 32, 512, 0, 16, 0};
+    u32 fmt = (tex >> 26) & 7, addr = (tex & 0xFFFF) << 3;
+    u32 pal = fmt == 2 ? palbase << 3 : palbase << 4;
+    u32 bytes = w * h * bits[fmt] / 8;
+    u32 iaddr = 0, ibytes = 0;
+    if (fmt == 5) {   /* the index words, in slot 1 */
+        iaddr = 0x20000 + ((addr & 0x1FFFF) >> 1) + (((addr >> 17) & 3) == 2 ? 0x10000 : 0);
+        ibytes = w * h / 8;
+    }
+    u32 m = newest_gen(l->tex_slot_gen, 4, 17, addr, bytes);
+    if (ibytes) {
+        u32 mi = newest_gen(l->tex_slot_gen, 4, 17, iaddr, ibytes);
+        if (mi > m) m = mi;
+    }
+    if (fmt == 5)
+        for (int i = 0; i < 6; i++) m = l->pal_slot_gen[i] > m ? l->pal_slot_gen[i] : m;
+    else if (pal_bytes[fmt]) {
+        u32 mp = newest_gen(l->pal_slot_gen, 6, 14, pal & 0x1FFFF, pal_bytes[fmt]);
+        if (mp > m) m = mp;
+    }
+    if (!fresh && *stamp == m) return false;
+    *stamp = m;
+    u64 hs = hash_tex_mem(l, addr, bytes, 0x811C9DC5ull | (u64)fmt << 40);
+    if (ibytes) {
+        hs = hash_tex_mem(l, iaddr, ibytes, hs);
+        u32 top = 0;   /* the 4x4 format reads up to 4 colours from palette words its indexes name */
+        for (u32 i = 0; i < ibytes; i += 2) {
+            u32 info = tex_half(l, iaddr + i) & 0x3FFF;
+            if (info > top) top = info;
+        }
+        hs = hash_pal_mem(l, pal, top * 4 + 8, hs);
+    } else if (pal_bytes[fmt]) {
+        hs = hash_pal_mem(l, pal, pal_bytes[fmt], hs);
+    }
+    if (!fresh) {
+        tex_checked++;
+        if (hs == *hash) {
+            tex_same++;
+            return false;
+        }
+    }
+    *hash = hs;
+    return true;
+}
+
 /* The decoded texture of a polygon, from the cache. */
 static const u32 *texture(const GxList *l, u32 tex, u32 pal, u32 w, u32 h) {
     u32 fmt = (tex >> 26) & 7;
@@ -231,10 +333,8 @@ static const u32 *texture(const GxList *l, u32 tex, u32 pal, u32 w, u32 h) {
     for (int probe = 0; probe < 8; probe++) {
         TexEntry *e = &tex_cache[(hash + probe) % TEX_ENTRIES];
         if (e->key == key && e->pal == pal) {
-            if (e->gen != l->tex_gen) {
+            if (render3d_texture_changed(l, tex, pal, w, h, false, &e->stamp, &e->hash))
                 decode(l, e->texels, tex, pal, w, h);
-                e->gen = l->tex_gen;
-            }
             return e->texels;
         }
         if (!e->key && !free_slot) free_slot = e;
@@ -249,10 +349,10 @@ static const u32 *texture(const GxList *l, u32 tex, u32 pal, u32 w, u32 h) {
         t = malloc((size_t)w * h * 4);
         if (!t) return NULL;
     }
+    render3d_texture_changed(l, tex, pal, w, h, true, &free_slot->stamp, &free_slot->hash);
     decode(l, t, tex, pal, w, h);
     free_slot->key = key;
     free_slot->pal = pal;
-    free_slot->gen = l->tex_gen;
     free_slot->w = w;
     free_slot->h = h;
     free_slot->texels = t;
@@ -350,6 +450,8 @@ static inline bool depth_pass(const Poly *P, u32 z, u32 old) {
     return z < old;
 }
 
+static u32 plot_edge = A_EDGE;   /* A_EDGE: the pixels drawn now are on their polygon's edge */
+
 static inline void plot(const Poly *P, int i, u32 z, u32 col) {
     u32 a = col >> 24;
     if (a == 0) return;
@@ -358,7 +460,7 @@ static inline void plot(const Poly *P, int i, u32 z, u32 col) {
     if (a == 31) {   /* opaque pixel, also of a translucent polygon */
         cbuf[i] = col;
         zbuf[i] = z;
-        abuf[i] = (at & A_STENCIL) | P->id | A_EDGE | (P->fog ? A_FOG : 0);
+        abuf[i] = (at & A_STENCIL) | P->id | plot_edge | (P->fog ? A_FOG : 0);
         return;
     }
     if ((at & A_TRANS) && ((at >> A_TRANS_ID_SHIFT) & 0x3F) == P->id) return;   /* same mesh: once */
@@ -512,29 +614,20 @@ static void setup_poly(const GxList *l, const GxPolygon *p, Poly *P) {
     }
 }
 
-static u64 polys_drawn;
+static u64 polys_drawn, edge_splits;
 
-static void draw_polygon(const GxList *l, const GxPolygon *p) {
-    if (((p->attr >> 16) & 31) == 0) return;   /* wireframe: not drawn yet */
-    Poly P;
-    setup_poly(l, p, &P);
-
+/* The polygon's vertices on the screen. */
+static void screen_vertices(const GxList *l, const GxPolygon *p, GxSV *out) {
     u32 vp = p->viewport;
     float x1 = (float)(vp & 0xFF), y1 = (float)((vp >> 8) & 0xFF);
     float hw = 0.5f * (float)((int)((vp >> 16) & 0xFF) - (int)(vp & 0xFF) + 1);
     float hh = 0.5f * (float)((int)(vp >> 24) - (int)((vp >> 8) & 0xFF) + 1);
-
-    /* screen positions and the values to interpolate */
-    Attr sv[10];
-    float sy[10];
-    int n = p->count;
-    float ymin = 1e9f, ymax = -1e9f;
-    for (int k = 0; k < n; k++) {
+    for (int k = 0; k < p->count; k++) {
         const GxVertex *v = &l->v[p->first + k];
         float iw = 1.0f / (float)(v->w > 0 ? v->w : 1);
-        Attr *o = &sv[k];
+        GxSV *o = &out[k];
         o->x = ((float)v->x * iw + 1.0f) * hw + x1;
-        sy[k] = 192.0f - (((float)v->y * iw + 1.0f) * hh + y1);
+        o->y = 192.0f - (((float)v->y * iw + 1.0f) * hh + y1);
         o->z = (float)v->z * iw * 8388608.0f + 8388096.0f;   /* ((z/w) * 0x4000 + 0x3FFF) * 0x200 */
         o->iw = iw;
         o->r = (float)v->r * 65536.0f * iw;
@@ -542,6 +635,124 @@ static void draw_polygon(const GxList *l, const GxPolygon *p) {
         o->b = (float)v->b * 65536.0f * iw;
         o->s = (float)v->s * 4096.0f * iw;   /* 1/16 texel -> 16.16 texels */
         o->t = (float)v->t * 4096.0f * iw;
+    }
+}
+
+/* Can the polygon have transparent texels among its opaque pixels? (A decal polygon cannot: where
+ * its texture is transparent, its own colour shows.) Inside the others, every neighbour of a pixel
+ * is the polygon itself or something nearer: all their pixels may get an outline. */
+bool render3d_has_holes(const GxList *l, const GxPolygon *p) {
+    u32 fmt = (p->tex >> 26) & 7, mode = (p->attr >> 4) & 3;
+    if (!(l->disp3dcnt & (1 << 5)) || !(l->disp3dcnt & 1) || fmt == 0 || mode == 1 || mode == 3 ||
+        ((p->attr >> 16) & 31) != 31)
+        return false;
+    if (fmt >= 2 && fmt <= 4) return (p->tex >> 29) & 1;   /* palette colour 0 transparent */
+    return true;                                           /* alpha formats, 4x4 blocks, direct colour */
+}
+
+/* The values at point (x, y) of polygon v, as the drawing interpolates them: along the edges,
+ * then along the row. */
+static bool sv_at(const GxSV *v, int n, float x, float y, GxSV *out) {
+    GxSV L = {0}, R = {0};
+    int found = 0;
+    for (int k = 0; k < n; k++) {
+        const GxSV *a = &v[k], *b = &v[(k + 1) % n];
+        if (a->y > b->y) {
+            const GxSV *t = a;
+            a = b;
+            b = t;
+        }
+        if (y < a->y || y > b->y || b->y - a->y < 1e-6f) continue;
+        float f = (y - a->y) / (b->y - a->y);
+        GxSV e = {a->x + (b->x - a->x) * f, y, a->z + (b->z - a->z) * f, a->iw + (b->iw - a->iw) * f,
+                  a->r + (b->r - a->r) * f, a->g + (b->g - a->g) * f, a->b + (b->b - a->b) * f,
+                  a->s + (b->s - a->s) * f, a->t + (b->t - a->t) * f};
+        if (!found) L = R = e;
+        else if (e.x < L.x) L = e;
+        else if (e.x > R.x) R = e;
+        found++;
+    }
+    if (found < 2) return false;
+    float span = R.x - L.x, f = span > 1e-6f ? (x - L.x) / span : 0.0f;
+    *out = (GxSV){x, y, L.z + (R.z - L.z) * f, L.iw + (R.iw - L.iw) * f, L.r + (R.r - L.r) * f,
+                  L.g + (R.g - L.g) * f, L.b + (R.b - L.b) * f, L.s + (R.s - L.s) * f, L.t + (R.t - L.t) * f};
+    return true;
+}
+
+/* The corners of the polygon's inside: each edge moved inwards by the width of its row of edge
+ * pixels (one pixel across, or one along the axis it runs closest to: the pixels a neighbour of
+ * which is outside). 0 when there is no inside (a thin polygon is all edge). */
+int render3d_inset(const GxSV *v, int n, GxSV *in) {
+    if (n < 3 || n > 10) return 0;
+    float cx = 0, cy = 0, area2 = 0;
+    for (int k = 0; k < n; k++) {
+        cx += v[k].x;
+        cy += v[k].y;
+        area2 += v[k].x * v[(k + 1) % n].y - v[(k + 1) % n].x * v[k].y;
+    }
+    if (area2 > -8.0f && area2 < 8.0f) return 0;   /* (less than 4 pixels) */
+    cx /= (float)n;
+    cy /= (float)n;
+    float nx[10], ny[10], c[10];
+    for (int k = 0; k < n; k++) {
+        const GxSV *a = &v[k], *b = &v[(k + 1) % n];
+        float dx = b->x - a->x, dy = b->y - a->y, len = sqrtf(dx * dx + dy * dy);
+        if (len < 1e-3f) return 0;
+        float ux = -dy / len, uy = dx / len;
+        if (ux * (cx - a->x) + uy * (cy - a->y) < 0) {   /* inwards */
+            ux = -ux;
+            uy = -uy;
+        }
+        float ax = ux < 0 ? -ux : ux, ay = uy < 0 ? -uy : uy;
+        nx[k] = ux;
+        ny[k] = uy;
+        c[k] = ux * a->x + uy * a->y + (ax > ay ? ax : ay);
+    }
+    for (int k = 0; k < n; k++) {
+        int a = (k + n - 1) % n;
+        float det = nx[a] * ny[k] - ny[a] * nx[k];
+        if (det > -1e-3f && det < 1e-3f) return 0;   /* (edges in a line) */
+        float px = (c[a] * ny[k] - ny[a] * c[k]) / det, py = (nx[a] * c[k] - c[a] * nx[k]) / det;
+        for (int j = 0; j < n; j++)
+            if (nx[j] * px + ny[j] * py < c[j] - 1e-3f) return 0;   /* the inside folded over: none */
+        if (!sv_at(v, n, px, py, &in[k])) return 0;
+    }
+    return n;
+}
+
+static void raster(const Poly *P, const GxSV *v, int n);
+
+static void draw_polygon(const GxList *l, const GxPolygon *p) {
+    if (((p->attr >> 16) & 31) == 0) return;   /* wireframe: not drawn yet */
+    Poly P;
+    setup_poly(l, p, &P);
+    GxSV sv[10], in[10];
+    int n = p->count;
+    screen_vertices(l, p, sv);
+    polys_drawn++;
+    if (render3d_has_holes(l, p) && render3d_inset(sv, n, in) == n) {
+        edge_splits++;
+        plot_edge = A_EDGE;
+        for (int k = 0; k < n; k++) {
+            GxSV ring[4] = {sv[k], sv[(k + 1) % n], in[(k + 1) % n], in[k]};
+            raster(&P, ring, 4);
+        }
+        plot_edge = 0;
+        raster(&P, in, n);
+        plot_edge = A_EDGE;
+        return;
+    }
+    raster(&P, sv, n);
+}
+
+/* Draws the convex polygon v. */
+static void raster(const Poly *P, const GxSV *v, int n) {
+    Attr sv[10];
+    float sy[10];
+    float ymin = 1e9f, ymax = -1e9f;
+    for (int k = 0; k < n; k++) {
+        sv[k] = (Attr){v[k].x, v[k].z, v[k].iw, v[k].r, v[k].g, v[k].b, v[k].s, v[k].t};
+        sy[k] = v[k].y;
         if (sy[k] < ymin) ymin = sy[k];
         if (sy[k] > ymax) ymax = sy[k];
     }
@@ -550,7 +761,6 @@ static void draw_polygon(const GxList *l, const GxPolygon *p) {
     if (ya < 0) ya = 0;
     if (yb > H) yb = H;
     if (yb <= ya) return;
-    polys_drawn++;
 
     /* the edges, top to bottom, with their slopes per row */
     struct { float y0, y1; Attr a, d; } edge[10];
@@ -582,7 +792,7 @@ static void draw_polygon(const GxList *l, const GxPolygon *p) {
             else if (e.x > R.x) R = e;
             found++;
         }
-        if (found >= 2) draw_span(&P, y, &L, &R);
+        if (found >= 2) draw_span(P, y, &L, &R);
     }
 }
 
@@ -591,14 +801,14 @@ static u32 clear_depth24(const GxList *l) {
     return d * 0x200 + ((d + 1) / 0x8000) * 0x1FF;
 }
 
-/* Outlines (DISP3DCNT bit 5): an opaque pixel in front of a neighbour of another polygon ID
- * (or of the rear plane) takes the edge colour of its ID. Each pair of neighbours is looked at
- * once, from its left or upper pixel. */
+/* Outlines (DISP3DCNT bit 5): an opaque pixel on the edge of its polygon (A_EDGE, see
+ * render3d_inset), in front of a neighbour of another polygon ID (or of the rear plane), takes the
+ * edge colour of its ID. Each pair of neighbours is looked at once, from its left or upper pixel. */
 static void edges(const GxList *l) {
     u32 clear_id = (l->clear_color >> 24) & 0x3F, clear_z = clear_depth24(l);
     static u8 marked[W * H];
     memset(marked, 0, sizeof marked);
-#define ID_OF(a) (((a) & A_EDGE) ? ((a) & A_OPAQUE_ID) : clear_id)
+#define ID_OF(a) ((a) & A_OPAQUE_ID)   /* (the rear plane's: the clear ID) */
 #define PAIR(i, j)                                                       \
     do {                                                                 \
         u32 ai = abuf[i], aj = abuf[j];                                  \
@@ -684,35 +894,44 @@ static inline u16 color15(u32 c) {
                  (((c >> 16) & 0xFF) >> 1) << 10);
 }
 
-/* A picture from the GPU to the compositor, with the outlines and the fog: what filling cbuf,
- * zbuf and abuf, then edges(), fog() and the conversion would give, in one pass over the GPU's
- * words (on the 3DS's third core, seven passes over 192 KiB arrays were most of the 3D's time). */
-static void finish_gpu(const GxList *l, const GpuPicture *g, Picture *out) {
-    const bool do_edges = (l->disp3dcnt & (1 << 5)) && g->depth, do_fog = (l->disp3dcnt & (1 << 7)) && g->depth;
-    const bool low = g->stencil_low;
+/* One variant of finish_gpu(): `low` (where the stencil sits in the depth word), with or without the
+ * depth, outlines, fog; constants once inlined, so each variant has its own loop. A pixel that
+ * neither outline nor fog touches goes straight from the GPU's word to the compositor's form. */
+static inline __attribute__((always_inline)) void finish_rows(const GxList *l, const GpuPicture *g, Picture *out,
+                                                              const bool depth, const bool low,
+                                                              const bool do_edges, const bool do_fog,
+                                                              const u8 *density_of) {
     const u32 clear_id = (l->clear_color >> 24) & 0x3F, clear_z = clear_depth24(l);
     u32 colors[8];
     for (int k = 0; k < 8; k++) colors[k] = rgb6(l->edge_color[k], 0);
     const bool alpha_only = (l->disp3dcnt >> 6) & 1;
     const u32 fc = rgb6(l->fog_color & 0x7FFF, (l->fog_color >> 16) & 31);
-    u8 density_of[0x8000 >> 5];
-    if (do_fog) fog_densities(l, density_of);
+    const u32 slow = (do_edges ? 0x80u : 0) | (do_fog ? 0x40u : 0);
 #define Z_OF(px) (low ? (px) >> 8 : (px) & 0xFFFFFFu)
 #define ST_OF(px) (low ? (px) & 0xFFu : (px) >> 24)
-#define ID_OF(px) ((ST_OF(px) & 0x80) ? (ST_OF(px) & 0x3F) : clear_id)   /* a neighbour's, for the outlines */
+#define ID_OF(px) (ST_OF(px) & 0x3F)   /* a neighbour's, for the outlines (the rear plane's: the clear ID) */
 #define ROW(y) ((g->rows_flip ? H - 1 - (y) : (y)) * W)
     for (int y = 0; y < H; y++) {
         const u32 *crow = g->color + ROW(y);
-        const u32 *drow = g->depth ? g->depth + ROW(y) : NULL;
-        const u32 *up = g->depth && y > 0 ? g->depth + ROW(y - 1) : NULL;
-        const u32 *down = g->depth && y + 1 < H ? g->depth + ROW(y + 1) : NULL;
+        const u32 *drow = depth ? g->depth + ROW(y) : NULL;
+        const u32 *up = depth && y > 0 ? g->depth + ROW(y - 1) : NULL;
+        const u32 *down = depth && y + 1 < H ? g->depth + ROW(y + 1) : NULL;
         u16 *oc = out->color + y * W;
         u8 *oa = out->alpha + y * W;
-        for (int x = 0; x < W; x++) {
-            u32 px = crow[x];
-            u32 c = (px >> 26) | ((px >> 18) & 0x3F) << 8 | ((px >> 10) & 0x3F) << 16 | ((px & 0xFF) >> 3) << 24;
-            if (drow) {
-                u32 d = drow[x], st = ST_OF(d);
+        for (int x0 = 0; x0 < W; x0 += 8) {
+            /* the words come from memory the GPU wrote: asked for a few cache lines ahead */
+            __builtin_prefetch(crow + x0 + 32);
+            if (depth) __builtin_prefetch(drow + x0 + 32);
+            for (int x = x0; x < x0 + 8; x++) {
+                u32 px = crow[x];
+                u32 d = depth ? drow[x] : 0, st = depth ? ST_OF(d) : 0;
+                if (!(st & slow)) {
+                    u32 a5 = (px & 0xFF) >> 3;
+                    oa[x] = (u8)a5;
+                    oc[x] = (u16)((a5 ? 0x8000 : 0) | (px >> 27) | ((px >> 19) & 31) << 5 | ((px >> 11) & 31) << 10);
+                    continue;
+                }
+                u32 c = (px >> 26) | ((px >> 18) & 0x3F) << 8 | ((px >> 10) & 0x3F) << 16 | ((px & 0xFF) >> 3) << 24;
                 if (do_edges && (st & 0x80)) {
                     u32 id = st & 0x3F, z = Z_OF(d);
                     bool rear = clear_id != id && z < clear_z;   /* the rear plane, beyond the border */
@@ -726,15 +945,38 @@ static void finish_gpu(const GxList *l, const GpuPicture *g, Picture *out) {
                     u32 density = density_of[Z_OF(d) >> 14];
                     if (density) c = fogged(c, fc, density, alpha_only);
                 }
+                oa[x] = (u8)(c >> 24);
+                oc[x] = color15(c);
             }
-            oa[x] = (u8)(c >> 24);
-            oc[x] = color15(c);
         }
     }
 #undef Z_OF
 #undef ST_OF
 #undef ID_OF
 #undef ROW
+}
+
+/* A picture from the GPU to the compositor, with the outlines and the fog: what filling cbuf,
+ * zbuf and abuf, then edges(), fog() and the conversion would give, in one pass over the GPU's
+ * words (on the 3DS's third core, seven passes over 192 KiB arrays were most of the 3D's time). */
+static void finish_gpu(const GxList *l, const GpuPicture *g, Picture *out) {
+    const bool do_edges = (l->disp3dcnt & (1 << 5)) && g->depth, do_fog = (l->disp3dcnt & (1 << 7)) && g->depth;
+    u8 density_of[0x8000 >> 5];
+    if (do_fog) fog_densities(l, density_of);
+    if (!g->depth) {
+        finish_rows(l, g, out, false, false, false, false, density_of);
+        return;
+    }
+    switch ((g->stencil_low ? 4 : 0) | (do_edges ? 2 : 0) | (do_fog ? 1 : 0)) {
+    case 0: finish_rows(l, g, out, true, false, false, false, density_of); break;
+    case 1: finish_rows(l, g, out, true, false, false, true, density_of); break;
+    case 2: finish_rows(l, g, out, true, false, true, false, density_of); break;
+    case 3: finish_rows(l, g, out, true, false, true, true, density_of); break;
+    case 4: finish_rows(l, g, out, true, true, false, false, density_of); break;
+    case 5: finish_rows(l, g, out, true, true, false, true, density_of); break;
+    case 6: finish_rows(l, g, out, true, true, true, false, density_of); break;
+    default: finish_rows(l, g, out, true, true, true, true, density_of); break;
+    }
 }
 
 static int poly_order_cmp(const void *pa, const void *pb) {
@@ -869,6 +1111,7 @@ static void release(GxList *l) {
 }
 
 #ifdef __3DS__
+static LightEvent drawn_ev;   /* a picture was finished */
 static void worker_main(void *arg) {
     (void)arg;
     for (;;) {
@@ -880,17 +1123,44 @@ static void worker_main(void *arg) {
         queued = NULL;
         drawing = l;
         int target = free_picture();
+        pic_target = l ? target : -1;
         UNLOCK();
         if (!l) continue;
         render(l, &pics[target]);
         LOCK();
         pic_latest = target;
+        pic_seq[target] = l->seq;
+        pic_target = -1;
         drawing = NULL;
+        drawn_seq = l->seq;
         l->state = L_FREE;
         UNLOCK();
+        LightEvent_Signal(&drawn_ev);
     }
 }
 #endif
+
+/* The 2D's thread, before a frame (same core, lower priority): waits, `max_ns` at most, for the
+ * list the game handed over to be drawn, so the frame shows it. */
+void render3d_wait_drawn(u32 seq, long long max_ns) {
+#ifdef __3DS__
+    if (!async) return;
+    u64 t0 = svcGetSystemTick();
+    for (;;) {
+        LOCK();
+        /* (a list replaced before it was drawn: the newer one stands for it) */
+        bool pending = (s32)(drawn_seq - seq) < 0 && (queued || drawing);
+        UNLOCK();
+        if (!pending) return;
+        long long left = max_ns - (long long)((svcGetSystemTick() - t0) * 1000000000ull / SYSCLOCK_ARM11);
+        if (left <= 0) return;
+        LightEvent_WaitTimeout(&drawn_ev, left);
+    }
+#else
+    (void)seq;
+    (void)max_ns;
+#endif
+}
 
 void render3d_init(void) {
 #ifndef __3DS__
@@ -903,9 +1173,12 @@ void render3d_init(void) {
     if (!n3ds) TEX_BUDGET = 1u << 20;
     if (n3ds) {
         LightEvent_Init(&wake, RESET_ONESHOT);
+        LightEvent_Init(&drawn_ev, RESET_ONESHOT);
         s32 prio = 0x30;
         svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
-        worker = threadCreate(worker_main, NULL, 0x8000, prio, 2, true);
+        /* above the 2D's thread on the same core (gpu2d.c): the 2D can skip a frame, the 3D is
+         * what the eye follows (with the 2D first, the world was redrawn 5 to 20 times a second) */
+        worker = threadCreate(worker_main, NULL, 0x8000, prio - 1, 2, true);
         async = worker != NULL;
         LOGI("3d", "%s", async ? "3D dessinée sur le troisième cœur" : "pas de troisième cœur : 3D dessinée à la VBlank");
     }
@@ -977,16 +1250,24 @@ static void dump_polys(const GxList *l) {
                 double x1 = vp & 0xFF, y1 = (vp >> 8) & 0xFF, x2 = (vp >> 16) & 0xFF, y2 = (vp >> 24) & 0xFF;
                 double w = v->w ? v->w : 1;
                 double sx = (v->x / w + 1) * (x2 - x1 + 1) / 2 + x1, sy = 191 - ((v->y / w + 1) * (y2 - y1 + 1) / 2 + y1);
-                fprintf(stderr, "       sommet x %.3f y %.3f w %d s %.2f t %.2f\n", sx, sy, v->w, v->s / 16.0, v->t / 16.0);
+                fprintf(stderr, "       sommet x %.3f y %.3f w %d s %.2f t %.2f couleur %u %u %u\n", sx, sy, v->w, v->s / 16.0, v->t / 16.0, v->r, v->g, v->b);
             }
     }
 }
 #endif
 
+static volatile u32 lists_in;     /* lists the game handed over (render3d_lists) */
+static volatile u64 last_list_frame;
+
+u32 render3d_lists(void) { return lists_in; }
+u64 render3d_last_list_frame(void) { return last_list_frame; }
+
 void render3d_submit(GxList *l) {
 #ifndef __3DS__
     dump_polys(l);
 #endif
+    l->seq = ++lists_in;
+    last_list_frame = g_frame;
     if (late) {   /* the previous list now, this one at the next VBlank */
         GxList *prev = queued;
         queued = l;
@@ -1053,11 +1334,27 @@ void render3d_vram_changing(int bank) {
     if (b && b != a) save_slots(b, lo, hi);
 }
 
-void render3d_begin_frame(void) {
+bool render3d_begin_frame(u32 seq) {
     LOCK();
-    if (pic_latest >= 0) pic_shown = pic_latest;
+    int pick = pic_latest;
+    if (async && seq && pick >= 0 && (s32)(pic_seq[pick] - seq) > 0) {
+        /* drawn already, the list after the one this frame shows: the picture of that one if
+         * it is still there (else the newer one) */
+        int best = -1;
+        for (int i = 0; i < 3; i++)
+            if (i != pic_target && pic_seq[i] && (s32)(pic_seq[i] - seq) <= 0 &&
+                (best < 0 || (s32)(pic_seq[i] - pic_seq[best]) > 0))
+                best = i;
+        if (best >= 0) pick = best;
+        else late_pairs++;
+    }
+    bool fresh = pick >= 0 && pick != pic_shown;
+    if (pick >= 0) pic_shown = pick;
     UNLOCK();
+    return fresh;
 }
+
+u64 render3d_frames_drawn(void) { return frames_drawn; }
 
 const u16 *render3d_line(int line, const u8 **alpha) {
     if (pic_shown < 0) return NULL;
@@ -1079,11 +1376,14 @@ void render3d_describe(char *out, size_t size) {
     double avg = frames_drawn ? (double)ticks_drawn * 1000.0 / (double)g_host_tick_hz / (double)frames_drawn : 0;
     int n = snprintf(out, size, "%llu images 3D dessinées%s, %.2f ms par image en moyenne (%llu par la puce graphique), "
                      "%llu polygones en logiciel ; textures : %llu décodages (%llu Ktexels), cache vidé %llu fois, "
-                     "%llu emplacements copiés avant d'être réécrits",
+                     "%llu emplacements copiés avant d'être réécrits ; banque remise : %llu textures relues, "
+                     "%llu inchangées (pas décodées à nouveau) ; contours : %llu polygones à trous dessinés en deux parties "
+                     "(bord et intérieur) ; %llu images avec une 3D plus récente que la leur",
                      (unsigned long long)frames_drawn, async ? " sur le troisième cœur" : "", avg,
                      (unsigned long long)frames_gpu, (unsigned long long)polys_drawn, (unsigned long long)tex_decodes,
                      (unsigned long long)(tex_decoded_texels >> 10), (unsigned long long)tex_flushes,
-                     (unsigned long long)slots_saved);
+                     (unsigned long long)slots_saved, (unsigned long long)tex_checked, (unsigned long long)tex_same,
+                     (unsigned long long)edge_splits, (unsigned long long)late_pairs);
 #ifdef __3DS__
     if (n > 0 && (size_t)n + 4 < size) {
         out[n++] = ' ';

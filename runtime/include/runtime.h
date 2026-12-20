@@ -102,6 +102,9 @@ void gpu2d_line(int line);               /* HBlank of a visible line: drawn now 
 void gpu2d_vblank(void);                 /* VBlank: copies what the frame is drawn from (New 3DS) */
 void gpu2d_after_present(void);          /* the screens are updated: the thread draws the next frame */
 bool gpu2d_shown_drawn(void);            /* the frame the screens get at this VBlank was drawn */
+bool gpu2d_shown_new_3d(void);           /* ... and shows a 3D picture not shown before */
+u64 gpu2d_busy_drops(void);              /* frames not drawn because the 2D thread was busy */
+u64 gpu2d_sync_skips(void);              /* frames not drawn: no new 3D picture in them */
 bool gpu2d_may_skip(void);               /* the next frame may go undrawn */
 void gpu2d_copy_stats(double *ms, double *kib);   /* the copy at each VBlank: time, size */
 bool gpu2d_async(void);                  /* lines drawn by the thread */
@@ -118,7 +121,8 @@ void gpu2d_describe(void);               /* state of both engines, in the log */
 void gpu3d_init(void);
 void gpu3d_fifo_write(u32 word);         /* GXFIFO (0x04000400): packed commands and their parameters */
 void gpu3d_port_write(u32 off, u32 word); /* a command port (0x04000440-0x040005FF) */
-void gpu3d_frame(void);                  /* once per frame, at VBlank */
+void gpu3d_vblank(void);                 /* once per frame, at VBlank: takes the swapped frame */
+void gpu3d_frame(void);                  /* at line 215: hands it to the renderer */
 u32 gpu3d_read(u32 off);                 /* results the game reads back (0x04000620-0x040006A3) */
 u32 gpu3d_gxstat(void);                  /* GXSTAT (0x04000600) */
 void gpu3d_gxstat_write(u32 value);      /* bit 15: clears the matrix stack error */
@@ -249,8 +253,9 @@ enum { PROF_GPU2D, PROF_GPU3D, PROF_INTERP, PROF_PRESENT, PROF_COUNT };
  * function while in them; sampler_3ds.c names them). */
 enum { PH_GPU3D = 1, PH_GPU2D, PH_WAIT_2D, PH_VBLANK, PH_WAIT_VBLANK, PH_INTERP, PH_EVENTS, PH_COUNT };
 /* What the two threads of the New 3DS's third core are doing, for the sampler (sampler_3ds.c):
- * the 2D's thread (gpu2d.c) goes first, the 3D's (render3d.c, pica3d.c) runs when it waits. */
-enum { C2_IDLE, C2_2D_LINES, C2_2D_PICTURES, C2_3D_POLYGONS, C2_3D_GPU, C2_3D_AFTER, C2_COUNT };
+ * the 3D's (render3d.c, pica3d.c) goes first, the 2D's (gpu2d.c) runs when it waits. */
+enum { C2_IDLE, C2_2D_LINES, C2_2D_PICTURES, C2_3D_POLYGONS, C2_3D_GPU, C2_3D_AFTER,
+       C2_2D_OBJS, C2_2D_BGS, C2_2D_COMPOSE, C2_2D_PAINT, C2_2D_FINAL, C2_COUNT };
 extern volatile u8 g_core2_2d, g_core2_3d;
 #define PROF_PHASE(id) void (*const prof_saved_)(void) = g_prof_fn; g_prof_fn = (void (*)(void))(uintptr_t)(id)
 #define PROF_END() (g_prof_fn = prof_saved_)

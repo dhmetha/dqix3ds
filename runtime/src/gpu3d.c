@@ -110,6 +110,7 @@ static void mtx_trans(s32 *m, const u32 *p) {
 
 static GxList *list;                 /* the frame being built */
 static GxList *pending;              /* finished by SWAP_BUFFERS, shown from the next VBlank */
+static GxList *latched;              /* taken at that VBlank, drawn from line 215 */
 static bool list_full;
 
 static s32 vtx_last[3];              /* last vertex given, before transformation (VTX_XY...) */
@@ -661,13 +662,23 @@ static u32 tex_gen = 1;
  * elsewhere (to the ARM9): the textures may have changed when a bank comes back to them. */
 static u8 seen_cnt[7];
 static u64 tex_gen_bumps;
+/* The same, slot by slot (the texture slots, the palette slots): the game remaps one bank or two
+ * nearly every frame, and the textures of the other slots stay as they are. Never 0. */
+static u32 gen_next = 1;
+static u32 slot_gen[4] = {1, 1, 1, 1}, pal_gen[6] = {1, 1, 1, 1, 1, 1};
 
 void gpu3d_vram_changed(void) {
     bool bump = false;
     for (int b = 0; b < 7; b++) {
         u8 cnt = g_vramcnt[b];
         bool tex = (cnt & 0x80) && (cnt & (b < 2 ? 3 : 7)) == 3;
-        if (tex && cnt != seen_cnt[b]) bump = true;
+        if (tex && cnt != seen_cnt[b]) {
+            bump = true;
+            u32 g = ++gen_next, ofs = (cnt >> 3) & 3;   /* the slots it holds now (map_slots) */
+            if (b < 4) slot_gen[ofs] = g;
+            else if (b == 4) for (int i = 0; i < 4; i++) pal_gen[i] = g;
+            else pal_gen[(ofs & 1) + (ofs >> 1) * 4] = g;
+        }
         seen_cnt[b] = cnt;
     }
     if (bump) {
@@ -681,6 +692,8 @@ static void map_slots(GxList *l) {
     static const u32 bank_offset[7] = {0x00000, 0x20000, 0x40000, 0x60000, 0x80000, 0x90000, 0x94000};
     memset(l->tex_slot, 0, sizeof l->tex_slot);
     memset(l->pal_slot, 0, sizeof l->pal_slot);
+    memcpy(l->tex_slot_gen, slot_gen, sizeof slot_gen);
+    memcpy(l->pal_slot_gen, pal_gen, sizeof pal_gen);
     for (int b = 0; b < 7; b++) {
         u8 cnt = g_vramcnt[b];
         if (!(cnt & 0x80)) continue;
@@ -702,13 +715,24 @@ void gpu3d_init(void) {
     list = render3d_new_list();
 }
 
-/* Once per frame, at VBlank: the frame finished by SWAP_BUFFERS goes to the renderer, with the
- * rendering registers of now. */
-void gpu3d_frame(void) {
+/* At VBlank, the frame finished by SWAP_BUFFERS is taken (one swapped later waits for the next
+ * VBlank, as on a DS). */
+void gpu3d_vblank(void) {
     if (!pending) return;
-    PROF_PHASE(PH_GPU3D);
-    GxList *l = pending;
+    if (latched) render3d_drop_list(latched);
+    latched = pending;
     pending = NULL;
+}
+
+/* At line 215, where a DS starts rendering: the frame goes to the renderer, with the rendering
+ * registers and the texture memory of now. The game loads its textures at the start of VBlank,
+ * for the frame it has just finished; handed over at VBlank, that frame was drawn with what the
+ * texture memory held before (one frame with a stale texture: small squares of another colour). */
+void gpu3d_frame(void) {
+    if (!latched) return;
+    PROF_PHASE(PH_GPU3D);
+    GxList *l = latched;
+    latched = NULL;
     l->disp3dcnt = io_reg16(0x060);
     l->clear_color = io_reg16(0x350) | (io_reg16(0x352) << 16);
     l->clear_depth = io_reg16(0x354) & 0x7FFF;

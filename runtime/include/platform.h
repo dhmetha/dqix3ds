@@ -42,6 +42,9 @@ void platform_pictures(int top_engine);
 /* 3DS: how evenly the pictures reached the screens over the session (the "1 % low"), for the
  * report. */
 void platform_smoothness(char *out, size_t size);
+/* 3DS: how long the game may still wait in this frame (ns) without delaying the next one; 0 when
+ * it is late. */
+long long platform_frame_slack_ns(void);
 
 /* The interpreter self-test runs at frame 30 when this is set (selftest.c). */
 extern bool g_selftest_interp;

@@ -47,7 +47,10 @@ typedef struct GxList {
     u8 *tex_slot[4];     /* host memory of the four texture slots (128 KiB), NULL if not mapped */
     u8 *pal_slot[6];     /* and of the six texture palette slots (16 KiB) */
     u32 tex_gen;         /* changes when texture or palette memory may have changed */
+    u32 tex_slot_gen[4]; /* the same, slot by slot: the slots a texture reads (gpu3d.c) */
+    u32 pal_slot_gen[6];
     int state;           /* render3d.c's bookkeeping */
+    u32 seq;             /* render3d.c: its number among the lists handed over (render3d_lists) */
     u8 *saved_tex[4];    /* render3d.c: copies of slots the game took back before the list was drawn */
     u8 *saved_pal[6];
 } GxList;
@@ -65,7 +68,12 @@ void render3d_init(void);
 GxList *render3d_new_list(void);         /* an empty list to build a 3D frame into */
 void render3d_drop_list(GxList *list);   /* a list that will not be shown after all */
 void render3d_submit(GxList *list);      /* the frame to show from now on (VBlank); the renderer keeps it */
-void render3d_begin_frame(void);         /* line 0: takes the newest finished picture for this frame */
+bool render3d_begin_frame(u32 seq);      /* line 0: takes the picture of list `seq` for this frame (or
+                                          * the newest finished; 3DS) (true: one not shown before) */
+u64 render3d_frames_drawn(void);
+u32 render3d_lists(void);                /* lists handed over so far */
+u64 render3d_last_list_frame(void);      /* g_frame of the last one */
+void render3d_wait_drawn(u32 seq, long long max_ns);   /* 2D thread: until list `seq` (or a newer one) is drawn */
 /* The 3D picture of a line, for the 2D compositor: colour (bit 15 set where something is drawn)
  * and alpha (0-31). NULL before the first 3D frame. */
 const u16 *render3d_line(int line, const u8 **alpha);
@@ -75,6 +83,20 @@ void render3d_take_stats(u64 *ticks, u32 *frames, u64 *max);
 /* A texture decoded as render3d.c keeps them: red, green, blue 0-63 in bytes 0-2, alpha 0-31 in
  * byte 3, rows from the top. */
 void render3d_decode_texture(const GxList *l, u32 *out, u32 tex, u32 pal, u32 w, u32 h);
+/* Whether a cached texture must be decoded again: true when `fresh` (just put in the cache), or
+ * when a slot it reads was remapped since *stamp and its bytes differ from *hash. Updates both. */
+bool render3d_texture_changed(const GxList *l, u32 tex, u32 pal, u32 w, u32 h, bool fresh, u32 *stamp, u64 *hash);
+
+/* A vertex on the screen: position in DS pixels (y from the top), depth (Z buffer: 24 bits), 1/w,
+ * and the colour (0-63, 16 bits of fraction) and texture coordinates (texels, 16 bits of
+ * fraction) times 1/w: all of them vary linearly on the screen. */
+typedef struct { float x, y, z, iw, r, g, b, s, t; } GxSV;
+
+/* Outlines: on a DS only the pixels on the edge of the polygon that drew them can get one. A
+ * polygon whose texture has holes is drawn as two parts, the ring of its edge pixels and its
+ * inside (render3d_inset gives the inside's corners, 0 when it has none: all edge). */
+bool render3d_has_holes(const GxList *l, const GxPolygon *p);
+int render3d_inset(const GxSV *v, int n, GxSV *in);
 /* Translucent polygons in the order the DS draws them; returns how many. */
 u32 render3d_translucent_order(const GxList *l, const GxPolygon **order);
 

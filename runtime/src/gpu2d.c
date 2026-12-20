@@ -77,6 +77,9 @@ static Engine engines[2] = {
 static u8 *const *vtab = g_rpage + VPAGE_FIRST;
 static const u8 *vcnt = g_vramcnt;
 static const u8 *vbase = g_vram;
+static bool copying;          /* the drawing reads the copy made at the VBlank (gpu2d_vblank) */
+static bool async;            /* drawn by a thread of the third core (gpu2d_init) */
+volatile u8 g_core2_2d;       /* what that thread does, for the sampler (runtime.h) */
 
 /* What a line is drawn from, taken at its HBlank. */
 typedef struct {
@@ -91,7 +94,9 @@ typedef struct {
 typedef struct {
     LineRegs lines[192];
     bool skip;
+    u32 list_seq;   /* the newest 3D list handed over at its VBlank: the one it shows (3DS) */
 } FrameRegs;
+static bool new_3d;           /* the frame drawn last shows a 3D picture not shown before */
 static FrameRegs frames[2];
 static int taking;            /* the frame whose lines the game takes */
 static u16 line_clear3d;
@@ -355,6 +360,40 @@ static inline void obj_pixel(int sx, u16 color, int mode, int prio, int pal) {
     if (mode == 1 || mode == 3) obj_blended = true;
 }
 
+/* The OBJs that cover each line of the frame, when the OAM does not change during it (drawn from
+ * the copy made at the VBlank): decoded once per frame instead of 128 OBJs read at each line.
+ * Bit i of obj_on_line[engine][line]: OBJ i is on the line. */
+static u32 obj_on_line[2][192][4];
+static bool obj_lines_ready[2];
+
+/* How tall OBJ `o` is on the screen (0: not shown). */
+static int obj_height(const u8 *o) {
+    u16 a0 = rd16(o), a1 = rd16(o + 2);
+    bool affine = a0 & 0x100;
+    if (!affine && (a0 & 0x200)) return 0;   /* hidden */
+    int shape = a0 >> 14, sz = a1 >> 14;
+    if (shape == 3) return 0;
+    int h = obj_h[shape][sz];
+    return affine && (a0 & 0x200) ? h * 2 : h;
+}
+
+static void obj_lines_build(const Engine *e) {
+    u32 (*on)[4] = obj_on_line[e->id];
+    memset(on, 0, sizeof obj_on_line[0]);
+    for (int i = 0; i < 128; i++) {
+        const u8 *o = e->oam + 8 * i;
+        int bh = obj_height(o);
+        int y = rd16(o) & 0xFF;
+        for (int dy = 0; dy < bh; dy++) {
+            int line = (y + dy) & 0xFF;
+            if (line < 192) on[line][i >> 5] |= 1u << (i & 31);
+        }
+    }
+    obj_lines_ready[e->id] = true;
+}
+
+static void render_obj(const Engine *e, int i, int line, u32 dispcnt, const u8 *ext);
+
 static void render_objs(const Engine *e, int line, u32 dispcnt) {
     memset(obj_color, 0, sizeof obj_color);
     memset(obj_flags, 0, sizeof obj_flags);
@@ -363,24 +402,34 @@ static void render_objs(const Engine *e, int line, u32 dispcnt) {
     obj_blended = false;
     if (!(dispcnt & (1 << 12)) && !(dispcnt & (1 << 15))) return;
     const u8 *ext = (dispcnt & (1u << 31)) ? obj_ext_palette(e) : NULL;
+    if (copying) {   /* only the OBJs on this line, in OAM order */
+        if (!obj_lines_ready[e->id]) obj_lines_build(e);
+        const u32 *on = obj_on_line[e->id][line];
+        for (int w = 0; w < 4; w++)
+            for (u32 bits = on[w]; bits; bits &= bits - 1) render_obj(e, w * 32 + __builtin_ctz(bits), line, dispcnt, ext);
+        return;
+    }
+    for (int i = 0; i < 128; i++) render_obj(e, i, line, dispcnt, ext);
+}
 
-    for (int i = 0; i < 128; i++) {
+static void render_obj(const Engine *e, int i, int line, u32 dispcnt, const u8 *ext) {
+    {
         const u8 *o = e->oam + 8 * i;
         u16 a0 = rd16(o), a1 = rd16(o + 2), a2 = rd16(o + 4);
         bool affine = a0 & 0x100;
-        if (!affine && (a0 & 0x200)) continue;          /* hidden */
+        if (!affine && (a0 & 0x200)) return;            /* hidden */
         int mode = (a0 >> 10) & 3, shape = a0 >> 14, sz = a1 >> 14;
-        if (shape == 3) continue;
+        if (shape == 3) return;
         int w = obj_w[shape][sz], h = obj_h[shape][sz];
         int bw = w, bh = h;
         if (affine && (a0 & 0x200)) { bw *= 2; bh *= 2; } /* double size */
         int dy = (line - (a0 & 0xFF)) & 0xFF;
-        if (dy >= bh) continue;
+        if (dy >= bh) return;
         int x0 = a1 & 0x1FF;
         if (x0 >= 256) x0 -= 512;
         u32 tile = a2 & 0x3FF;
         int prio = (a2 >> 10) & 3, pal = a2 >> 12;
-        if (mode == 3 && pal == 0) continue;             /* bitmap OBJ with alpha 0 */
+        if (mode == 3 && pal == 0) return;               /* bitmap OBJ with alpha 0 */
         bool c256 = a0 & 0x2000;
 
         s32 pa = 0x100, pb = 0, pc = 0, pd = 0x100;
@@ -447,7 +496,7 @@ static void render_objs(const Engine *e, int line, u32 dispcnt) {
                         if (bits & 15) obj_pixel(sx + i, opal[bits & 15], mode, prio, pal);
                 }
             }
-            continue;
+            return;
         }
 
         for (int px = 0; px < bw; px++) {
@@ -549,27 +598,37 @@ static u8 top_lbuf[8 + 256 + 8], under_l[256];
 static inline __attribute__((always_inline)) void paint(const u16 *src, const u8 *prios, int prio, int layer,
                                                         bool windows, bool second) {
     u8 bit = (u8)(1 << layer);
-    for (int x = 0; x < 256; x++) {
-        u16 c = src[x];
-        if (!(c & 0x8000)) continue;
-        if (prios && prios[x] != prio) continue;
-        if (windows && !(win_mask[x] & bit)) continue;
-        if (second) {
-            under_c[x] = top_c[x];
-            under_l[x] = top_l[x];
+    for (int x0 = 0; x0 < 256; x0 += 4) {
+        u32 a, b;   /* four pixels with nothing drawn: skipped at once (sparse layers, sprites) */
+        memcpy(&a, src + x0, 4);
+        memcpy(&b, src + x0 + 2, 4);
+        if (!((a | b) & 0x80008000u)) continue;
+        for (int x = x0; x < x0 + 4; x++) {
+            u16 c = src[x];
+            if (!(c & 0x8000)) continue;
+            if (prios && prios[x] != prio) continue;
+            if (windows && !(win_mask[x] & bit)) continue;
+            if (second) {
+                under_c[x] = top_c[x];
+                under_l[x] = top_l[x];
+            }
+            top_c[x] = c & 0x7FFF;
+            top_l[x] = (u8)layer;
         }
-        top_c[x] = c & 0x7FFF;
-        top_l[x] = (u8)layer;
     }
 }
 
+/* Each case its own loop: the tests that do not change along the line are out of it. */
 static void paint_layer(const u16 *src, const u8 *prios, int prio, int layer, bool windows, bool second) {
-    if (windows) {
-        if (second) paint(src, prios, prio, layer, true, true);
-        else paint(src, prios, prio, layer, true, false);
-    } else {
-        if (second) paint(src, prios, prio, layer, false, true);
-        else paint(src, prios, prio, layer, false, false);
+    switch ((prios ? 4 : 0) | (windows ? 2 : 0) | (second ? 1 : 0)) {
+    case 0: paint(src, NULL, prio, layer, false, false); break;
+    case 1: paint(src, NULL, prio, layer, false, true); break;
+    case 2: paint(src, NULL, prio, layer, true, false); break;
+    case 3: paint(src, NULL, prio, layer, true, true); break;
+    case 4: paint(src, prios, prio, layer, false, false); break;
+    case 5: paint(src, prios, prio, layer, false, true); break;
+    case 6: paint(src, prios, prio, layer, true, false); break;
+    default: paint(src, prios, prio, layer, true, true); break;
     }
 }
 
@@ -584,9 +643,27 @@ static void render_graphics(Engine *e, int line, u32 dispcnt, u16 *out) {
         if (!(dispcnt & (0x100u << n))) types[n] = BG_NONE;
         prio[n] = R16(e, 0x08 + 2 * n) & 3;
     }
+#ifndef __3DS__
+    {   /* DQIX_2D_INFO=<frame>: what each engine draws at line 100 of that frame */
+        static long info_frame = -2;
+        if (info_frame == -2) info_frame = getenv("DQIX_2D_INFO") ? atol(getenv("DQIX_2D_INFO")) : -1;
+        if (line == 100 && (long)g_frame == info_frame) {
+            int on = 0;
+            for (int i = 0; i < 128; i++) {
+                const u8 *o = e->oam + 8 * i;
+                int bh = obj_height(o), dy = (line - (rd16(o) & 0xFF)) & 0xFF;
+                if (bh && dy < bh) on++;
+            }
+            LOGI("2d", "moteur %d : DISPCNT %08X BG0-3 %04X %04X %04X %04X BLDCNT %04X WIN %d, %d sprites sur la ligne",
+                 e->id, dispcnt, R16(e, 8), R16(e, 10), R16(e, 12), R16(e, 14), R16(e, 0x50), (dispcnt >> 13) & 7, on);
+        }
+    }
+#endif
+    g_core2_2d = C2_2D_OBJS;
     render_objs(e, line, dispcnt);
     bool objs_on = dispcnt & (1 << 12);
     build_windows(e, line, dispcnt);
+    g_core2_2d = C2_2D_BGS;
     bool windows = dispcnt & 0xE000;
 
     u16 bldcnt = R16(e, 0x50), bldalpha = R16(e, 0x52);
@@ -597,7 +674,12 @@ static void render_graphics(Engine *e, int line, u32 dispcnt, u16 *out) {
     if (evy > 16) evy = 16;
     u16 backdrop = rd16(e->bg_pal) & 0x7FFF;
     const u8 *alpha3d = NULL;   /* the 3D layer's alpha, when it is on this line */
-    bool second = effect == 1 || (objs_on && obj_blended) || (types[0] == BG_3D);
+    /* The layers that can be under a blended pixel (second targets, the backdrop included):
+     * without any on, nothing blends, and the layer under each pixel is not needed. */
+    u32 shown = 0x20 | (objs_on ? 0x10 : 0);
+    for (int n = 0; n < 4; n++)
+        if (types[n] != BG_NONE) shown |= 1u << n;
+    bool second = ((bldcnt >> 8) & shown) && (effect == 1 || (objs_on && obj_blended) || (types[0] == BG_3D));
     /* without windows nor blending, the text BGs go straight to the composition */
     bool direct = !windows && !second;
 
@@ -626,12 +708,14 @@ static void render_graphics(Engine *e, int line, u32 dispcnt, u16 *out) {
         }
     }
 
+    g_core2_2d = C2_2D_COMPOSE;
     for (int x = 0; x < 256; x++) top_c[x] = backdrop;
     memset(top_l, LAYER_BACKDROP, 256);
     if (second) {
         memcpy(under_c, top_c, sizeof under_c);
         memset(under_l, LAYER_BACKDROP, sizeof under_l);
     }
+    g_core2_2d = C2_2D_PAINT;
     /* back to front: for each priority, BG3..BG0 then the OBJs of it */
     for (int p = 3; p >= 0; p--) {
         for (int n = 3; n >= 0; n--) {
@@ -642,15 +726,23 @@ static void render_graphics(Engine *e, int line, u32 dispcnt, u16 *out) {
         if (objs_on && (obj_prios & (1 << p))) paint_layer(obj_color, obj_prio, p, LAYER_OBJ, windows, second);
     }
 
-    if (!effect && !second) {
+    g_core2_2d = C2_2D_FINAL;
+    if (!second && effect <= 1) {   /* (alpha blending needs a layer under) */
         memcpy(out, top_c, 256 * sizeof *out);
         return;
     }
     Fade f;
     if (effect >= 2) fade_init(&f, (int)effect - 1, evy);
+    /* the top layers that can change a pixel: first targets of the effect, the sprites when
+     * some are semi-transparent, the 3D with its alpha; the others are copied as they are */
+    u32 cand = (effect ? bldcnt & 0x3F : 0) | (obj_blended ? 1u << LAYER_OBJ : 0) | (alpha3d ? 1u : 0);
     for (int x = 0; x < 256; x++) {
         u16 c1 = top_c[x], c = c1;
         int l1 = top_l[x];
+        if (!((cand >> l1) & 1)) {
+            out[x] = c1;
+            continue;
+        }
         u8 wm = win_mask[x];
         bool over = second && (bldcnt & (0x100 << under_l[x]));
         if (l1 == LAYER_OBJ && (obj_flags[x] & (OBJF_SEMI | OBJF_BITMAP)) && over) {
@@ -714,13 +806,21 @@ static void engine_line(Engine *e, int line, u16 powcnt) {
         memset(out, 0, 256 * sizeof *out);                         /* main memory display: unused */
     } else {
         render_graphics(e, line, dispcnt, out);
+        g_core2_2d = C2_2D_LINES;
         master_brightness(e, out);
     }
 }
 
 /* Draws a line from what was taken at its HBlank. */
 static void draw_line(const FrameRegs *fr, int line) {
-    if (line == 0) render3d_begin_frame();
+    if (line == 0 && !fr->skip) {   /* (a frame not drawn takes no 3D picture) */
+        if (async) {   /* the list handed over last, being drawn: this frame shows it */
+            g_core2_2d = C2_IDLE;
+            render3d_wait_drawn(fr->list_seq, 10000000);
+        }
+        new_3d = render3d_begin_frame(fr->list_seq);
+    }
+    if (line == 0) obj_lines_ready[0] = obj_lines_ready[1] = false;
     if (fr->skip) return;   /* not drawn: g_screen keeps the last frame */
     const LineRegs *s = &fr->lines[line];
     line_clear3d = s->clear3d;
@@ -743,7 +843,7 @@ static const u32 bank_size[9] = {0x20000, 0x20000, 0x20000, 0x20000, 0x10000, 0x
 static u8 *snap_vram;                      /* the size of g_vram: a page sits at its offset there */
 static u8 snap_pal[0x800], snap_oam[0x800], snap_cnt[9];
 static u8 *snap_page[VPAGES];
-static bool copying;                       /* the drawing reads the copy */
+
 static u64 copy_ticks, copy_bytes, copy_frames;
 
 /* The DS address ranges the 2D reads VRAM at: BG and OBJ of both engines. */
@@ -817,16 +917,20 @@ static bool use_copy(void) {
 /* ---------------------------------------------------------------------------------------------
  * The drawing thread (New 3DS): it draws frame `handed` when frames_handed > frames_done. */
 
-static bool async;
 static volatile u32 frames_handed, frames_done;
 #ifdef __3DS__
 static int handed;                  /* the frame given to the thread */
 static bool hand_pending;           /* taken at the VBlank, given after the screens were updated */
+static bool finished_shown;         /* the screens got the frame the thread finished last */
+static u32 lists_at_hand;           /* 3D lists handed over by the game when the thread got a frame */
+static int since_hand;              /* VBlanks since then */
+static u64 sync_skips;              /* frames not drawn: no new 3D picture in them */
+static u64 last_wait;               /* how long the game waited for the thread at the last VBlank */
 #endif
 static bool shown_drawn;            /* the frame the screens get at this VBlank was drawn */
+static bool shown_new_3d;           /* ... with a new 3D picture in it */
+static u64 busy_drops;              /* frames not drawn: the thread was still on the one before */
 static volatile u64 worker_ticks;   /* drawing time, for the profile */
-volatile u8 g_core2_2d;
-static u64 last_wait;               /* how long the game waited for the thread at the last VBlank */
 
 static void draw_frame(const FrameRegs *fr) {
     for (int line = 0; line < 192; line++) draw_line(fr, line);
@@ -873,8 +977,9 @@ void gpu2d_init(void) {
     LightEvent_Init(&done_ev, RESET_ONESHOT);
     s32 prio = 0x30;
     svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
-    /* above the 3D's thread on the same core (render3d.c) */
-    worker = threadCreate(worker_main, NULL, 0x4000, prio - 1, 2, true);
+    /* below the 3D's thread on the same core (render3d.c): a frame the 2D cannot draw in time
+     * makes the game wait at the next VBlank, and the one after goes undrawn (gpu2d_may_skip) */
+    worker = threadCreate(worker_main, NULL, 0x4000, prio, 2, true);
     async = worker != NULL;
     LOGI("gpu2d", "%s", async ? "2D dessinée sur le troisième cœur, pendant que le jeu calcule l'image suivante"
                               : "2D dessinée par le cœur du jeu");
@@ -892,29 +997,61 @@ void gpu2d_vblank(void) {
             draw_frame(fr);
         }
         shown_drawn = !fr->skip;
+        shown_new_3d = shown_drawn && new_3d;
         return;
     }
 #ifdef __3DS__
-    /* the frame before must be drawn: the copy is about to be replaced */
+    /* Which frames go to the thread. The game draws its 3D every other frame: then only the
+     * frames that bring a new 3D picture (the thread is free for them, and the world moves at a
+     * steady pace); without 3D, all of them; at least one in three. */
+    u32 lists = render3d_lists();
+    since_hand++;
+    bool want = !fr->skip && (lists != lists_at_hand || g_frame - render3d_last_list_frame() > 3 || since_hand >= 3);
+
+    /* The frame before must be drawn before the copy is replaced. The game waits for it only
+     * while it has time left in this frame (it would wait for the console's VBlank anyway);
+     * past that, this frame is not drawn and the thread finishes the one before in peace: the
+     * game keeps its speed, the screens get fewer pictures. */
     last_wait = 0;
     if (__atomic_load_n(&frames_done, __ATOMIC_ACQUIRE) != frames_handed) {
         PROF_PHASE(PH_WAIT_2D);
         u64 t0 = svcGetSystemTick();
-        while (__atomic_load_n(&frames_done, __ATOMIC_ACQUIRE) != frames_handed) LightEvent_Wait(&done_ev);
+        long long left = platform_frame_slack_ns();
+        while (__atomic_load_n(&frames_done, __ATOMIC_ACQUIRE) != frames_handed && left > 0) {
+            LightEvent_WaitTimeout(&done_ev, left);
+            left = platform_frame_slack_ns();
+        }
         last_wait = svcGetSystemTick() - t0;
         g_total_ticks[HT_WAIT_2D] += last_wait;
         PROF_END();
     }
-    shown_drawn = frames_handed && !frames[handed].skip;   /* what the thread just finished */
-    /* this frame goes to the thread (after the screens are updated: gpu2d_after_present) */
-    if (!fr->skip) {
-        PROF_PHASE(PH_VBLANK);
-        snapshot(fr);
-        PROF_END();
+    bool done = __atomic_load_n(&frames_done, __ATOMIC_ACQUIRE) == frames_handed;
+    /* what the thread finished, if the screens did not get it yet */
+    shown_drawn = done && !finished_shown && frames_handed && !frames[handed].skip;
+    shown_new_3d = shown_drawn && new_3d;
+    if (done) finished_shown = true;
+    if (!want) {
+        if (!fr->skip) sync_skips++;
+        return;   /* frames[taking] is taken again by the next frame */
     }
+    if (!done) {
+        busy_drops++;
+        return;
+    }
+    /* this frame goes to the thread (after the screens are updated: gpu2d_after_present) */
+    PROF_PHASE(PH_VBLANK);
+    snapshot(fr);
+    PROF_END();
+    /* The 3D list handed over before this VBlank: the DS shows it in this frame (drawn from line
+     * 215 of the frame before). The one this VBlank swapped in goes to the renderer at line 215
+     * (gpu3d_frame), maybe while the thread starts: it would show it, or not, by chance. */
+    fr->list_seq = lists;
     handed = taking;
     hand_pending = true;
     taking ^= 1;
+    finished_shown = false;
+    lists_at_hand = lists;
+    since_hand = 0;
 #endif
 }
 
@@ -930,10 +1067,20 @@ void gpu2d_after_present(void) {
 
 /* The screens get, at this VBlank, a frame that was drawn (not skipped). */
 bool gpu2d_shown_drawn(void) { return shown_drawn; }
+bool gpu2d_shown_new_3d(void) { return shown_new_3d; }
 
 /* The frame just taken was drawn: the next one may be skipped (never two in a row), if the
  * drawing is what holds the game back. */
 bool gpu2d_may_skip(void) { return !frames[taking ^ (async ? 1 : 0)].skip && gpu2d_skip_helps(); }
+
+u64 gpu2d_busy_drops(void) { return busy_drops; }
+u64 gpu2d_sync_skips(void) {
+#ifdef __3DS__
+    return sync_skips;
+#else
+    return 0;
+#endif
+}
 
 void gpu2d_copy_stats(double *ms, double *kib) {
     *ms = copy_frames ? (double)copy_ticks * 1000.0 / (double)g_host_tick_hz / (double)copy_frames : 0;
@@ -949,7 +1096,7 @@ u64 gpu2d_take_worker_ticks(void) {
 bool gpu2d_async(void) { return async; }
 
 /* Not drawing the next frame helps only if the thread is what holds the game back. */
-bool gpu2d_skip_helps(void) { return !async || last_wait > g_host_tick_hz / 1000; }
+bool gpu2d_skip_helps(void) { return !async; }   /* (the thread never holds the game back) */
 
 /* The HBlank of a visible line (game's thread): what the line is drawn from. */
 void gpu2d_line(int line) {

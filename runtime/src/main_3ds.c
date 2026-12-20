@@ -49,7 +49,7 @@ u64 host_ticks(void) { return svcGetSystemTick(); }
 
 static u64 run_start;          /* when the game got control back after the last VBlank */
 static u64 stat_start, stat_busy;
-static u32 stat_frames, stat_shown;
+static u32 stat_frames, stat_shown, stat_shown_3d;
 static u64 deadline;           /* when the current frame should end, VBlank of the console */
 #define FRAME_TICKS (TICKS_PER_SECOND / 59.8261)
 
@@ -147,13 +147,17 @@ static inline u16 rgb565(u16 c) {
 }
 
 /* A DS picture into a framebuffer, which is stored column by column from the bottom: 16
- * columns at a time, so that each row of the picture is read in one go (one cache line). */
+ * columns at a time, so that each row of the picture is read in one go (one cache line), and
+ * two rows at a time: their pixels sit side by side in a column, one 32-bit write for both
+ * (aligned: PIC_Y is even). */
+_Static_assert(PIC_Y % 2 == 0, "two rows per write need an even PIC_Y");
 static void draw_picture(u16 *fb, int x0, const u16 *pic) {
     for (int x = 0; x < 256; x += 16) {
         u16 *col = fb + (x0 + x) * 240 + (239 - PIC_Y);
         const u16 *src = pic + x;
-        for (int y = 0; y < 192; y++, src += 256)
-            for (int i = 0; i < 16; i++) col[i * 240 - y] = rgb565(src[i]);
+        for (int y = 0; y < 192; y += 2, src += 512)
+            for (int i = 0; i < 16; i++)   /* row y at col[-y], row y + 1 just below it */
+                *(u32 *)(void *)(col + i * 240 - y - 1) = rgb565(src[i + 256]) | (u32)rgb565(src[i]) << 16;
     }
 }
 
@@ -182,7 +186,10 @@ typedef struct {
     u64 sum, worst;
 } Smooth;
 static Smooth sm_window, sm_session;
-static u64 last_present;
+/* The same for the 3D pictures: the time between two pictures that bring a new 3D picture to the
+ * screen. In a 3D scene, the world moves at this rate, whatever the 2D does. */
+static Smooth sm3d_window, sm3d_session;
+static u64 last_present, last_present_3d;
 
 static void smooth_add(Smooth *s, u64 ticks) {
     u64 b = ticks * 4000 / (u64)TICKS_PER_SECOND;
@@ -220,7 +227,19 @@ static void smooth_text(const Smooth *s, char *out, size_t size) {
              (unsigned long)s->hitches, (unsigned long)s->count);
 }
 
-void platform_smoothness(char *out, size_t size) { smooth_text(&sm_session, out, size); }
+long long platform_frame_slack_ns(void) {
+    /* the frame ends at deadline + FRAME_TICKS (platform_vblank); keep 1.5 ms for the screens */
+    double end = (double)deadline + FRAME_TICKS - TICKS_PER_SECOND * 0.0015;
+    double left = end - (double)svcGetSystemTick();
+    return left > 0 ? (long long)(left * 1e9 / TICKS_PER_SECOND) : 0;
+}
+
+void platform_smoothness(char *out, size_t size) {
+    char a[200], b[200];
+    smooth_text(&sm_session, a, sizeof a);
+    smooth_text(&sm3d_session, b, sizeof b);
+    snprintf(out, size, "%s ; images 3D nouvelles à l'écran : %s", a, b);
+}
 
 /* A DS frame that took long (over 80 ms of the console's time) is logged with what took the
  * time during it; at most one a second. */
@@ -301,6 +320,13 @@ static void present(void) {
         smooth_add(&sm_session, t - last_present);
     }
     last_present = t;
+    if (gpu2d_shown_new_3d()) {
+        if (last_present_3d && video_on && !show_log && t - last_present_3d < (u64)(2 * TICKS_PER_SECOND)) {
+            smooth_add(&sm3d_window, t - last_present_3d);
+            smooth_add(&sm3d_session, t - last_present_3d);
+        }
+        last_present_3d = t;
+    }
 }
 
 static void refresh_screens(void) {
@@ -423,20 +449,29 @@ void platform_vblank(void) {
         double fps = elapsed > 0 ? stat_frames / elapsed : 0;
         double load = 100.0 * (double)stat_busy / TICKS_PER_SECOND / (stat_frames / 59.8261);
         double shown = elapsed > 0 ? stat_shown / elapsed : 0;
-        double low = smooth_low(&sm_window);
         /* the game's speed (100 % = the DS's 59.8 frames per second), then what reaches the
-         * screens: pictures per second, and the slowest 1 % of them */
-        snprintf(status_text, sizeof status_text, "jeu %3.0f%%  ecran %2.0f img/s  1%% bas %2.0f  chg %3.0f%%",
-                 fps * 100.0 / 59.8261, shown, low > 0 ? 1000.0 / low : 0, load);
+         * screens: pictures per second, new 3D pictures per second (the world), and the slowest
+         * 1 % of the latter (of the pictures, without 3D) */
+        double shown_3d = elapsed > 0 ? stat_shown_3d / elapsed : 0;
+        const Smooth *sw = sm3d_window.count ? &sm3d_window : &sm_window;
+        double low = smooth_low(sw);
+        snprintf(status_text, sizeof status_text, "jeu %3.0f%% ecran %2.0f/s 3D %2.0f/s 1%%bas %2.0f chg %3.0f%%",
+                 fps * 100.0 / 59.8261, shown, shown_3d, low > 0 ? 1000.0 / low : 0, load);
         if (g_frame % 600 == 0) {
             LOGI("vitesse", "%.1f images/s (%.0f affichées), charge %.0f %%", fps, shown, load);
             char text[200];
             smooth_text(&sm_window, text, sizeof text);
             LOGI("fluidité", "%s", text);
+            if (sm3d_window.count) {
+                smooth_text(&sm3d_window, text, sizeof text);
+                LOGI("fluidité", "3D : %s", text);
+            }
             memset(&sm_window, 0, sizeof sm_window);
+            memset(&sm3d_window, 0, sizeof sm3d_window);
         }
         stat_frames = 0;
         stat_shown = 0;
+        stat_shown_3d = 0;
         stat_busy = 0;
         stat_start = now;
     }
@@ -452,6 +487,7 @@ void platform_vblank(void) {
         g_prof_ticks[PROF_PRESENT] += spent;
         jolt_present += spent;
         stat_shown++;
+        if (gpu2d_shown_new_3d()) stat_shown_3d++;
     }
     gpu2d_after_present();
 

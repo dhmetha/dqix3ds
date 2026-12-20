@@ -36,6 +36,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "platform.h"
@@ -100,6 +101,12 @@ static int open_listener(void) {
     return u;
 }
 
+/* A PC with several addresses (Ethernet and Wi-Fi) announces itself from each: the one that
+ * just failed is left aside for 10 seconds, for the others (one of them, cut off by a
+ * firewall, kept the console trying it for minutes). */
+static u32 failed_ip;
+static u64 failed_at;
+
 /* Reads the announcements waiting on `u`: 1 if one came (*ip, *port), 0 if none, -1 if the
  * socket broke (after the console's sleep, say). */
 static int read_announces(int u, u32 *ip, u16 *port) {
@@ -114,6 +121,7 @@ static int read_announces(int u, u32 *ip, u16 *port) {
         buf[n] = 0;
         int p;
         if (sscanf(buf, "DQIX3DS-PC %d", &p) == 1 && p > 0 && p < 65536) {
+            if (from.sin_addr.s_addr == failed_ip && osGetTime() - failed_at < 10000) continue;
             *ip = from.sin_addr.s_addr;
             *port = (u16)p;
             heard = 1;
@@ -146,6 +154,9 @@ static int connect_to(u32 ip, u16 port, int *out) {
 typedef struct Chunk {
     struct Chunk *next;
     size_t size, sent;
+    size_t file_size;   /* a file's record: its contents, read from the SD card by the network
+                         * thread when it sends it (data[] holds the record's line, then the path) */
+    bool file;
     u8 data[];
 } Chunk;
 
@@ -215,6 +226,8 @@ static void queue_record(char op, const char *name, const void *data, size_t siz
         return;
     }
     memcpy(c->data, head, (size_t)hn);
+    c->file = false;
+    c->file_size = 0;
     if (from) {
         size_t got = fread(c->data + hn, 1, size, from);
         if (got < size) memset(c->data + hn + got, 0, size - got);   /* keep the size announced */
@@ -225,18 +238,37 @@ static void queue_record(char op, const char *name, const void *data, size_t siz
     queue_push(c);
 }
 
+/* A session file as it is now: the game's thread only takes its size, the network thread reads
+ * it (a link's start sends the whole session folder: read here, it held the game up 150 to
+ * 300 ms). The files only grow, or are rewritten and sent again: the first `size` bytes it reads
+ * are the ones the size was taken for. */
 static void queue_file(const char *name) {
     const char *dir = diag_session_dir();
-    if (!dir) return;
+    const char *session = diag_session_name();
+    if (!dir || !session || q_overflow) return;
     char path[800];
     snprintf(path, sizeof path, "%s/%s", dir, name);
-    FILE *f = fopen(path, "rb");
-    if (!f) return;
-    fseek(f, 0, SEEK_END);
-    long size = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    if (size >= 0) queue_record('F', name, NULL, (size_t)size, f);
-    fclose(f);
+    struct stat st;
+    if (stat(path, &st) != 0 || st.st_size < 0) return;
+    char head[128];
+    int hn = snprintf(head, sizeof head, "F %s/%s %u\n", session, name, (unsigned)st.st_size);
+    if (hn <= 0 || hn >= (int)sizeof head) return;
+    size_t pn = strlen(path) + 1;
+    if (q_bytes + (size_t)hn > QUEUE_MAX) {
+        q_overflow = true;
+        return;
+    }
+    Chunk *c = malloc(sizeof *c + (size_t)hn + pn);
+    if (!c) {
+        q_overflow = true;
+        return;
+    }
+    memcpy(c->data, head, (size_t)hn);
+    memcpy(c->data + hn, path, pn);
+    c->size = (size_t)hn;
+    c->file = true;
+    c->file_size = (size_t)st.st_size;
+    queue_push(c);
 }
 
 void live_append(const char *name, const void *data, size_t size) {
@@ -272,12 +304,36 @@ static void queue_snapshot(void) {
 
 static u8 out_buf[32 << 10];
 
+/* A file's record: its line, then its contents from the SD card (zeros past its end, to keep the
+ * size announced). */
+static bool send_chunk_file(int s, const Chunk *c) {
+    if (!send_all(s, c->data, c->size)) return false;
+    FILE *f = fopen((const char *)c->data + c->size, "rb");
+    bool ok = true;
+    for (size_t left = c->file_size; left && ok;) {
+        size_t take = left < sizeof out_buf ? left : sizeof out_buf;
+        size_t got = f ? fread(out_buf, 1, take, f) : 0;
+        if (got < take) memset(out_buf + got, 0, take - got);
+        ok = send_all(s, out_buf, take);
+        left -= take;
+    }
+    if (f) fclose(f);
+    return ok;
+}
+
 /* Sends what waits in the queue; false when the link broke. With `idle_wait`, sleeps a little
  * when there is nothing to send. */
 static bool live_send_some(int s, bool idle_wait) {
     size_t len = 0;
     LightLock_Lock(&q_lock);
-    while (q_head && len < sizeof out_buf) {
+    Chunk *file = q_head && q_head->file ? q_head : NULL;
+    if (file) {   /* taken out whole: sent without holding the lock */
+        q_head = file->next;
+        if (!q_head) q_tail = NULL;
+        q_bytes -= file->size;
+        in_flight = file->size + file->file_size;
+    }
+    while (!file && q_head && !q_head->file && len < sizeof out_buf) {
         Chunk *c = q_head;
         size_t take = c->size - c->sent;
         if (take > sizeof out_buf - len) take = sizeof out_buf - len;
@@ -290,8 +346,15 @@ static bool live_send_some(int s, bool idle_wait) {
         q_bytes -= c->size;
         free(c);
     }
-    in_flight = len;
+    if (!file) in_flight = len;
     LightLock_Unlock(&q_lock);
+    if (file) {
+        bool ok = send_chunk_file(s, file);
+        free(file);
+        if (!ok) drop_errno = errno;
+        in_flight = 0;
+        return ok;
+    }
     if (len == 0) {
         if (idle_wait) svcSleepThread(MS(15));
         return true;
@@ -703,6 +766,8 @@ static void live_main(void *arg) {
             pc_ip = ip;
             pc_port = port;
             int e = connect_to(ip, port, &sock);
+            failed_ip = e ? ip : 0;
+            failed_at = osGetTime();
             if (e == 0) {
                 in_len = 0;
                 last_counter = 0;
