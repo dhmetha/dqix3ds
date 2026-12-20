@@ -1,171 +1,166 @@
 # Architecture
 
-## Le principe
+## The principle
 
-Un jeu DS est un programme pour deux processeurs ARM : un ARM9 à 67 MHz qui fait tourner
-le jeu, et un ARM7 à 33 MHz qui gère le son, l'écran tactile et le Wi-Fi. Le jeu pilote
-directement le matériel DS (affichage 2D et 3D, son, transferts mémoire) : il n'y a pas de
-système d'exploitation entre les deux.
+A DS game is a program for two ARM processors: an ARM9 at 67 MHz that runs the game, and an
+ARM7 at 33 MHz that handles sound, the touch screen and Wi-Fi. The game drives the DS hardware
+directly (2D and 3D display, sound, memory transfers): there is no operating system in between.
 
-dqix3ds découpe le travail en deux parties :
+dqix3ds splits the work into two parts:
 
-1. **Le recompilateur** (Python, sur PC) lit la ROM, retrouve chaque fonction du jeu et
-   la traduit en C. On compile ce C pour la 3DS : le code du jeu tourne directement sur
-   le processeur ARM11, à 804 MHz sur New 3DS, au lieu de 67 MHz.
-2. **Le runtime** (C) remplace le matériel DS : mémoire, interruptions, minuteurs,
-   transferts, cartouche et sauvegarde, affichage 2D et 3D sur la puce graphique de la 3DS
-   (PICA200), et son.
+1. **The recompiler** (Python, on PC) reads the ROM, finds every function of the game and
+   translates it into C. This C is compiled for the 3DS: the game's code runs directly on the
+   ARM11 processor, at 804 MHz on New 3DS, instead of 67 MHz.
+2. **The runtime** (C) replaces the DS hardware: memory, interrupts, timers, transfers,
+   cartridge and save, 2D and 3D display on the 3DS graphics chip (PICA200), and sound.
 
-La cible est la console elle-même : chaque étape se valide sur une vraie 3DS. Le même
-runtime se compile aussi pour PC, où l'on développe et débogue plus vite ; un émulateur 3DS
-n'est pas une cible.
+The target is the console itself: every step is validated on a real 3DS. The same runtime also
+compiles for PC, where development and debugging are faster; a 3DS emulator is not a target.
 
-Le partage entre plateformes est net : `boot.c` et le reste du runtime sont communs ;
-`main_3ds.c` et `coro_ctr.c` (3DS), `main_pc.c` et `coro_win32.c` (PC) font le lien avec la
-machine (`platform.h` : commandes, rythme des images, journal, sortie).
+The split between platforms is clean: `boot.c` and the rest of the runtime are shared;
+`main_3ds.c` and `coro_ctr.c` (3DS), `main_pc.c` and `coro_win32.c` (PC) connect it to the
+machine (`platform.h`: input, frame pacing, log, exit).
 
-## Ce que le dépôt contient, ce que l'utilisateur apporte
+## What the repository contains, what the user provides
 
-Le dépôt est partageable : il ne contient que des outils, du code écrit pour le projet et des
-faits sur le jeu (empreinte SHA-1 de la ROM, adresses, noms de fonctions repris de
-dqix-decomp, dans le domaine public). Aucun octet du jeu, et rien de Nintendo : ni BIOS, ni
-firmware, ni clés. Le runtime refait lui-même ce que le BIOS et le firmware DS font.
+The repository is shareable: it contains only tools, code written for the project and facts
+about the game (SHA-1 hash of the ROM, addresses, function names taken from dqix-decomp, which
+is in the public domain). Not a single byte of the game, and nothing from Nintendo: no BIOS, no
+firmware, no keys. The runtime itself reimplements what the DS BIOS and firmware do.
 
-L'utilisateur apporte ce qui ne peut pas se partager : sa copie du jeu (et, s'il le veut,
-sa sauvegarde). `python dqix3ds.py build` fait tout le reste sur sa machine : extraction,
-traduction en C, icône et titres tirés de la bannière de la ROM, compilation, dossier prêt
-pour la carte SD. Ce qui en sort contient le jeu : c'est pour sa console, pas pour être
-partagé.
+The user provides what cannot be shared: their copy of the game (and, if they wish, their
+save). `python dqix3ds.py build` does everything else on their machine: extraction,
+translation into C, icon and titles taken from the ROM's banner, compilation, a folder ready
+for the SD card. What comes out of it contains the game: it is for their console, not for
+sharing.
 
 ```
-ROM .nds ──extract──▶ code décompressé ──analyse──▶ fonctions ──recomp──▶ C généré
-                                                                             │
-                     config/ (correctifs, réglages) ────────────────────────┤
-                                                                             ▼
-                                         runtime (3DS ou PC) ──compilation──▶ .cia / .exe
+ROM .nds ──extract──▶ decompressed code ──analyze──▶ functions ──recomp──▶ generated C
+                                                                                │
+                     config/ (fixes, settings) ─────────────────────────────────┤
+                                                                                ▼
+                                            runtime (3DS or PC) ──compilation──▶ .cia / .exe
 ```
 
-## Ce qu'on sait de Dragon Quest IX (YDQP)
+## What we know about Dragon Quest IX (YDQP)
 
-Les chiffres ci-dessous sont ceux de la version européenne. Les versions américaine (YDQE) et
-japonaise (YDQJ) ont le même découpage (35 overlays dans les mêmes zones), mais leur code est à
-d'autres adresses : quelques octets plus bas pour l'américaine, davantage pour la japonaise,
-dont les overlays se chargent aussi ailleurs. D'où une liste de fonctions et des adresses par
-version (`config/functions/`, `config/game.toml`).
+The figures below are those of the European version. The American (YDQE) and Japanese (YDQJ)
+versions have the same layout (35 overlays in the same regions), but their code is at other
+addresses: a few bytes lower for the American version, lower still for the Japanese version,
+whose overlays are also loaded elsewhere. Hence a function list and addresses per version
+(`config/functions/`, `config/game.toml`).
 
-Relevé par `python dqix3ds.py extract` :
+Found by `python dqix3ds.py extract`:
 
-- ARM9 : 972 Kio fixes à 0x02000000, plus 6 Kio copiés en ITCM au démarrage. NitroSDK 4.2.
-- 35 overlays (2,1 Mio) : des morceaux de code que le jeu charge à la demande. Ils se
-  répartissent en 6 zones mémoire distinctes, avec un seul overlay chargé par zone à la fois.
-- ARM7 : 164 Kio, le composant son et système standard de Nintendo.
-- Bibliothèques embarquées : Mobiclip (vidéos des cinématiques), Wi-Fi local, Nintendo Wi-Fi
-  Connection (service fermé depuis 2014, à neutraliser).
-- 7 516 fichiers de données.
+- ARM9: 972 KiB fixed at 0x02000000, plus 6 KiB copied to ITCM at startup. NitroSDK 4.2.
+- 35 overlays (2.1 MiB): pieces of code that the game loads on demand. They are spread over 6
+  distinct memory regions, with only one overlay loaded per region at a time.
+- ARM7: 164 KiB, Nintendo's standard sound and system component.
+- Embedded libraries: Mobiclip (cutscene videos), local Wi-Fi, Nintendo Wi-Fi Connection
+  (a service shut down since 2014, to be neutralized).
+- 7,516 data files.
 
-Relevé par `python dqix3ds.py analyze` :
+Found by `python dqix3ds.py analyze`:
 
-- 14 809 fonctions, soit 726 528 instructions exécutables. Le jeu est presque entièrement
-  en code ARM : 184 fonctions seulement sont en Thumb, presque toutes dans l'overlay 31.
-- 441 tables de sauts (les `switch` du C d'origine), toutes reconnues.
-- 1 115 appels indirects (méthodes virtuelles, pointeurs de fonction), résolus à l'exécution.
-- 654 appels visent une zone partagée par plusieurs overlays : la cible dépend de l'overlay
-  chargé à ce moment-là.
-- L'overlay 29 contient le code anti-copie, chiffré dans la ROM et déchiffré par le jeu au
-  démarrage. Il ne peut pas être recompilé à l'avance : l'interpréteur du runtime l'exécute.
+- 14,809 functions, totalling 726,528 executable instructions. The game is almost entirely
+  ARM code: only 184 functions are Thumb, almost all of them in overlay 31.
+- 441 jump tables (the `switch` statements of the original C), all recognized.
+- 1,115 indirect calls (virtual methods, function pointers), resolved at run time.
+- 654 calls target a region shared by several overlays: the target depends on the overlay
+  loaded at that moment.
+- Overlay 29 contains the anti-copy code, encrypted in the ROM and decrypted by the game at
+  startup. It cannot be recompiled ahead of time: the runtime's interpreter executes it.
 
-## Sources externes
+## External sources
 
-- **[dqix-decomp](https://github.com/DQIX/dqix-decomp)** (domaine public) : ses configurations
-  européenne, américaine et japonaise ciblent exactement nos ROM. On en importe les listes des
-  fonctions (`config/functions/`, via `import-functions`), que notre analyse complète.
-- **DQ9Recompiled** (MIT) et **dqix-enhanced** (GPL-3.0) : recompilations de DQIX pour PC
-  et Android. Elles prouvent que le code du jeu se recompile, et leurs correctifs (mode
-  60 fps) servent de référence pour comprendre le jeu. Leur code n'est pas repris
-  (voir « Licence »).
+- **[dqix-decomp](https://github.com/DQIX/dqix-decomp)** (public domain): its European,
+  American and Japanese configurations target exactly our ROMs. We import its function lists
+  (`config/functions/`, via `import-functions`), which our analysis completes.
+- **DQ9Recompiled** (MIT) and **dqix-enhanced** (GPL-3.0): recompilations of DQIX for PC
+  and Android. They prove that the game's code can be recompiled, and their fixes (60 fps
+  mode) serve as a reference for understanding the game. Their code is not reused
+  (see "License").
 
-Ce qui n'existe pas encore, et c'est le gros du travail, c'est un runtime pour la 3DS.
+What does not exist yet, and this is the bulk of the work, is a runtime for the 3DS.
 
-## Choix de conception
+## Design choices
 
-**Traduction en C, une fonction C par fonction du jeu.** Les registres du processeur DS
-sont des variables locales, que le compilateur place dans les registres de l'ARM11. Les
-appels directs deviennent des appels C. Les sauts indirects (pointeurs de fonction, tables
-de sauts) passent par une table de correspondance « adresse DS → fonction C ». Un
-interpréteur de secours exécute le code qu'on n'aurait pas trouvé à l'avance.
+**Translation into C, one C function per game function.** The DS processor's registers are
+local variables, which the compiler places in the ARM11's registers. Direct calls become C
+calls. Indirect jumps (function pointers, jump tables) go through a "DS address → C function"
+lookup table. A fallback interpreter executes any code that was not found ahead of time.
 
-**Overlays.** Chaque overlay est recompilé à part. Le runtime sait quel overlay occupe
-chaque zone, et c'est la table de correspondance qui choisit la bonne fonction.
+**Overlays.** Each overlay is recompiled separately. The runtime knows which overlay occupies
+each region, and the lookup table picks the right function.
 
-**Mémoire.** Une table de pages de 16 Kio fait correspondre les adresses DS à la mémoire de
-la 3DS : RAM principale et ses miroirs, ITCM, DTCM, WRAM. Une lecture ou une écriture en RAM
-coûte quelques instructions. Les adresses du matériel (registres, VRAM) passent par des
-fonctions dédiées. Quand le recompilateur peut prouver qu'un accès vise la RAM, il génère
-un accès direct.
+**Memory.** A page table with 16 KiB pages maps DS addresses onto 3DS memory: main RAM and its
+mirrors, ITCM, DTCM, WRAM. A read or a write to RAM costs a few instructions. Hardware
+addresses (registers, VRAM) go through dedicated functions. When the recompiler can prove that
+an access targets RAM, it generates a direct access.
 
-**Threads.** Le petit système de threads du SDK Nintendo est remplacé par des coroutines,
-chaque thread du jeu ayant sa propre pile. Le code qui change de thread est remplacé par un
-appel au runtime : c'est le seul endroit où l'exécution sort du modèle « appel/retour C ».
+**Threads.** The Nintendo SDK's small thread system is replaced by coroutines, each game
+thread having its own stack. The code that switches threads is replaced by a call into the
+runtime: it is the only place where execution leaves the "C call/return" model.
 
-**Temps et interruptions.** Le jeu se cale sur le rafraîchissement de l'écran (VBlank). Le
-runtime exécute le jeu jusqu'à ce qu'il attende le VBlank, puis traite l'image : interruptions,
-rendu, son. Le matériel répond instantanément (transferts, calculs 3D), si bien que les
-boucles qui attendent une fin d'opération sortent tout de suite. Une boucle qui attend un
-autre thread du jeu sans dormir (le chargeur en arrière-plan) est traitée comme l'instruction
-Halt : un tour qui ne change rien laisse le temps aller jusqu'à la prochaine interruption.
+**Timing and interrupts.** The game syncs itself to the screen refresh (VBlank). The runtime
+runs the game until it waits for VBlank, then processes the frame: interrupts, rendering,
+sound. The hardware responds instantly (transfers, 3D computations), so loops that wait for an
+operation to finish exit immediately. A loop that waits for another game thread without
+sleeping (the background loader) is treated like the Halt instruction: an iteration that
+changes nothing lets time advance to the next interrupt.
 
-**Affichage.**
-- 2D : un rendu logiciel ligne par ligne, simple et exact (`gpu2d.c`). Sur New 3DS, le jeu
-  copie les registres de chaque ligne à son HBlank et un thread du troisième cœur dessine ;
-  le jeu attend la dernière ligne à la VBlank, avant de toucher la mémoire vidéo.
-- 3D : les commandes 3D du jeu (matrices, sommets, textures) sont traitées par le runtime
-  (`gpu3d.c`, en virgule fixe comme la DS : ce que le jeu relit est exact) ; la liste de
-  polygones de l'image est dessinée par le PICA200 (`pica3d.c`), ou en logiciel
-  (`render3d.c`) sur PC et en secours. Les textures DS, qui utilisent des palettes que le
-  PICA200 ne gère pas, sont converties et gardées en cache.
-- Effets DS : contours (edge marking) et brouillard sont appliqués après coup sur l'image
-  relue, avec la profondeur et le stencil ; ombrage toon, transparence et polygones
-  d'ombre suivent la DS.
+**Display.**
+- 2D: a software renderer working line by line, simple and exact (`gpu2d.c`). On New 3DS, the
+  game copies each line's registers at its HBlank and a thread on the third core draws; the
+  game waits for the last line at VBlank, before touching video memory.
+- 3D: the game's 3D commands (matrices, vertices, textures) are processed by the runtime
+  (`gpu3d.c`, in fixed point like the DS: what the game reads back is exact); the frame's
+  polygon list is drawn by the PICA200 (`pica3d.c`), or in software (`render3d.c`) on PC and
+  as a fallback. DS textures, which use palettes that the PICA200 does not support, are
+  converted and cached.
+- DS effects: outlines (edge marking) and fog are applied afterwards on the read-back image,
+  using depth and stencil; toon shading, transparency and shadow polygons follow the DS.
 
-**Son.** L'ARM7 est recompilé comme l'ARM9. Ses 16 voies de son sont mixées par le runtime
-puis jouées par le DSP de la 3DS. Le tout tourne sur un cœur séparé du jeu.
+**Sound.** The ARM7 is recompiled like the ARM9. Its 16 sound channels are mixed by the runtime
+and then played by the 3DS DSP. All of this runs on a core separate from the game.
 
-**Cartouche et sauvegarde.** Les lectures de cartouche lisent les données sur la carte SD :
-plus de temps de chargement de cartouche. La sauvegarde garde le format DS : on peut
-reprendre son fichier `.sav` actuel (nds-bootstrap, flashcard) et l'y renvoyer.
+**Cartridge and save.** Cartridge reads fetch the data from the SD card: no more cartridge
+loading times. The save keeps the DS format: you can take over your current `.sav` file
+(nds-bootstrap, flashcard) and send it back there.
 
-## Les consoles visées
+## Target consoles
 
 | | Old 3DS / 2DS | New 3DS / New 3DS XL / New 2DS XL |
 |---|---|---|
-| Processeur | 268 MHz, 2 cœurs | 804 MHz, 4 cœurs, cache L2 |
-| Mémoire pour le jeu | ~64 Mio | ~124 Mio (178 Mio en mode étendu) |
-| Écrans | 400×240 et 320×240 | identiques |
-| Objectif | au mieux, à évaluer une fois la perf mesurée | 30 fps stables, puis options |
+| Processor | 268 MHz, 2 cores | 804 MHz, 4 cores, L2 cache |
+| Memory for the game | ~64 MiB | ~124 MiB (178 MiB in extended mode) |
+| Screens | 400×240 and 320×240 | identical |
+| Goal | as good as possible, to be assessed once performance is measured | stable 30 fps, then options |
 
-Les modèles XL ont les mêmes écrans en plus grand : rien à adapter. La seule différence qui
-compte est la puissance des New 3DS. Une seule application pour tous : elle demande les
-804 MHz et le cache L2 quand ils existent, et affiche sa vitesse pour qu'on mesure chaque
-modèle. Sur Old 3DS, le code traduit (33 Mio) tient dans la mémoire disponible ; la vitesse
-dira jusqu'où on peut aller.
+The XL models have the same screens, only larger: nothing to adapt. The only difference that
+matters is the power of the New 3DS. A single application for all of them: it requests the
+804 MHz and the L2 cache when they exist, and displays its speed so that each model can be
+measured. On Old 3DS, the translated code (33 MiB) fits in the available memory; the speed will
+tell how far we can go.
 
-## Ce qui viendra par-dessus
+## What will come on top
 
-Une fois le jeu fidèle à l'original :
-- écran du haut en 400×240 (caméra 3D élargie, interface replacée) ;
-- 60 fps en option : la vitesse du jeu dépend du nombre d'images, donc il faut modifier la
-  logique du jeu, comme l'a fait DQ9Recompiled ;
-- choix du rendu : pixels nets 1:1 ou agrandi ;
-- éventuellement la 3D stéréoscopique.
+Once the game is faithful to the original:
+- top screen at 400×240 (widened 3D camera, repositioned interface);
+- 60 fps as an option: the game's speed depends on the number of frames, so the game logic has
+  to be modified, as DQ9Recompiled did;
+- choice of rendering: sharp 1:1 pixels or scaled up;
+- possibly stereoscopic 3D.
 
-## Licence
+## License
 
-MIT (fichier `LICENSE` à la racine) : libre pour tout usage, à condition de garder la
-mention de copyright (qui nomme dqix3ds et son adresse) et la licence dans les copies, avec
-l'exclusion de garantie et de responsabilité.
+MIT (`LICENSE` file at the root): free for any use, provided that the copyright notice (which
+names dqix3ds and its web address) and the license are kept in copies, together with the
+disclaimer of warranty and liability.
 
-Conséquence pour le développement : aucun code sous licence GPL ne doit entrer dans le dépôt
-(melonDS, dqix-enhanced...), car il imposerait la GPL à l'ensemble. Ces projets et GBATEK
-servent à comprendre le comportement du matériel et du jeu ; le code est écrit ici. Du code
-sous licence MIT (DQ9Recompiled) ne peut être repris qu'avec sa notice de copyright, à garder
-à côté. Les bibliothèques liées (libctru, citro3d, SDL3) sont sous licence zlib, compatible.
+Consequence for development: no GPL-licensed code may enter the repository (melonDS,
+dqix-enhanced...), because it would impose the GPL on the whole. These projects and GBATEK
+serve to understand how the hardware and the game behave; the code is written here.
+MIT-licensed code (DQ9Recompiled) can only be reused with its copyright notice, kept alongside
+it. The linked libraries (libctru, citro3d, SDL3) are under the zlib license, which is
+compatible.

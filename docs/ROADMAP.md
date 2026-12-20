@@ -1,237 +1,238 @@
-# Feuille de route : Dragon Quest IX sur 3DS
+# Roadmap: Dragon Quest IX on 3DS
 
-Chaque phase se termine par un résultat qu'on peut vérifier. Si une phase bloque, on le
-voit avant d'avoir investi dans les suivantes.
+Each phase ends with a result that can be verified. If a phase gets stuck, we see it before
+having invested in the following ones.
 
-La cible est la console : 3DS, 3DS XL, 2DS, New 3DS, New 3DS XL, New 2DS XL. Depuis la
-phase 2, chaque étape produit aussi l'application 3DS, pour mesurer la vitesse sur chaque
-modèle au fur et à mesure (un émulateur ne la mesure pas).
+The target is the console: 3DS, 3DS XL, 2DS, New 3DS, New 3DS XL, New 2DS XL. Since
+phase 2, each step also produces the 3DS application, to measure the speed on each model as we
+go (an emulator does not measure it).
 
-## Phase 1 : extraction et analyse
+## Phase 1: extraction and analysis
 
-- [x] Lecture de la ROM : en-tête, tables d'overlays, système de fichiers
-- [x] Décompression de l'ARM9 et des overlays (vérifiée sur les 35 overlays)
-- [x] Vérification de la ROM par SHA-1 (`config/game.toml`)
-- [x] Trois versions du jeu (20/12/2026) : européenne (YDQP), américaine (YDQE), japonaise
-      (YDQJ), reconnues au code de l'en-tête puis vérifiées par SHA-1. Chacune a sa liste de
-      fonctions (`config/functions/`, de dqix-decomp), ses adresses dans `config/game.toml`
-      (fonctions remplacées, adresses du runtime, écrites dans `build/gen/version.c`), son
-      dossier de fabrication (`build/`, `build/usa/`, `build/jpn/`), son dossier sur la carte SD
-      et son titre sur le menu HOME. Vérifié sur PC : les versions américaine et japonaise
-      vont jusqu'à la scène d'introduction après la création du personnage. Piège réglé pour la
-      japonaise : le premier contrôle anti-copie (`021D9B60`) était pris pour une fonction de
-      l'overlay 30 à la même adresse ; les entrées des trois contrôles sont maintenant déclarées
-      dans l'overlay 29 pour chaque version
-- [x] Décodeur d'instructions ARM et Thumb (ARMv5TE), identique à objdump de devkitARM sur
-      les 726 528 instructions exécutables du jeu (`check-decoder`)
-- [x] Liste des fonctions importée de dqix-decomp (`config/functions/eur.tsv`) et complétée par
-      l'analyse : 14 809 fonctions, dont 33 ajoutées
-- [x] Analyse de flot : code et données séparés, 441 tables de sauts, aucune cible inconnue
-- [x] Overlay 29 (anti-copie chiffré) identifié : laissé à l'interpréteur
+- [x] Reading the ROM: header, overlay tables, file system
+- [x] Decompression of the ARM9 and the overlays (verified on all 35 overlays)
+- [x] ROM verification by SHA-1 (`config/game.toml`)
+- [x] Three versions of the game (2026-12-20): European (YDQP), American (YDQE), Japanese
+      (YDQJ), recognized by the header code then verified by SHA-1. Each has its own function
+      list (`config/functions/`, from dqix-decomp), its addresses in `config/game.toml`
+      (replaced functions, runtime addresses, written to `build/gen/version.c`), its build
+      folder (`build/`, `build/usa/`, `build/jpn/`), its folder on the SD card and its title on
+      the HOME menu. Verified on PC: the American and Japanese versions get as far as the intro
+      scene after character creation. Pitfall resolved for the Japanese version: the first
+      anti-copy check (`021D9B60`) was taken for a function of overlay 30 at the same address;
+      the entry points of the three checks are now declared in overlay 29 for each version
+- [x] ARM and Thumb instruction decoder (ARMv5TE), identical to devkitARM's objdump on all
+      726,528 executable instructions of the game (`check-decoder`)
+- [x] Function list imported from dqix-decomp (`config/functions/eur.tsv`) and completed by
+      the analysis: 14,809 functions, 33 of them added
+- [x] Flow analysis: code and data separated, 441 jump tables, no unknown targets
+- [x] Overlay 29 (encrypted anti-copy code) identified: left to the interpreter
 
-**Résultat :** `python dqix3ds.py analyze` produit `build/analysis/report.txt`.
+**Result:** `python dqix3ds.py analyze` produces `build/analysis/report.txt`.
 
-Reste pour plus tard : l'ARM7 (son, écran tactile), analysé quand on le recompilera en phase 3.
+Left for later: the ARM7 (sound, touch screen), to be analyzed when it is recompiled in phase 3.
 
-## Phase 2 : recompilateur et runtime minimal (PC)
+## Phase 2: recompiler and minimal runtime (PC)
 
-- [x] Génération de C pour chaque fonction (`recomp`) : 14 809 fonctions, 727 594 instructions,
-      81 fichiers ; 3 instructions laissées au runtime, toutes dans des fonctions remplacées
-- [x] Runtime : état du processeur, table de pages, table « adresse → fonction » (overlays
-      reconnus à leur contenu), interpréteur ARM/Thumb de secours
-- [x] Interpréteur vérifié contre le code recompilé (`DQIX_SELFTEST=interp` : 3 651 cas, dont la
-      décompression complète de l'ARM9, 8 millions d'instructions)
-- [x] Le code de démarrage du jeu s'exécute jusqu'à sa boucle principale : décompression de
-      l'ARM9, contrôles anti-copie de l'overlay 29 (interprété), threads, lecture de la
-      sauvegarde, overlays de l'introduction, puis la boucle d'images de l'overlay 17
+- [x] C generation for every function (`recomp`): 14,809 functions, 727,594 instructions,
+      81 files; 3 instructions left to the runtime, all in replaced functions
+- [x] Runtime: processor state, page table, "address → function" table (overlays recognized
+      by their contents), fallback ARM/Thumb interpreter
+- [x] Interpreter verified against the recompiled code (`DQIX_SELFTEST=interp`: 3,651 cases,
+      including the complete decompression of the ARM9, 8 million instructions)
+- [x] The game's startup code runs up to its main loop: decompression of the ARM9, anti-copy
+      checks of overlay 29 (interpreted), threads, reading the save, intro overlays, then the
+      frame loop of overlay 17
 
-**Résultat :** le jeu démarre sur PC, sans image, avec un journal de ce qu'il fait (threads,
-overlays chargés, sauvegarde, échanges avec l'ARM7, boucles où passe le temps).
+**Result:** the game starts on PC, with no picture, with a log of what it does (threads,
+loaded overlays, save, exchanges with the ARM7, loops where the time goes).
 
-Données de la console (réglé le 19/12/2026) : au démarrage, le jeu lit des données que le
-firmware d'une vraie console place en mémoire, dont son adresse MAC (`OS_GetMacAddress`,
-6 octets en `027FFCF4`). Sans elles, il finit par tourner indéfiniment sur l'écran de
-chargement qui suit la création du personnage. Le démarrage (`runtime/src/boot.c`) les fournit
-comme le firmware, avec une adresse au préfixe Nintendo.
+Console data (resolved on 2026-12-19): at startup, the game reads data that the firmware of a
+real console places in memory, including its MAC address (`OS_GetMacAddress`, 6 bytes at
+`027FFCF4`). Without this data, it ends up spinning indefinitely on the loading screen that
+follows character creation. Startup (`runtime/src/boot.c`) provides it the way the firmware
+does, with an address that has a Nintendo prefix.
 
-À suivre :
-- le décodeur vidéo Mobiclip (overlay 16, assembleur écrit à la main) saute d'un bloc à
-  l'autre par des sauts calculés qui ne reviennent pas : seule son entrée `02195F78` est
-  recompilée (`extra_functions` dans `config/game.toml`), le reste passe par l'interpréteur.
-  Pour le recompiler, il faudra le traiter comme une seule fonction dont les sauts calculés
-  deviennent un `switch` sur leurs cibles connues.
+Next:
+- the Mobiclip video decoder (overlay 16, hand-written assembly) jumps from one block to
+  another through computed jumps that do not return: only its entry point `02195F78` is
+  recompiled (`extra_functions` in `config/game.toml`), the rest goes through the interpreter.
+  To recompile it, it will have to be treated as a single function whose computed jumps become
+  a `switch` over their known targets.
 
-Réglé en phase 4 : le jeu ne réagissait pas aux boutons parce que l'ARM7 simulé écrivait X, Y
-et le bouton debug dans la disposition du registre matériel ; le jeu les voyait enfoncés en
-permanence et refermait l'écran titre.
+Resolved in phase 4: the game did not react to buttons because the simulated ARM7 wrote X, Y
+and the debug button in the layout of the hardware register; the game saw them as permanently
+pressed and closed the title screen.
 
-## Phase 3 : système
+## Phase 3: system
 
-- [x] Threads du SDK en coroutines, interruptions, VBlank, minuteurs, transferts mémoire
-- [x] Cartouche : lectures de la ROM, sauvegarde compatible `.sav`
-- [ ] ARM7 recompilé, communication entre les deux processeurs. Pour l'instant, un ARM7 simulé
-      (`runtime/src/arm7.c`) répond à la synchronisation de démarrage, aux requêtes de
-      sauvegarde, à l'écran tactile, à l'horloge (date et heure de la console) et aux listes
-      de commandes du son (sans jouer de son)
+- [x] SDK threads as coroutines, interrupts, VBlank, timers, memory transfers
+- [x] Cartridge: ROM reads, `.sav`-compatible save
+- [ ] Recompiled ARM7, communication between the two processors. For now, a simulated ARM7
+      (`runtime/src/arm7.c`) answers the startup synchronization, save requests, the touch
+      screen, the clock (console date and time) and the sound command lists (without playing
+      any sound)
 
-**Résultat attendu :** le jeu tourne sur PC, enchaîne ses images et lit ses fichiers.
+**Expected result:** the game runs on PC, goes through its frames one after another and reads
+its files.
 
-## Phase 4 : affichage sur PC
+## Phase 4: display on PC
 
-- [x] Moteurs 2D en rendu logiciel, ligne par ligne (`runtime/src/gpu2d.c`) : fonds texte,
-      affines, bitmap et étendus, palettes étendues, sprites (affines, bitmap, fenêtre),
-      fenêtres, transparence, luminosité. Manquent la mosaïque et la capture d'écran
-- [x] Fenêtre SDL3 sur PC, captures PNG et état des moteurs pour les essais
-- [x] Commandes et écran tactile (clavier, souris)
-- [x] Interruption du FIFO géométrique (le jeu attendait la fin de ses envois 3D)
-- [x] Moteur 3D (20/12/2026) : moteur géométrique de la DS en virgule fixe, exact
-      (`runtime/src/gpu3d.c` : matrices et piles, éclairage, coordonnées de texture,
-      triangles, quadrilatères et bandes, faces cachées, découpage, tests de boîte, de position
-      et de vecteur, GXSTAT et RAM_COUNT), et rendu logiciel (`runtime/src/render3d.c` :
-      tampon Z ou W, couleurs et textures corrigées en perspective, les sept formats de
-      texture, modulation, décalque, toon et surbrillance, test et mélange alpha, ombres,
-      contours, brouillard ; textures décodées en cache). La couche 3D est mélangée à la 2D avec
-      son alpha. Vérifié sur PC avec une session de la console rejouée : village, cinématiques,
-      combat. Sur PC, 1,3 ms par image 3D pour 1 800 polygones (environ 150 000 pixels
-      remplis) ; une division tous les 16 pixels, le reste en virgule fixe, pour l'ARM11
-- [ ] 3D : anticrénelage, polygones en fil de fer, fond 3D tiré d'une image, lignes (comptés
-      dans le rapport quand le jeu s'en sert)
+- [x] 2D engines rendered in software, line by line (`runtime/src/gpu2d.c`): text, affine,
+      bitmap and extended backgrounds, extended palettes, sprites (affine, bitmap, window),
+      windows, transparency, brightness. Mosaic and display capture are missing
+- [x] SDL3 window on PC, PNG screenshots and engine state for testing
+- [x] Controls and touch screen (keyboard, mouse)
+- [x] Geometry FIFO interrupt (the game was waiting for its 3D submissions to finish)
+- [x] 3D engine (2026-12-20): the DS geometry engine in fixed point, exact
+      (`runtime/src/gpu3d.c`: matrices and stacks, lighting, texture coordinates, triangles,
+      quads and strips, back-face culling, clipping, box, position and vector tests, GXSTAT
+      and RAM_COUNT), and software rendering (`runtime/src/render3d.c`: Z- or W-buffer,
+      perspective-correct colors and textures, the seven texture formats, modulation, decal,
+      toon and highlight, alpha test and blending, shadows, edge marking, fog; decoded
+      textures cached). The 3D layer is blended with the 2D using its alpha. Verified on PC
+      with a replayed console session: village, cutscenes, battle. On PC, 1.3 ms per 3D frame
+      for 1,800 polygons (about 150,000 pixels filled); one division every 16 pixels, the rest
+      in fixed point, for the ARM11
+- [ ] 3D: anti-aliasing, wireframe polygons, 3D background taken from an image, lines (counted
+      in the report when the game uses them)
 
-**Résultat :** logos, générique d'ouverture, écran titre, menus et création du personnage
-s'affichent et répondent aux boutons (image 2000 environ). Depuis le 20/12/2026, la 3D aussi. Depuis le
-19/12/2026, la création du personnage est suivie de son chargement, puis de la première scène
-(texte « Hé ho ! Il y a quelqu'un, là-haut ? ») : le jeu attendait l'horloge de l'ARM7, puis
-ne trouvait pas les données de la console décrites en phase 2.
+**Result:** logos, opening credits, title screen, menus and character creation are displayed
+and respond to buttons (around frame 2000). Since 2026-12-20, 3D as well. Since 2026-12-19,
+character creation is followed by its loading, then by the first scene (its first line of
+dialogue is displayed): the game was waiting for
+the ARM7 clock, then could not find the console data described in phase 2.
 
-**Résultat attendu :** le jeu jouable sur PC, 3D comprise.
+**Expected result:** the game playable on PC, 3D included.
 
-La vidéo d'ouverture (Mobiclip, overlay 16) se lit déjà, en VRAM affichée directement ; sur PC,
-80 % de son temps passe dans l'interpréteur (voir la piste de la phase 2).
+The opening video (Mobiclip, overlay 16) already plays, in directly displayed VRAM; on PC, 80%
+of its time is spent in the interpreter (see the lead in phase 2).
 
-## Phase 5 : la 3DS
+## Phase 5: the 3DS
 
-- [x] Compilation avec devkitARM (`cmake/3ds.cmake`, sans dépendre du CMake de MSYS2) :
-      `.3dsx` de 33 Mio, icône et titres tirés de la bannière de la ROM
-- [x] `python dqix3ds.py build <rom>` : de la ROM au dossier pour la carte SD, en une commande
-- [x] Premier lancement sur console (New 3DS, installé en `.cia`) : même déroulé que sur PC
-      jusqu'à l'overlay 4, 59,8 images/s, 9,5 % d'une image utilisés dans la boucle de
-      l'overlay 17 (sans rendu ni son, donc pas encore représentatif)
-- [ ] Même mesure sur Old 3DS
-- [x] Les deux écrans DS sur la console (rendu 2D logiciel copié dans les framebuffers),
-      vitesse au-dessus, journal en touchant l'écran du bas hors de l'image
-- [x] 3D sur la console : la liste de polygones de chaque image est dessinée sur le troisième
-      cœur de la New 3DS pendant que le jeu continue (une image de décalage, invisible) ; sur
-      Old 3DS, à la VBlank. Le temps de dessin de chaque image 3D est mesuré (`vitesse.csv`,
-      rapport : « dessin 3D »)
-- [x] 3D sur la PICA200 (20/12/2026, `runtime/src/pica3d.c`, citro3d) : les polygones de la
-      liste DS, déjà transformés et découpés par `gpu3d.c`, sont envoyés tels quels (shader de
-      passage `runtime/shaders/gx.v.pica`) ; textures décodées en cache (RGBA5551, RGBA8 pour
-      A3I5/A5I3), tampon Z ou W, test et mélange alpha, translucides triés comme la DS. L'image,
-      la profondeur et le stencil (ID de polygone, brouillard) sont relus pour que contours,
-      brouillard et mélange avec la 2D restent ceux de `render3d.c`. Un test au démarrage
-      vérifie le sens des lignes, des textures et du stencil ; s'il échoue, rendu logiciel.
-      Test réussi sur New 3DS le 20/12/2026 : toutes les images 3D passent par la puce
-- [x] 2D sur le troisième cœur de la New 3DS (20/12/2026) : à chaque HBlank, le jeu ne fait que
-      copier les registres de la ligne ; un thread dessine les lignes et convertit les images
-      pour les écrans ; à la VBlank, le jeu attend la dernière ligne. Sur PC et Old 3DS, le
-      dessin reste immédiat (images identiques au pixel près)
-- [ ] Son via le DSP, sur un cœur séparé
-- [ ] Commandes, écran tactile, mise en veille, bouton HOME
+- [x] Build with devkitARM (`cmake/3ds.cmake`, without depending on MSYS2's CMake):
+      33 MiB `.3dsx`, icon and titles taken from the ROM's banner
+- [x] `python dqix3ds.py build <rom>`: from the ROM to the folder for the SD card, in one command
+- [x] First launch on the console (New 3DS, installed as a `.cia`): same sequence as on PC
+      up to overlay 4, 59.8 fps, 9.5% of a frame used in the overlay 17 loop (without
+      rendering or sound, so not yet representative)
+- [ ] Same measurement on Old 3DS
+- [x] Both DS screens on the console (software 2D rendering copied into the framebuffers),
+      speed above, log by touching the bottom screen outside the image
+- [x] 3D on the console: the polygon list of each frame is drawn on the third core of the
+      New 3DS while the game continues (one frame of lag, not visible); on Old 3DS, at
+      VBlank. The drawing time of each 3D frame is measured (`vitesse.csv`, report:
+      "dessin 3D" ("3D drawing"))
+- [x] 3D on the PICA200 (2026-12-20, `runtime/src/pica3d.c`, citro3d): the polygons of the DS
+      list, already transformed and clipped by `gpu3d.c`, are sent as they are (pass-through
+      shader `runtime/shaders/gx.v.pica`); decoded textures cached (RGBA5551, RGBA8 for
+      A3I5/A5I3), Z- or W-buffer, alpha test and blending, translucent polygons sorted as on
+      the DS. The image, the depth and the stencil (polygon ID, fog) are read back so that
+      edge marking, fog and blending with the 2D remain those of `render3d.c`. A test at
+      startup checks the orientation of rows, textures and stencil; if it fails, software
+      rendering. Test passed on New 3DS on 2026-12-20: all 3D frames go through the chip
+- [x] 2D on the third core of the New 3DS (2026-12-20): at each HBlank, the game only copies
+      the line's registers; a thread draws the lines and converts the images for the screens;
+      at VBlank, the game waits for the last line. On PC and Old 3DS, drawing remains
+      immediate (pixel-identical images)
+- [ ] Sound via the DSP, on a separate core
+- [ ] Controls, touch screen, sleep mode, HOME button
 
-**Résultat attendu :** l'écran titre sur la console (New 3DS d'abord, Old 3DS mesurée).
+**Expected result:** the title screen on the console (New 3DS first, Old 3DS measured).
 
-## Phase 6 : jouable
+## Phase 6: playable
 
-- [ ] Profilage et optimisation : 30 fps stables sur New 3DS. Mesuré par l'utilisateur sur
-      New 3DS : 10 à 15 images/s pendant la création du personnage. Sur PC, 91 % du temps y
-      passait dans le rendu 2D. Depuis le 19/12/2026 :
-      - le rendu 2D travaille par tuile (une ligne de tuile lue d'un coup) ;
-      - les couches sont peintes de l'arrière vers l'avant, au lieu d'être parcourues à chaque
-        pixel ;
-      - un pixel n'est mélangé à la couche du dessous que si une transparence le demande.
-      Résultat : 3,7 fois plus rapide sur PC pendant la création du personnage, à l'image près
-      (43 captures comparées). Sur 3DS :
-      - copie vers les écrans par bandes de 16 colonnes, sans table de couleurs ;
-      - en retard, une image sur deux au plus n'est pas dessinée ;
-      - une ligne d'état détaille le temps par image (2D, affichage, charge de la DS).
-      Mesuré sur New 3DS le 20/12/2026 (3D en logiciel) : 33,9 ms par image dans les champs
-      (jeu 25, 2D 6,6, affichage 2,2), soit la moitié de la vitesse ; 17,9 ms en combat.
-      Depuis :
-      - 3D sur la puce graphique, 2D sur le troisième cœur (phase 5) ;
-      - le thread du chargeur en arrière-plan du jeu (`BackgroundLoaderThreadFunction`)
-        interrogeait son état environ 2 000 fois par image en attendant le thread principal :
-        un appel qui ne change rien laisse maintenant le temps aller jusqu'à la prochaine
-        interruption, comme l'instruction Halt (`hook_BackgroundLoaderThread`, threads.c).
-        Sur PC, 60 % de temps en moins dans le code du jeu, images identiques ;
-      - un appel direct ne sauvegarde et ne recharge plus que les registres que la fonction
-        appelée (et celles qu'elle appelle directement) peut toucher (`_call_registers`,
-        recomp.py) : code 7 % plus petit, mémoire identique au bit près sur deux sessions
-        rejouées ;
-      - le rapport donne le temps par thread du jeu, et sur New 3DS un profileur par
-        échantillonnage (`runtime/src/sampler_3ds.c`, troisième cœur) liste les fonctions du
-        jeu où va le temps (option CMake `DQIX3DS_PROFILE_FUNCTIONS`), et à quoi sert le
-        troisième cœur ;
-      - la ROM est lue sur la carte SD par morceaux de 64 Kio gardés en mémoire (`cart.c`) : le
-        jeu la demande par blocs de 512 octets, et chaque lecture de la carte coûtait un appel au
-        système (548 lectures au lieu de plus de 19 000 sur une session) ;
-      - après la puce graphique, contours, brouillard et conversion de l'image se font en une
-        seule passe (`finish_gpu`, render3d.c), vérifiée identique au pixel près sur PC ;
-      - les copies DMA de mémoire à mémoire se font par pages entières.
-      Mesuré sur New 3DS le 20/12/2026 avec la puce graphique : 20 à 25 ms par image dans les
-      champs et en combat. Le cœur du jeu attend la 2D un tiers du temps : il calcule l'image
-      puis attend que le troisième cœur la dessine. Piste suivante : dessiner chaque image
-      pendant que le jeu calcule la suivante. Profileur PC : `DQIX_PROFILE=<fichier>`, puis
+- [ ] Profiling and optimization: stable 30 fps on New 3DS. Measured by the user on
+      New 3DS: 10 to 15 fps during character creation. On PC, 91% of the time there went
+      into 2D rendering. Since 2026-12-19:
+      - 2D rendering works per tile (one tile row read at once);
+      - layers are painted from back to front, instead of being walked through at each
+        pixel;
+      - a pixel is blended with the layer below only if a transparency effect requires it.
+      Result: 3.7 times faster on PC during character creation, with identical frames
+      (43 screenshots compared). On 3DS:
+      - copy to the screens in strips of 16 columns, without a color table;
+      - when running late, at most one frame in two is not drawn;
+      - a status line details the time per frame (2D, display, DS load).
+      Measured on New 3DS on 2026-12-20 (3D in software): 33.9 ms per frame in the field
+      (game 25, 2D 6.6, display 2.2), i.e. half speed; 17.9 ms in battle.
+      Since then:
+      - 3D on the graphics chip, 2D on the third core (phase 5);
+      - the game's background loader thread (`BackgroundLoaderThreadFunction`) polled its
+        state about 2,000 times per frame while waiting for the main thread: a call that
+        changes nothing now lets time advance to the next interrupt, like the Halt
+        instruction (`hook_BackgroundLoaderThread`, threads.c).
+        On PC, 60% less time in the game's code, identical frames;
+      - a direct call now saves and reloads only the registers that the called function (and
+        the functions it calls directly) can touch (`_call_registers`, recomp.py): code 7%
+        smaller, memory bit-identical on two replayed sessions;
+      - the report gives the time per game thread, and on New 3DS a sampling profiler
+        (`runtime/src/sampler_3ds.c`, third core) lists the game functions where the time
+        goes (CMake option `DQIX3DS_PROFILE_FUNCTIONS`), and what the third core is used
+        for;
+      - the ROM is read from the SD card in 64 KiB chunks kept in memory (`cart.c`): the game
+        requests it in 512-byte blocks, and each read from the card cost a system call (548
+        reads instead of more than 19,000 over one session);
+      - after the graphics chip, edge marking, fog and image conversion are done in a single
+        pass (`finish_gpu`, render3d.c), verified pixel-identical on PC;
+      - memory-to-memory DMA copies are done in whole pages.
+      Measured on New 3DS on 2026-12-20 with the graphics chip: 20 to 25 ms per frame in the
+      field and in battle. The core running the game waits for the 2D a third of the time: it
+      computes the frame, then waits for the third core to draw it. Next lead: draw each frame
+      while the game computes the next one. PC profiler: `DQIX_PROFILE=<file>`, then
       `tools/profile.py`
-- [x] `.cia` avec icône et titre tirés de ta ROM (bannière : le haut de l'écran titre, logo dans
-      les 5 langues du jeu), installé et lancé sur New 3DS ; depuis le 19/12/2026, c'est la
-      seule forme de l'application (plus de `.3dsx`), makerom et bannertool sont obligatoires
-- [x] Fenêtre (Tkinter) : ROM, fabrication, puis les fichiers à copier sur la carte SD ; sur
-      demande seulement, installation par le Wi-Fi avec FBI (QR code ou envoi direct de
-      l'adresse), le PC servant le `.cia` sur le réseau local tant que ce mode est ouvert
-- [ ] Import et export de ta sauvegarde actuelle : le format `.sav` brut est déjà celui du
-      runtime (`/3ds/dqix3ds/dqix.sav`) ; reste à le vérifier avec une vraie sauvegarde
-- [ ] Réglages pour Old 3DS selon les mesures, si c'est jouable
+- [x] `.cia` with icon and title taken from your ROM (banner: the top of the title screen,
+      logo in the game's 5 languages), installed and launched on New 3DS; since 2026-12-19,
+      it is the only form of the application (no more `.3dsx`), makerom and bannertool are
+      required
+- [x] Window (Tkinter): ROM, build, then the files to copy to the SD card; on request only,
+      installation over Wi-Fi with FBI (QR code or sending the address directly), the PC
+      serving the `.cia` on the local network as long as this mode is open
+- [ ] Import and export of your current save: the raw `.sav` format is already the runtime's
+      (`/3ds/dqix3ds/dqix.sav`); still to be verified with a real save
+- [ ] Settings for Old 3DS based on the measurements, if it is playable
 
-**Résultat attendu :** DQIX installé comme un jeu 3DS, joué du début à la fin.
+**Expected result:** DQIX installed like a 3DS game, played from start to finish.
 
-## Phase 7 : améliorations
+## Phase 7: improvements
 
-- [ ] Écran du haut en 400×240
-- [ ] Mode 60 fps
-- [ ] Options d'affichage (pixels nets, agrandi)
-- [ ] 3D stéréoscopique (à évaluer)
+- [ ] Top screen at 400×240
+- [ ] 60 fps mode
+- [ ] Display options (sharp pixels, scaled up)
+- [ ] Stereoscopic 3D (to be assessed)
 
 ## Diagnostics
 
-Chaque lancement, sur PC comme sur la console, écrit un dossier de session
-(`diag/<date>_<heure>/`, `runtime/src/diag.c`) : rapport des fonctions du matériel que le jeu
-utilise et qui manquent, scène par scène (une scène = les overlays en mémoire), vitesse par
-scène et seconde par seconde, captures à la demande (écran du bas, à droite de l'image ; F12
-sur PC), et l'enregistrement des entrées. Le déroulé ne dépend que de la sauvegarde de départ,
-de l'horloge de départ (l'horloge DS suit ensuite le temps du jeu) et des entrées :
-`python dqix3ds.py replay <session>` rejoue sur PC une session de la console, image pour image,
-et compare les empreintes de la mémoire (vérifié identique d'une exécution à l'autre sur PC ;
-reste à le vérifier entre la console et le PC).
+Each launch, on PC as on the console, writes a session folder
+(`diag/<date>_<time>/`, `runtime/src/diag.c`): a report of the hardware functions that the
+game uses and that are missing, scene by scene (a scene = the overlays in memory), speed per
+scene and second by second, screenshots on demand (bottom screen, to the right of the image;
+F12 on PC), and the recording of the inputs. The run depends only on the starting save, the
+starting clock (the DS clock then follows game time) and the inputs:
+`python dqix3ds.py replay <session>` replays a console session on PC, frame by frame, and
+compares memory hashes (verified identical from one run to the next on PC; still to be
+verified between the console and the PC).
 
-Sur la console, la session se recopie en direct sur le PC par le Wi-Fi tant que le PC est en
-mode Wi-Fi (`runtime/src/net_3ds.c` ↔ `tools/dqix3ds/reports.py`, dans `build/rapports/`) : le
-PC s'annonce en UDP (port 8644), la console s'y connecte en TCP et envoie le dossier puis chaque
-ajout, à la VBlank, sans jamais bloquer le jeu. Validé sur New 3DS le 20/12/2026.
+On the console, the session is copied live to the PC over Wi-Fi as long as the PC is in
+Wi-Fi mode (`runtime/src/net_3ds.c` ↔ `tools/dqix3ds/reports.py`, into `build/rapports/`): the
+PC announces itself over UDP (port 8644), the console connects to it over TCP and sends the
+folder, then each addition, at VBlank, without ever blocking the game. Validated on New 3DS on
+2026-12-20.
 
-Par la même liaison, le PC peut piloter la console (`python dqix3ds.py console ...`,
-`tools/dqix3ds/pilot.py`) : touches, captures, relance, installation d'une nouvelle version
-(AM, puis relance de l'application). Commandes signées en HMAC-SHA256 avec une clé propre au
-PC qui fabrique (`build/pilotage.key`, intégrée au `.cia`), un nonce par liaison et un compteur ;
-la partie s'enregistre alors à part (`dqix_pilote.sav`). Testé côté PC avec une fausse console
-(`tools/tests/test_pilot.py`). Validé sur New 3DS le 20/12/2026 (installation et relance d'une
-nouvelle version, touches, captures).
+Over the same link, the PC can control the console (`python dqix3ds.py console ...`,
+`tools/dqix3ds/pilot.py`): buttons, screenshots, restart, installation of a new version
+(AM, then relaunch of the application). Commands are signed with HMAC-SHA256 using a key
+specific to the PC that does the build (`build/pilotage.key`, embedded in the `.cia`), a nonce
+per connection and a counter; the playthrough is then saved separately (`dqix_pilote.sav`).
+Tested on the PC side with a fake console (`tools/tests/test_pilot.py`). Validated on New 3DS
+on 2026-12-20 (installation and relaunch of a new version, buttons, screenshots).
 
-## Outils
+## Tools
 
-| Outil | Pour | État |
+| Tool | For | Status |
 |---|---|---|
-| Python 3.11+ | les outils `dqix3ds` | installé |
-| gcc, CMake, Ninja, SDL3 (MSYS2 ucrt64 de devkitPro, `C:\devkitPro\msys2\ucrt64`) | runtime PC | installé |
-| devkitARM r68, libctru 2.7.1, citro3d 1.7.1 (`C:\devkitPro\msys2\opt\devkitpro`) | build 3DS | installé |
-| makerom 0.19.0, bannertool 1.2.3 (`tools/bin` de devkitPro) | fabriquer le `.cia` | installé |
-| Une 3DS avec Luma3DS et FBI | installer le `.cia` | dès maintenant |
+| Python 3.11+ | the `dqix3ds` tools | installed |
+| gcc, CMake, Ninja, SDL3 (devkitPro's MSYS2 ucrt64, `C:\devkitPro\msys2\ucrt64`) | PC runtime | installed |
+| devkitARM r68, libctru 2.7.1, citro3d 1.7.1 (`C:\devkitPro\msys2\opt\devkitpro`) | 3DS build | installed |
+| makerom 0.19.0, bannertool 1.2.3 (devkitPro's `tools/bin`) | building the `.cia` | installed |
+| A 3DS with Luma3DS and FBI | installing the `.cia` | needed now |
