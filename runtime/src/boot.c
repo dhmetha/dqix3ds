@@ -123,10 +123,16 @@ static void game_main(void *arg) {
 void runtime_run(const BootOptions *opt) {
     if (!cart_open(opt->rom_path)) fatal("impossible d'ouvrir la ROM %s", opt->rom_path);
     cart_read(0, header, sizeof header);
-    if (memcmp(header + 0x0C, "YDQP", 4) != 0) fatal("%s n'est pas Dragon Quest IX européen (YDQP)", opt->rom_path);
+    /* The recompiled code is that of one version of the game: its ROM must be that one too. */
+    if (memcmp(header + 0x0C, g_version.code, 4) != 0)
+        fatal("%s n'est pas Dragon Quest IX, version %s (%s) : c'est %.4s. Cette application a été fabriquée "
+              "depuis la version %s, elle ne lit que celle-là.", opt->rom_path, g_version.name, g_version.code,
+              (const char *)header + 0x0C, g_version.name);
 
     mem_init();
     io_init();
+    gpu3d_init();
+    gpu2d_init();
     cpu_reset();
     boot_area(opt);
     arm7_init(opt->save_path, opt->clock);
@@ -142,6 +148,8 @@ void runtime_run(const BootOptions *opt) {
 
 /* time.c calls this at the start of each VBlank. */
 void frontend_vblank(void) {
+    PROF_PHASE(PH_VBLANK);
+    gpu2d_vblank();   /* the frame's last lines drawn, before the game changes the graphics */
     if (g_selftest_interp && g_frame == 30) selftest_interp();
     dispatch_track_overlays();
     gpu3d_frame();
@@ -157,6 +165,7 @@ void frontend_vblank(void) {
         }
     }
     platform_vblank();
+    PROF_END();
 }
 
 void input_set(u32 buttons, bool touching, int x, int y) {

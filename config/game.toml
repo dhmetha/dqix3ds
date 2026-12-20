@@ -1,37 +1,90 @@
-# Dragon Quest IX: Sentinels of the Starry Skies, European release (En, Fr, De, Es, It).
-# Only this exact dump is supported: function boundaries, hooks and patches are tied to
-# its code bytes.
+# Dragon Quest IX, in the three versions the project builds from. Each version is one exact
+# dump, recognized by the game code in its ROM header and checked by its SHA-1: function
+# boundaries, hooks and addresses below are tied to its code bytes.
 
 [game]
 title = "Dragon Quest IX"
-game_code = "YDQP"
-sha1 = "ff761d349709f329c8ac4bd0023fdce21861e8a1"
 
 [output]
 app_title = "Dragon Quest IX"
 app_name = "dqix3ds"
+
+# One table per version, by game code. region names the function list
+# (config/functions/<region>.tsv, from dqix-decomp's config/<region>). sd_folder is the
+# game's folder on the SD card (/3ds/<sd_folder>/: ROM, save, diagnostics) and the name of
+# its .cia; unique_id makes its title ID (00040000 0FD90900 for 0xFD909). Both differ between versions,
+# so that they can be installed side by side without sharing a save.
+[versions.YDQP]
+name = "européenne"
+region = "eur"
+sha1 = "ff761d349709f329c8ac4bd0023fdce21861e8a1"
+sd_folder = "dqix3ds"
+unique_id = 0xFD909
+
+[versions.YDQE]
+name = "américaine"
+region = "usa"
+sha1 = "c7c3014c237900c8281289b8bc76a781969b6278"
+sd_folder = "dqix3ds-usa"
+unique_id = 0xFD90A
+
+[versions.YDQJ]
+name = "japonaise"
+region = "jpn"
+sha1 = "4b219246c06343ad56cedfb183ea3bd737776eda"
+sd_folder = "dqix3ds-jpn"
+unique_id = 0xFD90B
+
+# Below, everything tied to an address is given for each version: the same code sits at
+# different addresses in each.
 
 [recompiler]
 # Overlay 29 holds the anti-piracy code. Most of it is encrypted in the ROM and only
 # decrypted by the game at run time, so it cannot be recompiled ahead of time: the
 # runtime's interpreter runs it.
 interpreted_modules = ["ov029"]
-# Functions that only indirect calls reach and that the dqix-decomp list does not have
+
+# Functions that the dqix-decomp list does not have and the analysis cannot find
 # ("module:address:arm|thumb"). The runtime names them when it has to interpret them
 # ("code sans fonction recompilée" in the log).
-extra_functions = [
-    "ov016:02195F78:arm",
-]
-# Not listed on purpose: the rest of the Mobiclip video decoder in ov016 (02196024-0219B4xx).
-# This hand-written assembly jumps between its blocks through computed jumps (add pc, ...)
-# that never return; made into C functions, those jumps nest calls until the stack runs out.
-# The interpreter runs them for now ("code sans fonction recompilée" in the log).
+[recompiler.extra_functions]
+# The three anti-piracy checks main calls in ov029 (see docs/ROADMAP.md, phase 2). Their code is
+# encrypted in the ROM, so no list has them; unlisted, a call to one can be taken for a call to
+# another overlay loaded at the same address that has a function there (ov030 at 021D9B60 in the
+# Japanese version: the check then "failed", ov033 was never loaded and the game waited forever
+# for its file loader). Listed, the runtime picks the overlay actually loaded: ov029, interpreted.
+anticopy_check_1 = { YDQP = "ov029:021D8E1C:arm", YDQE = "ov029:021D8E1C:arm", YDQJ = "ov029:021D9B60:arm" }
+anticopy_check_2 = { YDQP = "ov029:021D8F0C:arm", YDQE = "ov029:021D8F0C:arm", YDQJ = "ov029:021D9D20:arm" }
+anticopy_check_3 = { YDQP = "ov029:021D8FFC:arm", YDQE = "ov029:021D8FFC:arm", YDQJ = "ov029:021D9EE0:arm" }
+# Entry of the Mobiclip video decoder in ov016. Not listed on purpose: the rest of the decoder
+# (02196024-0219B4xx in the European version). This hand-written assembly jumps between its
+# blocks through computed jumps (add pc, ...) that never return; made into C functions, those
+# jumps nest calls until the stack runs out. The interpreter runs them for now.
+mobiclip = { YDQP = "ov016:02195F78:arm", YDQE = "ov016:02195F78:arm", YDQJ = "ov016:02195F74:arm" }
 
+# Functions the runtime replaces (runtime function = the game's function, "module:address").
+# NitroSDK switches threads by saving and reloading the CPU registers by hand, which
+# recompiled code cannot do: the runtime gives each thread of the game its own coroutine
+# instead (runtime/src/threads.c).
 [hooks]
-# Functions the runtime replaces. NitroSDK switches threads by saving and reloading the CPU
-# registers by hand, which recompiled code cannot do: the runtime gives each thread of the
-# game its own coroutine instead (runtime/src/threads.c).
-"main:020C7D44" = "hook_SaveContext"
-"main:020C7D90" = "hook_RestoreContext"
-"main:020C75C4" = "hook_PopulateContext"
-"itcm:01FF8068" = "hook_IrqThreadSwitch"
+hook_SaveContext = { YDQP = "main:020C7D44", YDQE = "main:020C7D34", YDQJ = "main:020C9800" }
+hook_RestoreContext = { YDQP = "main:020C7D90", YDQE = "main:020C7D80", YDQJ = "main:020C984C" }
+hook_PopulateContext = { YDQP = "main:020C75C4", YDQE = "main:020C75B4", YDQJ = "main:020C9080" }
+hook_IrqThreadSwitch = { YDQP = "itcm:01FF8068", YDQE = "itcm:01FF8068", YDQJ = "itcm:01FF8068" }
+# The background loader's thread (BackgroundLoaderThreadFunction): it polls while it waits for
+# the main thread; the runtime lets the time go on to the next interrupt instead.
+hook_BackgroundLoaderThread = { YDQP = "main:0202F754", YDQE = "main:0202F744", YDQJ = "main:0202F2B4" }
+
+# Addresses the runtime reads or calls itself (runtime/src/threads.c). The recompiler writes
+# them into the generated code (build/gen/version.c, struct GameVersion in dispatch.h).
+[addresses]
+# NitroSDK's thread state: +0 reschedule flag (u16), +4 current thread, +8 first thread,
+# +0xC switch callback.
+thread_state = { YDQP = 0x02111304, YDQE = 0x02111304, YDQJ = 0x02110FA4 }
+# Threads waiting for an interrupt (DTCM).
+irq_wait_queue = { YDQP = 0x027E0060, YDQE = 0x027E0060, YDQJ = 0x027E0060 }
+# Save and reload the divider and square root registers of a thread.
+cp_save_context = { YDQP = 0x020CD5A4, YDQE = 0x020CD594, YDQJ = 0x020CF060 }
+cp_restore_context = { YDQP = 0x020CD5E4, YDQE = 0x020CD5D4, YDQJ = 0x020CF0A0 }
+# BackgroundLoaderThreadFunction (hook_BackgroundLoaderThread): its loop's return address.
+loader_thread = { YDQP = 0x0202F754, YDQE = 0x0202F744, YDQJ = 0x0202F2B4 }

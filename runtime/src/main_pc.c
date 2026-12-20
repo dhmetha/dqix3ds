@@ -43,6 +43,10 @@ void platform_log(int level, const char *cat, const char *msg) {
     fprintf(stderr, "[%6llu] %-9s %-8s %s\n", (unsigned long long)g_frame, log_level_name(level), cat, msg);
 }
 
+/* No live copy of the session on PC: its folder is already here. */
+void live_append(const char *name, const void *data, size_t size) { (void)name, (void)data, (void)size; }
+void live_file(const char *name) { (void)name; }
+
 void platform_exit(int code) {
     diag_close(code ? "arrêt sur erreur" : "fin normale");
     fflush(stderr);

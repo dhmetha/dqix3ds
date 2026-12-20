@@ -4,7 +4,19 @@ Dragon Quest IX en application 3DS native : le code du jeu DS est traduit pour l
 de la 3DS au lieu de tourner dans le mode DS de la console. Pensé pour la console elle-même,
 tous modèles : 3DS, 3DS XL, 2DS, New 3DS, New 3DS XL, New 2DS XL.
 
-Version du jeu prise en charge : européenne (YDQP), SHA-1 `ff761d349709f329c8ac4bd0023fdce21861e8a1`.
+Versions du jeu prises en charge, chacune reconnue à son empreinte :
+
+| Version | Code | SHA-1 de la ROM | Dossier sur la carte SD | Application |
+|---|---|---|---|---|
+| européenne (anglais, français, allemand, espagnol, italien) | YDQP | `ff761d349709f329c8ac4bd0023fdce21861e8a1` | `/3ds/dqix3ds/` | `cias/dqix3ds.cia` |
+| américaine (anglais, français, espagnol) | YDQE | `c7c3014c237900c8281289b8bc76a781969b6278` | `/3ds/dqix3ds-usa/` | `cias/dqix3ds-usa.cia` |
+| japonaise | YDQJ | `4b219246c06343ad56cedfb183ea3bd737776eda` | `/3ds/dqix3ds-jpn/` | `cias/dqix3ds-jpn.cia` |
+
+L'application fabriquée depuis une version ne lit que la ROM de cette version. Chaque version a
+son dossier sur la carte (ROM, sauvegarde, diagnostics) et son propre titre sur le menu HOME :
+elles peuvent être installées côte à côte sans partager de sauvegarde. Plus bas,
+`/3ds/dqix3ds/` et `dqix3ds.cia` désignent ceux de la version européenne ; remplace-les par ceux
+de ta version.
 
 Projet libre ([licence MIT](LICENSE)) et non officiel : il n'a aucun lien avec Square Enix,
 Level-5 ni Nintendo, et ne contient ni ne distribue rien du jeu. Voir « Licence et
@@ -30,9 +42,10 @@ contient le jeu : c'est pour ta console, ne le partage pas.
 
 Les deux moteurs 2D de la DS sont dessinés (rendu logiciel), sur PC et sur la console : logos,
 générique d'ouverture, écran titre, menus et création du personnage s'affichent et répondent
-aux boutons ; la vidéo d'ouverture se lit. **Pas encore de 3D ni de son** : tout ce que le jeu
-dessine en 3D (personnages, décors, scènes) manque ; à sa place, on voit la couleur de fond que
-le jeu donne à l'image 3D (le ciel bleu dans la scène d'ouverture, par exemple). Sur la
+aux boutons ; la vidéo d'ouverture se lit. La 3D est dessinée depuis le 20/12/2026
+(personnages, décors, combats : moteur géométrique de la DS ; sur la console, polygones
+dessinés par la puce graphique de la 3DS, rendu logiciel en secours et sur PC). Sur New 3DS,
+la 2D est dessinée sur le troisième cœur pendant que le jeu continue. **Pas encore de son.** Sur la
 console, la vitesse s'affiche au-dessus de l'image ; toucher l'écran du bas hors de l'image DS
 montre le journal (et le cache). Voir
 [docs/ROADMAP.md](docs/ROADMAP.md) pour les étapes et
@@ -75,17 +88,21 @@ Tkinter livré avec Python (sous Linux : paquet `python3-tk` si besoin).
 python dqix3ds.py build chemin/vers/ta-rom.nds
 ```
 
-Elle vérifie que la ROM est bien la bonne, extrait le code, le traduit en C, compile pour la
-3DS (deux minutes environ, davantage la première fois) et prépare `build/sd/`, à copier à la
-racine de la carte SD :
+Elle reconnaît la version de ta ROM et vérifie son empreinte, extrait le code, le traduit en C,
+compile pour la 3DS (deux minutes environ, davantage la première fois) et prépare `build/sd/`, à
+copier à la racine de la carte SD. Pour la version européenne :
 
 ```
 cias/dqix3ds.cia           l'application, à installer sur le menu HOME
 3ds/dqix3ds/dqix.nds       ta ROM : le jeu y lit ses données (option --no-rom pour ne pas la copier)
 ```
 
+(`cias/dqix3ds-usa.cia` et `3ds/dqix3ds-usa/dqix.nds` pour l'américaine, `-jpn` pour la
+japonaise.) Chaque version se fabrique dans son propre dossier (`build/` pour l'européenne,
+`build/usa/` et `build/jpn/` pour les autres) : en fabriquer une ne défait pas les autres.
+
 Quand le jeu est sélectionné sur le menu HOME, l'écran du haut montre le logo sur le ciel de
-l'écran titre ; `--banner soir` ou `--banner nuit` prend le coucher de soleil ou la nuit
+l'écran titre (dans la langue de la console pour les versions européenne et américaine) ; `--banner soir` ou `--banner nuit` prend le coucher de soleil ou la nuit
 (le jeu choisit selon l'heure de la console) au lieu du jour.
 
 ### Sur la console
@@ -99,14 +116,16 @@ effacé de la carte ; la ROM doit rester dans `/3ds/dqix3ds/`.
 toutes (`/3ds/dqix3ds/dqix.nds`) ; ensuite, chaque nouvelle version s'installe depuis le PC.
 Dans la fenêtre, le bouton « Installer par le Wi-Fi (QR code)… » (ou `python dqix3ds.py serve`)
 sert le `.cia` sur ton réseau local, tant que ce mode est ouvert, et affiche un QR code ; dans
-FBI : Remote Install > Scan QR Code. Sans caméra : Remote Install > Receive
+FBI : Remote Install > Scan QR Code. C'est le `.cia` de la version de la ROM choisie dans la
+fenêtre ; `serve` sert le dernier fabriqué, ou celui de `--jeu usa` (`eur`, `jpn`). Sans caméra : Remote Install > Receive
 URLs over the network, puis « Envoyer à la console » dans la fenêtre avec l'adresse que FBI
 affiche (ou `python dqix3ds.py serve --send <IP de la console>`). La console et le PC doivent
 être sur le même réseau. Le fichier va de ton PC à ta console et nulle part ailleurs : ne
 mets pas le `.cia` en ligne, il contient le jeu.
 
 Dans `/3ds/dqix3ds/` s'écrit la sauvegarde (`dqix.sav`, au format `.sav` brut : tu peux y
-mettre la tienne). Langue et nom du joueur sont ceux de la console. L+R+START+SELECT quitte.
+mettre la tienne). Langue et nom du joueur sont ceux de la console (la version japonaise est en
+japonais quelle que soit la langue). L+R+START+SELECT quitte.
 
 ### Signaler un problème
 
@@ -123,10 +142,30 @@ derniers sont gardés). On y trouve :
 
 Quand quelque chose a l'air faux (image cassée, lenteur, blocage), **touche l'écran du bas à
 droite de l'image DS** : une capture est enregistrée (« Capture 1 enregistrée » s'affiche) et
-notée dans le rapport, à l'image près. Puis transmets le dossier de la session (ou branche la
-carte SD sur le PC). Sur PC, `python dqix3ds.py replay <dossier>` rejoue la session : mêmes
-touches aux mêmes images, depuis la même sauvegarde, donc les mêmes écrans ; il dit si les deux
-parties sont restées identiques (empreintes de la mémoire toutes les 10 secondes).
+notée dans le rapport, à l'image près. Sur PC, `python dqix3ds.py replay <dossier>` rejoue la
+session : mêmes touches aux mêmes images, depuis la même sauvegarde, donc les mêmes écrans ; il
+dit si les deux parties sont restées identiques (empreintes de la mémoire toutes les 10 secondes).
+
+**Sans sortir la carte SD** : ouvre sur le PC le mode Wi-Fi (fenêtre > « Installer par le
+Wi-Fi », ou `python dqix3ds.py serve`), sur le même réseau que la console. Tant qu'il est ouvert,
+le jeu lancé sur la console recopie son dossier de diagnostic sur le PC **en direct**, dans
+`build/rapports/<date>_<heure>/` : journal, vitesse, touches au fil de la partie, rapport toutes
+les 10 secondes, captures dès qu'elles sont prises. Le jeu n'attend jamais le réseau ; si la
+liaison se coupe (veille, PC fermé), il la reprend tout seul. Les sessions plus anciennes
+s'envoient depuis l'écran de fin (L+R+START+SELECT, ou après une erreur) : **A : envoyer les
+rapports au PC**. Sans ce mode ouvert sur le PC, la console ne fait qu'écouter : rien ne sort.
+Windows peut demander d'autoriser Python sur le réseau : accepte pour les réseaux privés.
+
+**Piloter la console depuis le PC** (pour tester une version sans être devant) : tant que la
+console est reliée en direct, `python dqix3ds.py console touches "A:5 _:30 DOWN:4"` appuie sur
+des touches (touche:images ; `_` aucune ; `T128,96` touche l'écran du bas), `console capture`
+prend une capture, `console relancer` redémarre le jeu, `console installer` y installe la
+dernière version fabriquée (`build/3ds/dqix3ds.cia`) puis le relance, `console etat` montre où
+on en est ; `--attendre 30` suit le journal de la console. Chaque commande est signée avec une
+clé créée au premier build 3DS (`build/pilotage.key`, jamais versionnée) et intégrée au `.cia` :
+la console n'obéit qu'au PC qui a fabriqué son application. Dès qu'une touche vient du PC, la
+partie s'enregistre dans `dqix_pilote.sav` et plus dans ta `dqix.sav`, jusqu'au prochain
+lancement.
 
 Ce dossier contient ta sauvegarde et le nom de ta console : ne le donne qu'à qui tu veux.
 
@@ -134,20 +173,26 @@ Ce dossier contient ta sauvegarde et le nom de ta console : ne le donne qu'à qu
 
 ```
 python dqix3ds.py info    <rom.nds>          # en-tête de la ROM
-python dqix3ds.py extract <rom.nds>          # code décompressé dans build/extract/
-python dqix3ds.py analyze                    # analyse de flot, rapport dans build/analysis/
-python dqix3ds.py recomp                     # C généré dans build/gen/
-python dqix3ds.py disasm main:020C3B74      # désassemble des fonctions (nom ou adresse)
-python dqix3ds.py check-decoder              # compare le décodeur avec objdump (devkitARM)
+python dqix3ds.py extract <rom.nds>          # code décompressé dans build/extract/ (build/usa/extract/...)
+python dqix3ds.py analyze [--jeu usa]        # analyse de flot, rapport dans build/analysis/
+python dqix3ds.py recomp [--jeu usa]         # C généré dans build/gen/ (build/usa/gen/...)
+python dqix3ds.py disasm [--jeu jpn] main:020C3B74  # désassemble des fonctions (nom ou adresse)
+python dqix3ds.py check-decoder [--jeu usa]  # compare le décodeur avec objdump (devkitARM)
 python dqix3ds.py build <rom.nds> --target pc  # version PC (gcc), pour mettre au point plus vite
 python dqix3ds.py serve [--send IP]          # sert le dernier .cia sur le réseau local (QR code pour FBI)
+                                             # et reçoit les rapports de la console dans build/rapports/
 python dqix3ds.py replay <dossier de session> [--images 900,1200] [--fenetre]  # rejoue une session sur PC
 python -m unittest discover -s tools/tests
 ```
 
-`import-functions` régénère `config/functions.tsv` depuis un clone de dqix-decomp.
+`--jeu` choisit la version (`eur` par défaut, `usa`, `jpn`), une fois sa ROM extraite.
+`import-functions` régénère les listes des fonctions (`config/functions/eur.tsv`, `usa.tsv`,
+`jpn.tsv`) depuis un clone de dqix-decomp. Les adresses propres à chaque version (fonctions
+remplacées, adresses lues par le runtime) sont dans `config/game.toml` ; `replay` prend la ROM et
+la version PC de la version de la session.
 
-La version PC se lance avec `build/pc/dqix3ds <rom.nds>` : une fenêtre (SDL3) montre les deux
+La version PC se lance avec `build/pc/dqix3ds <rom.nds>` (`build/usa/pc/`, `build/jpn/pc/` pour
+les autres versions) : une fenêtre (SDL3) montre les deux
 écrans. Options : `-v` (détails dans le journal), `-vv` (tout), `--scale N` (taille de la
 fenêtre), `--headless` (sans fenêtre ni attente, pour les essais), `--save fichier.sav` (par
 défaut : le `.sav` à côté de la ROM), `--lang N` (langue du firmware, 2 = français par défaut),
@@ -185,8 +230,8 @@ Variables d'environnement pour les essais :
 | `tools/dqix3ds/` | Outils en Python : lecture de la ROM, analyse, recompilateur, fabrication de l'application |
 | `runtime/` | Bibliothèque C qui remplace le matériel DS, pour la 3DS et le PC |
 | `cmake/` | Chaîne de compilation 3DS (devkitARM, libctru) |
-| `config/` | Empreinte de la ROM, liste des fonctions, réglages propres au jeu |
-| `build/` | Tout ce qui est produit depuis ta ROM, jamais versionné |
+| `config/` | Empreintes des ROM, listes des fonctions et adresses de chaque version, réglages propres au jeu |
+| `build/` | Tout ce qui est produit depuis ta ROM, jamais versionné (`build/usa/`, `build/jpn/` : les autres versions) |
 | `roms/` | Tes ROMs et sauvegardes, jamais versionnées |
 
 ## Licence et avertissement
@@ -195,7 +240,7 @@ Le code de ce dépôt est sous licence **MIT** (fichier [LICENSE](LICENSE)) : ch
 l'utiliser, le copier, le modifier, le redistribuer ou le vendre, pour n'importe quel usage, à
 une seule condition : garder la mention de copyright, qui nomme dqix3ds et son adresse, et le
 texte de la licence dans toute copie du code, entière ou partielle. La liste des fonctions
-(`config/functions.tsv`) vient de dqix-decomp, dans le domaine public.
+(`config/functions/`) vient de dqix-decomp, dans le domaine public.
 
 Le logiciel est fourni **tel quel, sans aucune garantie**. Son auteur n'est responsable
 d'aucun dommage lié à son usage : perte de sauvegarde, problème sur la console ou sur

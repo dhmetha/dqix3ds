@@ -20,7 +20,14 @@ static void vlog(int level, const char *cat, const char *fmt, va_list ap) {
     vsnprintf(msg, sizeof msg, fmt, ap);
     if (level <= g_log_level) platform_log(level, cat, msg);
     if (log_file) {
-        fprintf(log_file, "[%6llu] %-9s %-8s %s\n", (unsigned long long)g_frame, level_names[level], cat, msg);
+        char line[1200];
+        int n = snprintf(line, sizeof line, "[%6llu] %-9s %-8s %s\n", (unsigned long long)g_frame, level_names[level],
+                         cat, msg);
+        if (n >= (int)sizeof line) n = (int)sizeof line - 1;
+        if (n > 0) {
+            fwrite(line, 1, (size_t)n, log_file);
+            live_append("journal.log", line, (size_t)n);   /* the live copy on the PC (3DS) */
+        }
         if (level <= LOG_WARN) fflush(log_file);
     }
 }

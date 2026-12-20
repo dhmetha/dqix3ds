@@ -1,7 +1,23 @@
-/* Address -> C function tables, written by the recompiler (build/gen/table.c). */
+/* Address -> C function tables, written by the recompiler (build/gen/table.c), and the version
+ * of the game they were made from (build/gen/version.c). */
 #pragma once
 
 #include "recomp.h"
+
+/* The version of the game this program was built from: [versions] and [addresses] of
+ * config/game.toml. */
+typedef struct GameVersion {
+    const char *code;        /* game code in the ROM header: YDQP, YDQE, YDQJ */
+    const char *name;        /* "européenne", "américaine", "japonaise" (UTF-8) */
+    const char *sd_folder;   /* the game's folder on the SD card: /3ds/<sd_folder>/ */
+    u32 thread_state;        /* NitroSDK's thread state (threads.c) */
+    u32 irq_wait_queue;      /* threads waiting for an interrupt */
+    u32 cp_save_context;     /* save / reload a thread's divider and square root registers */
+    u32 cp_restore_context;
+    u32 loader_thread;       /* BackgroundLoaderThreadFunction */
+} GameVersion;
+
+extern const GameVersion g_version;
 
 typedef void (*GuestFn)(void);
 

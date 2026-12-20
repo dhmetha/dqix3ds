@@ -3,6 +3,9 @@
 Everything that comes from the game is produced here, on the user's machine, from their ROM:
 the extracted code, the C translated from it, the icon and titles, the application. None of
 it is in the repository, and none of it should be shared: the application holds the game.
+
+Each version of the game is built in its own folder (versions.Version.build_dir: build/ for the
+European one, build/usa/ and build/jpn/), and gets its own files in build/sd.
 """
 
 from __future__ import annotations
@@ -15,17 +18,23 @@ import time
 from pathlib import Path
 
 from . import extract as extract_mod
+from . import versions
 from .rom import NdsRom
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BUILD = REPO_ROOT / "build"
-CONFIG_PATH = REPO_ROOT / "config" / "game.toml"
 
-# Folder of the game on the SD card, and the names the 3DS runtime looks for (main_3ds.c).
-SD_DIR = Path("3ds") / "dqix3ds"
+# The name the 3DS runtime looks for in the game's folder on the SD card (main_3ds.c). The folder
+# and the .cia are named after the version (Version.sd_dir, Version.sd_cia): /3ds/dqix3ds/ and
+# cias/dqix3ds.cia for the European one.
 SD_ROM_NAME = "dqix.nds"
-# Where FBI and other CIA installers look first.
-SD_CIA = Path("cias") / "dqix3ds.cia"
+
+
+def program_path(version: versions.Version, target: str) -> Path:
+    """The program a build makes: the PC one, or the 3DS ELF that goes into the .cia."""
+    if target == "3ds":
+        return version.build_dir / "3ds" / "dqix3ds.elf"
+    return version.build_dir / "pc" / ("dqix3ds.exe" if os.name == "nt" else "dqix3ds")
 
 
 class BuildError(Exception):
@@ -112,24 +121,30 @@ def _run(cmd: list[str], env: dict[str, str]) -> None:
 
 def build(rom_path: Path, target: str = "3ds", jobs: int | None = None, copy_rom: bool = True,
           banner: str = "jour") -> Path:
-    config = extract_mod.load_config(CONFIG_PATH)
+    all_config = versions.load_config()
     tools = check_tools(target)
 
     t = _step("Vérification de la ROM")
     if not rom_path.is_file():
         raise BuildError(f"ROM introuvable : {rom_path}")
     with NdsRom(rom_path) as rom:
-        sha1 = rom.sha1()
-        expected = config["game"]["sha1"].lower()
-        if sha1 != expected:
+        version = versions.all_versions(all_config).get(rom.game_code)
+        if version is None:
             raise BuildError(
-                f"Cette ROM n'est pas celle que le projet prend en charge (SHA-1 {sha1}, attendu {expected} : "
-                f"{config['game']['title']}, version européenne {config['game']['game_code']}). "
-                "Le code recompilé dépend des octets exacts du jeu.")
-        print(f"   {config['game']['title']} ({rom.game_code}), SHA-1 conforme")
+                f"Cette ROM n'est pas Dragon Quest IX ({rom.title}, code {rom.game_code}). Versions prises en charge : "
+                + ", ".join(v.label for v in versions.all_versions(all_config).values()) + ".")
+        sha1 = rom.sha1()
+        if sha1 != version.sha1:
+            raise BuildError(
+                f"Cette ROM n'est pas celle que le projet prend en charge (SHA-1 {sha1}, attendu {version.sha1} "
+                f"pour la {version.label}). Le code recompilé dépend des octets exacts du jeu : il faut une copie "
+                "intacte de la cartouche.")
+        print(f"   {all_config['game']['title']}, {version.label}, SHA-1 conforme")
+    config = versions.select(all_config, version.code)
     _done(t)
 
-    extract_dir = BUILD / "extract"
+    root = version.build_dir
+    extract_dir = root / "extract"
     info_path = extract_dir / "info.json"
     t = _step("Extraction du code du jeu")
     import json
@@ -142,15 +157,16 @@ def build(rom_path: Path, target: str = "3ds", jobs: int | None = None, copy_rom
     t = _step("Traduction du code en C")
     from .__main__ import _run_analysis
     from .recomp import generate
-    stats = generate(_run_analysis(), config, BUILD / "gen")
+    gen_dir = root / "gen"
+    stats = generate(_run_analysis(config), config, gen_dir)
     print(f"   {stats['functions']} fonctions, {stats['instructions']} instructions, {stats['files']} fichiers")
     _done(t)
 
-    out_dir = BUILD / target
+    out_dir = root / target
     out_dir.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ)
     cmake_args = [tools["cmake"], "-S", str(REPO_ROOT), "-B", str(out_dir), "-G", "Ninja",
-                  f"-DCMAKE_MAKE_PROGRAM={tools['ninja']}"]
+                  f"-DCMAKE_MAKE_PROGRAM={tools['ninja']}", f"-DDQIX_GEN_DIR={gen_dir.as_posix()}"]
     if target == "3ds":
         t = _step("Icône et titres (depuis la bannière de la ROM)")
         from .smdh import build_smdh
@@ -162,6 +178,10 @@ def build(rom_path: Path, target: str = "3ds", jobs: int | None = None, copy_rom
         _done(t)
         env["DEVKITPRO"] = tools["devkitpro"]
         cmake_args += [f"-DCMAKE_TOOLCHAIN_FILE={REPO_ROOT / 'cmake' / '3ds.cmake'}"]
+        # The key the console checks the PC's commands with (pilot.py): made once, kept in build/.
+        from .pilot import KEY_PATH, ensure_key
+        ensure_key()
+        cmake_args += [f"-DDQIX3DS_PILOT_KEY_FILE={KEY_PATH.as_posix()}"]
     else:
         cmake_args += ["-DCMAKE_BUILD_TYPE=Release"]
         env["PATH"] = str(Path(tools["gcc"]).parent) + os.pathsep + env.get("PATH", "")
@@ -177,45 +197,49 @@ def build(rom_path: Path, target: str = "3ds", jobs: int | None = None, copy_rom
     _done(t)
 
     if target != "3ds":
-        exe = out_dir / ("dqix3ds.exe" if os.name == "nt" else "dqix3ds")
-        print(f"\nPrêt : {exe}")
+        exe = program_path(version, target)
+        print(f"\nPrêt, {version.label} : {exe}")
         return exe
 
     t = _step("Application à installer sur le menu HOME (.cia)")
     from .cia import make_cia
     try:
         with NdsRom(rom_path) as rom:
-            cia = make_cia(rom, out_dir / "dqix3ds.elf", smdh_path, REPO_ROOT / "config" / "dqix3ds.rsf",
-                           out_dir, tools["makerom"], tools["bannertool"], banner)
-    except RuntimeError as e:
+            cia, langs = make_cia(rom, program_path(version, "3ds"), smdh_path, REPO_ROOT / "config" / "dqix3ds.rsf",
+                                  out_dir, tools["makerom"], tools["bannertool"], banner, version.unique_id)
+    except (RuntimeError, ValueError, KeyError) as e:
         raise BuildError(str(e)) from e
-    print(f"   bannière : écran titre de ta ROM ({banner}), en 5 langues")
+    print(f"   bannière : écran titre de ta ROM ({banner}), "
+          + (f"en {langs} langues" if langs > 1 else "une seule langue"))
     print(f"   {cia.stat().st_size / 2**20:.0f} Mio")
     _done(t)
 
     t = _step("Dossier à copier sur la carte SD")
     sd = BUILD / "sd"
-    game_dir = sd / SD_DIR
+    sd_dir, sd_cia = version.sd_dir, version.sd_cia
+    game_dir = sd / sd_dir
     game_dir.mkdir(parents=True, exist_ok=True)
     old_3dsx = game_dir / "dqix3ds.3dsx"  # made by earlier versions of this tool
     if old_3dsx.exists():
         old_3dsx.unlink()
-    cia_copy = sd / SD_CIA
+    cia_copy = sd / sd_cia
     cia_copy.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(cia, cia_copy)
     rom_copy = game_dir / SD_ROM_NAME
     if copy_rom:
-        if not rom_copy.exists() or rom_copy.stat().st_size != rom_path.stat().st_size:
+        if (not rom_copy.exists() or rom_copy.stat().st_size != rom_path.stat().st_size
+                or versions.header_code(rom_copy) != version.code):
             shutil.copy2(rom_path, rom_copy)
     elif rom_copy.exists():
         rom_copy.unlink()
     _done(t)
 
+    width = max(len(sd_cia.as_posix()), len(f"{sd_dir.as_posix()}/{SD_ROM_NAME}")) + 3
     print(f"""
-Prêt. Copie le contenu de {sd} à la racine de la carte SD de la console :
-  {SD_CIA.as_posix()}           l'application à installer sur le menu HOME
-  {SD_DIR.as_posix()}/{SD_ROM_NAME}       ta ROM (le jeu lit ses données dedans){'' if copy_rom else ' : à copier toi-même'}
-Puis installe {SD_CIA.as_posix()} avec FBI (SD > cias > dqix3ds.cia > Install CIA), ou par le Wi-Fi
+Prêt, {version.label}. Copie le contenu de {sd} à la racine de la carte SD de la console :
+  {sd_cia.as_posix():{width}}l'application à installer sur le menu HOME
+  {f"{sd_dir.as_posix()}/{SD_ROM_NAME}":{width}}ta ROM (le jeu lit ses données dedans){'' if copy_rom else ' : à copier toi-même'}
+Puis installe {sd_cia.as_posix()} avec FBI (SD > cias > {sd_cia.name} > Install CIA), ou par le Wi-Fi
 (python dqix3ds.py serve) : le jeu a alors son icône sur le menu HOME. Une fois installé, le .cia
 peut être effacé de la carte ; la ROM, elle, doit rester dans le dossier du jeu.
 La sauvegarde (dqix.sav) s'écrit dans le dossier du jeu, le journal et le rapport de chaque

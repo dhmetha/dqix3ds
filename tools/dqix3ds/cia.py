@@ -1,12 +1,14 @@
 """The CIA: the application installed on the HOME Menu, next to the user's other games.
 
 makerom packs the ELF with the icon (SMDH), a banner and the rights listed in
-config/dqix3ds.rsf. The banner is the picture and sound of the top screen when the application
-is selected on the HOME Menu. Its picture is the top of the game's title screen (logo and sky),
-taken from the user's ROM at build time like the icon, in each of the game's five languages:
-the console shows the one of its own language, English otherwise. bannertool makes one banner
-per language, merge_banners puts their pictures together. The sound is silence. Both tools are
-installed apart from devkitPro (README).
+config/dqix3ds.rsf; each version of the game gets its own title ID (unique_id in
+config/game.toml), so that they can be installed side by side. The banner is the picture and
+sound of the top screen when the application is selected on the HOME Menu. Its picture is the
+top of the game's title screen (logo and sky), taken from the user's ROM at build time like the
+icon: in the European and American versions, one per language of the game (the console shows
+the one of its own language, English otherwise); the Japanese version has one. bannertool makes
+one banner per language, merge_banners puts their pictures together. The sound is silence.
+Both tools are installed apart from devkitPro (README).
 """
 
 from __future__ import annotations
@@ -20,14 +22,19 @@ from .level5 import gpc_file, pac_picture
 from .rom import NdsRom
 
 BANNER_W, BANNER_H = 256, 128
-# Top screen of the title screen, logo included: one archive per time of day (the game picks
-# by the console's clock), one picture per language in each.
+# Top screen of the title screen, logo included: one picture per time of day (the game picks by
+# the console's clock). European and American versions: an archive per time of day, one picture
+# per language in each (data/menu/bg_up.gp2: bg_up_en.pac...). Japanese version: one picture
+# (data/menu/bg_title_upper.pac).
 TITLE_PICTURES = {"jour": "bg_up", "soir": "bg_up1", "nuit": "bg_up2"}
+TITLE_PICTURES_JA = {"jour": "bg_title_upper", "soir": "bg_title_upper1", "nuit": "bg_title_upper2"}
 DEFAULT_BANNER = "jour"
 # Picture slots of the banner (CBMD) for each language of the game, numbered as in bannertool's
 # enum CBMDCGFX: 0 common (used when the console's language has no picture of its own),
-# 2-5 Europe French, German, Italian, Spanish, 11-12 America French, Spanish.
+# 2-5 Europe French, German, Italian, Spanish, 11-12 America French, Spanish. The Japanese
+# picture goes in the common slot: it is the only one.
 CBMD_SLOTS = {"en": (0,), "fr": (2, 11), "de": (3,), "it": (4,), "es": (5, 12)}
+CBMD_SLOTS_JA = {"ja": (0,)}
 _CBMD_HEADER = 0x88  # magic, zero, 14 picture offsets, padding, sound offset at 0x84
 
 
@@ -44,12 +51,24 @@ def png_rgba(width: int, height: int, rgba: bytes) -> bytes:
             + chunk(b"IEND", b""))
 
 
+def banner_slots(rom: NdsRom) -> dict[str, tuple[int, ...]]:
+    """The languages of the title screen pictures in this ROM, and their banner slots."""
+    try:
+        rom.file_by_path(f"data/menu/{TITLE_PICTURES[DEFAULT_BANNER]}.gp2")
+    except KeyError:
+        return CBMD_SLOTS_JA
+    return CBMD_SLOTS
+
+
 def banner_image(rom: NdsRom, lang: str, variant: str = DEFAULT_BANNER) -> bytes:
     """The banner picture (PNG, 256x128): the top 128 rows of the title screen's top screen,
     where the logo and its subtitle are; the copyright lines below them are left out."""
-    name = TITLE_PICTURES[variant]
-    archive = rom.file_by_path(f"data/menu/{name}.gp2")
-    width, height, rgb = pac_picture(gpc_file(archive, f"{name}_{lang}.pac"))
+    if lang == "ja":
+        pac = rom.file_by_path(f"data/menu/{TITLE_PICTURES_JA[variant]}.pac")
+    else:
+        name = TITLE_PICTURES[variant]
+        pac = gpc_file(rom.file_by_path(f"data/menu/{name}.gp2"), f"{name}_{lang}.pac")
+    width, height, rgb = pac_picture(pac)
     if width != BANNER_W or height < BANNER_H:
         raise ValueError(f"écran titre de taille inattendue : {width}x{height}")
     rgb = rgb[:BANNER_W * BANNER_H * 3]
@@ -59,9 +78,9 @@ def banner_image(rom: NdsRom, lang: str, variant: str = DEFAULT_BANNER) -> bytes
     return png_rgba(BANNER_W, BANNER_H, bytes(rgba))
 
 
-def merge_banners(banners: dict[str, bytes]) -> bytes:
+def merge_banners(banners: dict[str, bytes], slots: dict[str, tuple[int, ...]] = CBMD_SLOTS) -> bytes:
     """One banner (CBMD and its sound) from bannertool's banners, one per language: the picture
-    of each language goes in its slots (CBMD_SLOTS), the sound is taken from the first."""
+    of each language goes in its slots, the sound is taken from the first."""
     header = bytearray(_CBMD_HEADER)
     header[:4] = b"CBMD"
     body = bytearray()
@@ -70,7 +89,7 @@ def merge_banners(banners: dict[str, bytes]) -> bytes:
         if bnr[:4] != b"CBMD":
             raise ValueError(f"bannière {lang} : pas un fichier CBMD")
         picture, sound_at = struct.unpack_from("<I", bnr, 8)[0], struct.unpack_from("<I", bnr, 0x84)[0]
-        for slot in CBMD_SLOTS[lang]:
+        for slot in slots[lang]:
             struct.pack_into("<I", header, 8 + 4 * slot, _CBMD_HEADER + len(body))
         body += bnr[picture:sound_at]  # the compressed picture (LZ11), with bannertool's padding
         body += bytes(-(_CBMD_HEADER + len(body)) % 0x10)
@@ -96,18 +115,23 @@ def _run(cmd: list[str]) -> None:
 
 
 def make_cia(rom: NdsRom, elf: Path, smdh: Path, rsf: Path, out_dir: Path,
-             makerom: str, bannertool: str, banner: str = DEFAULT_BANNER) -> Path:
-    """Builds out_dir/dqix3ds.cia; returns its path. banner: jour, soir or nuit."""
+             makerom: str, bannertool: str, banner: str = DEFAULT_BANNER,
+             unique_id: int = 0xFD909) -> tuple[Path, int]:
+    """Builds out_dir/dqix3ds.cia; returns its path and the number of languages of its banner.
+    banner: jour, soir or nuit. unique_id: of the title ID (one per version of the game)."""
     wav, bnr = out_dir / "banner.wav", out_dir / "dqix3ds.bnr"
     wav.write_bytes(silent_wav())
+    slots = banner_slots(rom)
+    for old in out_dir.glob("banner_*.*"):   # another version's languages
+        old.unlink()
     banners = {}
-    for lang in CBMD_SLOTS:
+    for lang in slots:
         png, part = out_dir / f"banner_{lang}.png", out_dir / f"banner_{lang}.bnr"
         png.write_bytes(banner_image(rom, lang, banner))
         _run([bannertool, "makebanner", "-i", str(png), "-a", str(wav), "-o", str(part)])
         banners[lang] = part.read_bytes()
-    bnr.write_bytes(merge_banners(banners))
+    bnr.write_bytes(merge_banners(banners, slots))
     cia = out_dir / "dqix3ds.cia"
-    _run([makerom, "-f", "cia", "-target", "t", "-o", str(cia), "-rsf", str(rsf),
+    _run([makerom, "-f", "cia", "-target", "t", "-o", str(cia), "-rsf", str(rsf), f"-DUNIQUE_ID=0x{unique_id:05X}",
           "-elf", str(elf), "-icon", str(smdh), "-banner", str(bnr)])
-    return cia
+    return cia, len(slots)

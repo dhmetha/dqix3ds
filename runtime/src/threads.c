@@ -7,7 +7,7 @@
  * (see [hooks] in config/game.toml). The SDK's bookkeeping (ready list, priorities, current
  * thread) is left to the game's code.
  *
- * Addresses below are those of the European game (YDQP). */
+ * The addresses below depend on the version of the game: [addresses] in config/game.toml. */
 
 #include <stdio.h>
 #include <string.h>
@@ -16,11 +16,11 @@
 #include "dispatch.h"
 #include "runtime.h"
 
-#define SDK_THREAD_STATE 0x02111304u   /* +0 reschedule flag (u16), +4 current thread, +8 first thread,
-                                          +0xC switch callback */
-#define SDK_IRQ_WAIT_QUEUE 0x027E0060u /* threads waiting for an interrupt (DTCM) */
-#define CP_SAVE_CONTEXT 0x020CD5A4u    /* saves the divider and square root registers */
-#define CP_RESTORE_CONTEXT 0x020CD5E4u
+#define SDK_THREAD_STATE (g_version.thread_state)     /* +0 reschedule flag (u16), +4 current thread,
+                                                          +8 first thread, +0xC switch callback */
+#define SDK_IRQ_WAIT_QUEUE (g_version.irq_wait_queue) /* threads waiting for an interrupt (DTCM) */
+#define CP_SAVE_CONTEXT (g_version.cp_save_context)   /* saves the divider and square root registers */
+#define CP_RESTORE_CONTEXT (g_version.cp_restore_context)
 
 /* Thread structure offsets */
 #define CTX_CPSR 0x00
@@ -45,11 +45,27 @@ typedef struct {
     Regs regs;      /* registers while switched out */
     bool fresh;     /* created by the game, never run: starts from its thread structure */
     bool used;
+    u32 entry;      /* its function, for the report */
+    u64 virt, host; /* DS time and host time it ran since the last report */
 } Thread;
 
 static Thread threads[MAX_THREADS];
 static Thread *current;
 static u32 pending_switch;
+static u64 last_virt, last_host;
+u32 g_thread_switches;
+static u64 loader_calls, loader_idle;   /* background loader: calls, and calls that waited */
+
+/* The time since the last switch goes to the current thread. */
+static void account(void) {
+    u64 v = time_now(), h = host_ticks();
+    if (current) {
+        current->virt += v - last_virt;
+        current->host += h - last_host;
+    }
+    last_virt = v;
+    last_host = h;
+}
 
 static void save_regs(Regs *r) {
     memcpy(r->r, cpu.r, sizeof r->r);
@@ -88,6 +104,7 @@ static void thread_main(void *arg) {
     for (int i = 0; i < 15; i++) cpu.r[i] = RD32A(ctx + CTX_R0 + 4 * i);
     u32 pc = RD32A(ctx + CTX_PC) - 4;   /* stored +4: the SDK resumes with subs pc, lr, #4 */
     u32 lr = cpu.r[14];
+    t->entry = pc;
     LOGI("thread", "démarrage du thread %08X : %s, pile %08X", ctx, dispatch_describe(pc), cpu.r[13]);
     rt_call(pc | ((cpsr & CPSR_T) ? 1 : 0));
     /* The thread function returned: on to lr (the SDK's thread exit), which never comes back. */
@@ -111,6 +128,8 @@ static void switch_to(u32 ctx) {
         next->coro = coro_create(thread_main, next, STACK_SIZE);
     }
     LOGD("thread", "thread %08X -> %08X", me->ctx, next->ctx);
+    account();
+    g_thread_switches++;
     current = next;
     coro_switch(next->coro);
     /* Back in this thread. */
@@ -145,13 +164,13 @@ void hook_RestoreContext(void) {
     switch_to(ctx);
 }
 
-void O_main_020C75C4(void);
+void O_PopulateContext(void);   /* the game's own PopulateContext (recomp.py, original_name) */
 
 /* PopulateContext: a thread structure gets a new entry point; if it held a thread before, that
  * thread's coroutine is dropped. */
 void hook_PopulateContext(void) {
     u32 ctx = cpu.r[0];
-    O_main_020C75C4();
+    O_PopulateContext();
     Thread *t = find(ctx);
     if (t && t != current) {
         t->fresh = true;
@@ -241,10 +260,74 @@ static void report_one(const char *what, u32 ctx, u32 sp, u32 lr) {
 }
 
 void threads_report(void) {
+    /* where the time went since the last report (every 600 images) */
+    account();
+    u64 virt = 0, host = 0;
+    for (int i = 0; i < MAX_THREADS; i++) {
+        virt += threads[i].virt;
+        host += threads[i].host;
+    }
+    char line[512];
+    size_t len = 0;
+    line[0] = 0;
+    for (int i = 0; i < MAX_THREADS && virt && host; i++) {
+        Thread *t = &threads[i];
+        if (!t->used || (!t->virt && !t->host)) continue;
+        len += (size_t)snprintf(line + len, sizeof line - len, "%s%s %.0f %% (hôte %.0f %%)", len ? ", " : "",
+                                t->entry ? dispatch_describe(t->entry) : "principal", 100.0 * (double)t->virt / (double)virt,
+                                100.0 * (double)t->host / (double)host);
+        if (len >= sizeof line) break;
+        t->virt = t->host = 0;
+    }
+    if (len) LOGI("thread", "temps par thread : %s", line);
+    if (loader_calls)
+        LOGI("thread", "chargeur en arrière-plan : %llu appels, %llu sans effet suivis d'une attente d'interruption",
+             (unsigned long long)loader_calls, (unsigned long long)loader_idle);
+    loader_calls = loader_idle = 0;
     for (int i = 0; i < MAX_THREADS; i++) {
         Thread *t = &threads[i];
         if (!t->used) continue;
         if (t == current) report_one("(en cours)", t->ctx, cpu.r[13], cpu.r[14]);
         else report_one(t->fresh ? "(pas encore lancé)" : "(en attente)", t->ctx, t->regs.r[13], t->regs.r[14]);
+    }
+}
+
+/* BackgroundLoaderThreadFunction(loader) (main 0202F754 in the European version):
+ *     for (;;) loader->Process();
+ * When a task waits for the main thread (a fence, or the main thread's lock on the loader),
+ * Process returns at once without sleeping, and the thread polls until an interrupt lets the
+ * main thread run again: some 2000 calls per frame in the field, as much host time as the rest
+ * of the game. A call that changed nothing in the loader, with no interrupt and no other
+ * thread in between, means the next ones will not either until an interrupt: the time goes
+ * on to that interrupt, as Halt does. The game sees the same thing at the same time, minus the
+ * calls that did nothing. */
+#define LOADER_SIZE 0x794   /* sizeof(BackgroundLoader) (dqix-decomp) */
+
+void hook_BackgroundLoaderThread(void) {
+    u32 sp = cpu.r[13];                 /* push {r4, lr} */
+    WR32A(sp - 8, cpu.r[4]);
+    WR32A(sp - 4, cpu.r[14]);
+    cpu.r[13] = sp - 8;
+    cpu.r[4] = cpu.r[0];                /* mov r4, r0 */
+    const u32 back = g_version.loader_thread + 0x18;   /* after its blx r1 */
+    static u8 before[LOADER_SIZE];
+    for (;;) {
+        u32 loader = cpu.r[4];
+        const u8 *obj = mem_ptr(loader);
+        if (obj && !mem_ptr(loader + LOADER_SIZE - 1)) obj = NULL;
+        if (obj) memcpy(before, obj, LOADER_SIZE);
+        u32 irqs = g_irq_count, switches = g_thread_switches;
+        cpu.r[0] = loader;
+        cpu.r[1] = RD32A(RD32A(loader));   /* Process, first in the vtable */
+        cpu.r[14] = back;
+        rt_call(cpu.r[1]);
+        loader_calls++;
+        if (obj && g_irq_count == irqs && g_thread_switches == switches && cpu.r[4] == loader &&
+            memcmp(before, mem_ptr(loader), LOADER_SIZE) == 0) {
+            loader_idle++;
+            time_halt();
+        }
+        g_budget -= 5;                     /* b back to the call */
+        if (g_budget <= 0) rt_tick(back);
     }
 }

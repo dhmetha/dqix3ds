@@ -137,6 +137,7 @@ static int irq_depth;
 void cpu_check_irq(void) {
     if ((cpu.cpsr_ctl & CPSR_I) || !io_irq_pending() || irq_depth) return;
     irq_depth++;
+    g_irq_count++;
     u32 old = cpu_get_cpsr();
     cpu_set_cpsr((old & ~0x3Fu) | MODE_IRQ | CPSR_I);
     cpu.spsr = old;
@@ -190,6 +191,8 @@ void rt_tick(u32 loop_addr) {
 
 u64 g_prof_ticks[PROF_COUNT];
 u64 g_halted_cycles;
+void (*volatile g_prof_fn)(void);
+u32 g_irq_count;
 char g_prof_summary[96];
 
 /* Every 60 frames: host time per frame, the share of the 2D engines and of the interpreter,
@@ -203,9 +206,14 @@ static void host_report(void) {
         double ms = total * 1000.0 / (double)g_host_tick_hz / (double)frames;
         double busy = 100.0 - 100.0 * (double)g_halted_cycles / ((double)frames * CYCLES_PER_FRAME);
         double to_ms = 1000.0 / (double)g_host_tick_hz / (double)frames;
-        snprintf(g_prof_summary, sizeof g_prof_summary, "%.1f ms/image : 2D %.1f, affich. %.1f, DS %.0f%%", ms,
-                 (double)g_prof_ticks[PROF_GPU2D] * to_ms, (double)g_prof_ticks[PROF_PRESENT] * to_ms,
-                 busy < 0 ? 0 : busy);
+        if (gpu2d_async())   /* the 2D drawn by the third core: its time apart */
+            snprintf(g_prof_summary, sizeof g_prof_summary, "%.1f ms/image : 2D %.1f (+%.1f coeur 3), affich. %.1f, DS %.0f%%",
+                     ms, (double)g_prof_ticks[PROF_GPU2D] * to_ms, (double)gpu2d_take_worker_ticks() * to_ms,
+                     (double)g_prof_ticks[PROF_PRESENT] * to_ms, busy < 0 ? 0 : busy);
+        else
+            snprintf(g_prof_summary, sizeof g_prof_summary, "%.1f ms/image : 2D %.1f, affich. %.1f, DS %.0f%%", ms,
+                     (double)g_prof_ticks[PROF_GPU2D] * to_ms, (double)g_prof_ticks[PROF_PRESENT] * to_ms,
+                     busy < 0 ? 0 : busy);
         if (g_prof_ticks[PROF_INTERP] * 50 > (u64)total)   /* over 2 % */
             LOGD("profil", "interpréteur : %.0f %%", 100.0 * (double)g_prof_ticks[PROF_INTERP] / total);
         if (g_frame % 600 == 0) LOGI("profil", "%s", g_prof_summary);

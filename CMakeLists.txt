@@ -1,5 +1,6 @@
 # Build of dqix3ds: the runtime plus the C code generated from the user's own copy of the game
-# (`python dqix3ds.py recomp` writes it to build/gen). `python dqix3ds.py build` runs all of it.
+# (`python dqix3ds.py recomp` writes it to build/gen; build/usa/gen and build/jpn/gen for the other
+# versions of the game, given as DQIX_GEN_DIR). `python dqix3ds.py build` runs all of it.
 #
 #   3DS (the target): cmake -S . -B build/3ds -G Ninja -DCMAKE_TOOLCHAIN_FILE=cmake/3ds.cmake
 #   PC (development): cmake -S . -B build/pc -G Ninja -DCMAKE_BUILD_TYPE=Release
@@ -39,12 +40,35 @@ set(RUNTIME_SOURCES
     runtime/src/log.c
     runtime/src/mem.c
     runtime/src/png.c
+    runtime/src/render3d.c
     runtime/src/selftest.c
     runtime/src/threads.c
     runtime/src/time.c
 )
 if(NINTENDO_3DS)
-    list(APPEND RUNTIME_SOURCES runtime/src/coro_ctr.c runtime/src/main_3ds.c)
+    list(APPEND RUNTIME_SOURCES runtime/src/coro_ctr.c runtime/src/main_3ds.c runtime/src/net_3ds.c
+         runtime/src/pica3d.c runtime/src/sampler_3ds.c runtime/src/sha256.c)
+    # The 3D on the GPU (pica3d.c): its vertex shader, assembled by devkitPro's picasso and
+    # compiled in as an array.
+    find_program(PICASSO picasso HINTS "${DEVKITPRO}/tools/bin" REQUIRED)
+    set(GX_SHADER "${CMAKE_SOURCE_DIR}/runtime/shaders/gx.v.pica")
+    add_custom_command(OUTPUT "${CMAKE_BINARY_DIR}/gx_shbin.h"
+        COMMAND "${PICASSO}" -o "${CMAKE_BINARY_DIR}/gx.shbin" "${GX_SHADER}"
+        COMMAND "${CMAKE_COMMAND}" -DIN=${CMAKE_BINARY_DIR}/gx.shbin -DOUT=${CMAKE_BINARY_DIR}/gx_shbin.h
+                -DNAME=gx_shbin -P "${CMAKE_SOURCE_DIR}/cmake/bin2h.cmake"
+        DEPENDS "${GX_SHADER}" "${CMAKE_SOURCE_DIR}/cmake/bin2h.cmake")
+    list(APPEND RUNTIME_SOURCES "${CMAKE_BINARY_DIR}/gx_shbin.h")
+    # The key that signs the PC's commands to the console (net_3ds.c, remote control): made by
+    # `python dqix3ds.py build` in build/pilotage.key, never in the repository. Without it, the
+    # console refuses every command.
+    if(DQIX3DS_PILOT_KEY_FILE AND EXISTS "${DQIX3DS_PILOT_KEY_FILE}")
+        file(READ "${DQIX3DS_PILOT_KEY_FILE}" DQIX3DS_PILOT_KEY)
+        string(STRIP "${DQIX3DS_PILOT_KEY}" DQIX3DS_PILOT_KEY)
+        if(DQIX3DS_PILOT_KEY MATCHES "^[0-9a-f]+$")
+            set_source_files_properties(runtime/src/net_3ds.c PROPERTIES
+                COMPILE_DEFINITIONS "DQIX3DS_PILOT_KEY=\"${DQIX3DS_PILOT_KEY}\"")
+        endif()
+    endif()
 elseif(WIN32)
     list(APPEND RUNTIME_SOURCES runtime/src/coro_win32.c runtime/src/main_pc.c runtime/src/sampler_win.c)
 else()
@@ -68,8 +92,16 @@ endif()
 if(NINTENDO_3DS)
     # -O2 for now; speed against code size (the caches are small) is to be measured on the console.
     target_compile_options(game_code PRIVATE -O2)
+    # The generated functions note which one is running, for the console's profiler
+    # (sampler_3ds.c): a store per call.
+    option(DQIX3DS_PROFILE_FUNCTIONS "Note the running function for the console's profiler" ON)
+    if(DQIX3DS_PROFILE_FUNCTIONS)
+        target_compile_definitions(game_code PRIVATE DQIX_PROF_FN)
+    endif()
     # u32 is unsigned long here and unsigned int on PC: the PC build checks the formats.
     target_compile_options(dqix3ds PRIVATE -O2 -Wno-format)
+    target_include_directories(dqix3ds PRIVATE "${CMAKE_BINARY_DIR}")
+    target_link_libraries(dqix3ds PRIVATE citro3d)
     # The ELF is what makerom packs into the .cia (tools/dqix3ds/cia.py), with the icon and banner.
     set_target_properties(dqix3ds PROPERTIES SUFFIX ".elf")
 endif()

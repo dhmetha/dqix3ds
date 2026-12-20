@@ -90,11 +90,39 @@ static void dma_run(int ch) {
     s32 sinc = src_ctl == 0 ? unit : src_ctl == 1 ? -unit : 0;
     u32 s = d->cur_src, t = d->cur_dst;
     LOGT("dma", "DMA%d %08X -> %08X, %u x %d octets, mode %d", ch, s, t, count, unit, dma_mode(ch));
-    for (u32 i = 0; i < count; i++) {
-        if (word) WR32A(t, RD32A(s));
-        else WR16(t, RD16(s));
-        s += (u32)sinc;
-        t += (u32)dinc;
+    if (word && dinc == 0 && (t & ~0x3Fu) == 0x04000400u) {
+        /* to the geometry FIFO, the usual way of sending a 3D model: straight to the engine */
+        for (u32 i = 0; i < count; i++, s += (u32)sinc) gpu3d_fifo_write(RD32A(s));
+    } else {
+        u32 i = 0;
+        if (sinc == unit && dinc == unit) {
+            /* memory to memory, both going up: a page at a time, while both sides are plain
+             * memory (else, and for what is left, word by word below) */
+            const u32 align = ~(u32)(unit - 1);
+            while (i < count) {
+                u32 sa = s & align, ta = t & align;
+                const u8 *sp = g_rpage[sa >> PAGE_SHIFT];
+                u8 *tp = g_wpage[ta >> PAGE_SHIFT];
+                if (!sp || !tp) break;
+                sp += sa & PAGE_MASK;
+                tp += ta & PAGE_MASK;
+                u32 room_s = PAGE_MASK + 1 - (sa & PAGE_MASK), room_t = PAGE_MASK + 1 - (ta & PAGE_MASK);
+                u32 room = room_s < room_t ? room_s : room_t, bytes = (count - i) * (u32)unit;
+                if (bytes > room) bytes = room;
+                /* a forward copy onto itself a little further repeats the start: as the DS */
+                if (tp > sp && tp < sp + bytes) break;
+                memmove(tp, sp, bytes);
+                i += bytes / (u32)unit;
+                s += bytes;
+                t += bytes;
+            }
+        }
+        for (; i < count; i++) {
+            if (word) WR32A(t, RD32A(s));
+            else WR16(t, RD16(s));
+            s += (u32)sinc;
+            t += (u32)dinc;
+        }
     }
     d->cur_src = s;
     d->cur_dst = dst_ctl == 3 ? d->dst : t;
@@ -145,6 +173,7 @@ void io_display_line(u32 line) {
 
 void io_display_hblank(u32 line) {
     if (line < 192) {
+        PROF_PHASE(PH_GPU2D);
         /* the time it takes, measured on one drawn frame in 4 (reading the clock costs a
          * system call on 3DS) */
         static u32 drawn;
@@ -156,6 +185,7 @@ void io_display_hblank(u32 line) {
             gpu2d_line((int)line);
             g_prof_ticks[PROF_GPU2D] += 4 * (host_ticks() - t0);
         }
+        PROF_END();
     }
     if (dispstat & (1 << 4)) io_raise_irq(IRQ_HBLANK);
     if (line < 192) dma_trigger(2);
@@ -451,8 +481,10 @@ u32 io_read16(u32 addr) {
     case 0x212: return (u16)(ie >> 16);
     case 0x214: return (u16)iflags;
     case 0x216: return (u16)(iflags >> 16);
-    case 0x600: return 0;                              /* GXSTAT: FIFO empty, 3D idle */
-    case 0x602: return (u16)(0x0600 | (gxstat_ctl >> 16));
+    case 0x600: return (u16)gpu3d_gxstat();          /* GXSTAT: tests, matrix stacks; FIFO empty, 3D idle */
+    case 0x602: return (u16)((gpu3d_gxstat() | gxstat_ctl) >> 16);
+    case 0x604: return (u16)gpu3d_ram_count();
+    case 0x606: return (u16)(gpu3d_ram_count() >> 16);
     }
     if (off >= 0x620 && off < 0x6A4) return gpu3d_read(off & ~1u) & 0xFFFF;   /* test and matrix results */
     return REG16(off & ~1u);
@@ -498,7 +530,7 @@ void io_write32(u32 addr, u32 value) {
     }
     if (off == 0x210) { ie = value; time_force_tick(); return; }
     if (off == 0x214) { clear_iflags(value); return; }
-    if (off == 0x600) { gxstat_ctl = value & 0xC0000000u; gx_fifo_irq(); return; }
+    if (off == 0x600) { gxstat_ctl = value & 0xC0000000u; gpu3d_gxstat_write(value); gx_fifo_irq(); return; }
     write_reg16(off, value & 0xFFFF);
     write_reg16(off + 2, value >> 16);
 }
@@ -522,6 +554,7 @@ void io_write8(u32 addr, u32 value) {
         } else {
             g_vramcnt[off < 0x247 ? off - 0x240 : off - 0x241] = (u8)value;
             mem_map_vram();
+            gpu3d_vram_changed();
         }
         regs[off] = (u8)value;
         return;
@@ -584,7 +617,7 @@ static void write_reg16(u32 off, u32 value) {
         io_write8(0x04000000 + off, value & 0xFF);
         if (off != 0x248 || 1) io_write8(0x04000000 + off + 1, value >> 8);
         return;
-    case 0x600: return;
+    case 0x600: gpu3d_gxstat_write(value); return;
     case 0x602: gxstat_ctl = (value & 0xC000) << 16; gx_fifo_irq(); return;
     case 0x066: if (value & 0x8000) diag_hit(DIAG_CAPTURE); break;   /* DISPCAPCNT enable */
     }
@@ -621,3 +654,4 @@ void io_init(void) {
 void io_set_keys(u16 keys) { keyinput = keys; }
 
 u32 io_reg16(u32 off) { return off < sizeof regs ? REG16(off & ~1u) : 0; }
+const u16 *io_regs16(u32 off) { return (const u16 *)&regs[off & 0x1FFE]; }

@@ -41,6 +41,15 @@ extern Cpu cpu;
 /* Instructions left before the runtime catches up with the hardware (see TICK). */
 extern s32 g_budget;
 
+/* The generated function running on the game's thread (set by L(), at its start and after each
+ * call), or a phase of the runtime (PROF_PHASE): read by the console's sampling profiler. */
+extern void (*volatile g_prof_fn)(void);
+#ifdef DQIX_PROF_FN   /* (3DS build, option DQIX3DS_PROFILE_FUNCTIONS) */
+#define PROF_FN(f) (g_prof_fn = (f))
+#else
+#define PROF_FN(f) ((void)0)
+#endif
+
 /* ---------------------------------------------------------------------------------------------
  * Memory. Pages of 16 KiB map DS addresses to host memory; a NULL page goes to the slow path
  * (I/O registers, unmapped areas). The ARM9 aligns word and halfword accesses: an unaligned

@@ -47,6 +47,12 @@ ROM .nds ──extract──▶ code décompressé ──analyse──▶ foncti
 
 ## Ce qu'on sait de Dragon Quest IX (YDQP)
 
+Les chiffres ci-dessous sont ceux de la version européenne. Les versions américaine (YDQE) et
+japonaise (YDQJ) ont le même découpage (35 overlays dans les mêmes zones), mais leur code est à
+d'autres adresses : quelques octets plus bas pour l'américaine, davantage pour la japonaise,
+dont les overlays se chargent aussi ailleurs. D'où une liste de fonctions et des adresses par
+version (`config/functions/`, `config/game.toml`).
+
 Relevé par `python dqix3ds.py extract` :
 
 - ARM9 : 972 Kio fixes à 0x02000000, plus 6 Kio copiés en ITCM au démarrage. NitroSDK 4.2.
@@ -70,9 +76,9 @@ Relevé par `python dqix3ds.py analyze` :
 
 ## Sources externes
 
-- **[dqix-decomp](https://github.com/DQIX/dqix-decomp)** (domaine public) : sa configuration
-  européenne cible exactement notre ROM. On en importe la liste des fonctions
-  (`config/functions.tsv`, via `import-functions`), que notre analyse complète.
+- **[dqix-decomp](https://github.com/DQIX/dqix-decomp)** (domaine public) : ses configurations
+  européenne, américaine et japonaise ciblent exactement nos ROM. On en importe les listes des
+  fonctions (`config/functions/`, via `import-functions`), que notre analyse complète.
 - **DQ9Recompiled** (MIT) et **dqix-enhanced** (GPL-3.0) : recompilations de DQIX pour PC
   et Android. Elles prouvent que le code du jeu se recompile, et leurs correctifs (mode
   60 fps) servent de référence pour comprendre le jeu. Leur code n'est pas repris
@@ -104,17 +110,22 @@ appel au runtime : c'est le seul endroit où l'exécution sort du modèle « app
 **Temps et interruptions.** Le jeu se cale sur le rafraîchissement de l'écran (VBlank). Le
 runtime exécute le jeu jusqu'à ce qu'il attende le VBlank, puis traite l'image : interruptions,
 rendu, son. Le matériel répond instantanément (transferts, calculs 3D), si bien que les
-boucles qui attendent une fin d'opération sortent tout de suite.
+boucles qui attendent une fin d'opération sortent tout de suite. Une boucle qui attend un
+autre thread du jeu sans dormir (le chargeur en arrière-plan) est traitée comme l'instruction
+Halt : un tour qui ne change rien laisse le temps aller jusqu'à la prochaine interruption.
 
 **Affichage.**
-- 2D : d'abord un rendu logiciel ligne par ligne, simple et exact, envoyé à la puce
-  graphique comme une texture. Ensuite, si le profilage le justifie, un rendu par tuiles
-  directement sur le GPU.
+- 2D : un rendu logiciel ligne par ligne, simple et exact (`gpu2d.c`). Sur New 3DS, le jeu
+  copie les registres de chaque ligne à son HBlank et un thread du troisième cœur dessine ;
+  le jeu attend la dernière ligne à la VBlank, avant de toucher la mémoire vidéo.
 - 3D : les commandes 3D du jeu (matrices, sommets, textures) sont traitées par le runtime
-  et envoyées au PICA200. Les textures DS, qui utilisent des palettes que le PICA200 ne gère
-  pas, sont converties et gardées en cache.
-- Effets DS à reproduire : ombrage toon, contours (edge marking), brouillard, transparence,
-  polygones d'ombre.
+  (`gpu3d.c`, en virgule fixe comme la DS : ce que le jeu relit est exact) ; la liste de
+  polygones de l'image est dessinée par le PICA200 (`pica3d.c`), ou en logiciel
+  (`render3d.c`) sur PC et en secours. Les textures DS, qui utilisent des palettes que le
+  PICA200 ne gère pas, sont converties et gardées en cache.
+- Effets DS : contours (edge marking) et brouillard sont appliqués après coup sur l'image
+  relue, avec la profondeur et le stencil ; ombrage toon, transparence et polygones
+  d'ombre suivent la DS.
 
 **Son.** L'ARM7 est recompilé comme l'ARM9. Ses 16 voies de son sont mixées par le runtime
 puis jouées par le DSP de la 3DS. Le tout tourne sur un cœur séparé du jeu.

@@ -4,8 +4,9 @@ The generated code follows the machine closely. Each DS register is a C local (`
 and each condition flag too (`fn`, `fz`, `fc`, `fv`); the compiler keeps them in host
 registers. The shared CPU state (`cpu` in the runtime) is only touched where another piece of
 code can see it: `S()` stores the locals into it before a call, a return or a runtime
-service, `L()` reloads them after. r15 is never a variable: an instruction that reads it gets
-its address as a constant.
+service, `L()` reloads them after (and notes the function for the console's profiler:
+`PROF_FN`). r15 is never a variable: an instruction that reads it gets its address as a
+constant.
 
 - Direct calls become C calls, branches inside a function become `goto`.
 - Indirect calls and jumps go through `rt_call`, which finds the C function for an address
@@ -14,16 +15,20 @@ its address as a constant.
 - Backward branches count down an instruction budget (`TICK`): when it runs out, the runtime
   catches up with the hardware (timers, display, interrupts) at a point where `cpu` is exact.
 - A function listed in `[hooks]` of the game config is replaced by a runtime function; its
-  original code is still generated, under the `O_` prefix.
+  original code is still generated, named after the hook (`O_PopulateContext` for
+  `hook_PopulateContext`), the same in every version of the game.
 
-Output: `funcs.h` (prototypes), one C file per batch of functions, and `table.c` (address ->
-function tables per module, overlay regions and the words that tell which overlay is loaded).
+Output: `funcs.h` (prototypes), one C file per batch of functions, `table.c` (address ->
+function tables per module, overlay regions and the words that tell which overlay is loaded)
+and `version.c` (which version of the game this is, and the addresses the runtime itself uses
+in it: [addresses] in the game config).
 """
 
 from __future__ import annotations
 
 import bisect
 import json
+import re
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
@@ -39,6 +44,12 @@ COND = {
 }
 SHIFT_FN = {LSL: "lsl", LSR: "lsr", ASR: "asr", ROR: "ror"}
 INSNS_PER_FILE = 12000
+# Markers of a direct call, replaced once every function is generated (_call_registers).
+CALL_SAVE = "@save "
+CALL_LOAD = "@load "
+# Calls that let any code run, with any register: the registers must all be in `cpu`.
+OPAQUE = re.compile(r"\b(rt_call|rt_swi|rt_msr|rt_mcr|rt_mrc|rt_exception_return|rt_bad_jump|rt_unimplemented)\(")
+DIRECT_CALL = re.compile(r"\b(F_\w+)\(\);")
 
 
 def cname(fn: Function) -> str:
@@ -164,6 +175,9 @@ class FunctionGen:
 
     def call_to(self, i: Insn, t: Target) -> list[str]:
         ret = i.addr + i.size
+        if t.func is not None:   # registers saved and reloaded: only those the callee can touch
+            name = cname(t.func)
+            return [f"r14 = {hex32(ret | int(i.thumb))};", f"{CALL_SAVE}{name}", t.call(), f"{CALL_LOAD}{name}"]
         return [f"r14 = {hex32(ret | int(i.thumb))};", "S();", t.call(), "L();"]
 
     # -- instructions -----------------------------------------------------------------------
@@ -542,9 +556,11 @@ class FunctionGen:
                 else:
                     body.append(f"    rt_bad_jump({hex32(addr)}, {hex32(nxt)}); return;")
         regs = self.used_regs()
+        self.regs = regs
         rlist = ", ".join(f"r{r}" for r in regs)
         save = ", ".join([f"cpu.r[{r}] = r{r}" for r in regs] + ["cpu.fn = fn, cpu.fz = fz, cpu.fc = fc, cpu.fv = fv"])
-        load = ", ".join([f"r{r} = cpu.r[{r}]" for r in regs] + ["fn = cpu.fn, fz = cpu.fz, fc = cpu.fc, fv = cpu.fv"])
+        load = ", ".join([f"r{r} = cpu.r[{r}]" for r in regs] + ["fn = cpu.fn, fz = cpu.fz, fc = cpu.fc, fv = cpu.fv",
+                                                                  f"PROF_FN({name})"])
         mode = "thumb" if self.fn.thumb else "arm"
         head = [f"/* {self.fn.name} ({self.fn.module} {self.fn.addr:08X}, {mode}, {self.fn.size:#x}) */",
                 f"void {name}(void) {{",
@@ -559,12 +575,97 @@ class FunctionGen:
         return head + body + tail
 
 
+def _call_registers(funcs: dict[str, tuple[list[str], list[int] | None]]) -> dict[str, frozenset | None]:
+    """For each function, the registers it or the functions it calls directly can read or
+    write in `cpu` (None: any, through an indirect call, the runtime or the interpreter).
+
+    A direct call then saves before it and reloads after it only those of the caller's
+    registers: the others stay in the caller's C locals, untouched by the callee. An interrupt
+    or a thread switch inside the callee keeps them too (the interrupt handler gives back the
+    registers it uses, a thread switch saves and reloads `cpu` whole). Flags always go."""
+    used: dict[str, frozenset | None] = {}
+    callees: dict[str, set[str]] = {}
+    for name, (lines, regs) in funcs.items():
+        text = "\n".join(lines)
+        if regs is None or OPAQUE.search(text):
+            used[name] = None
+        else:
+            used[name] = frozenset(regs)
+        callees[name] = {c for c in DIRECT_CALL.findall(text) if c != name}
+        callees[name] |= {line.strip()[len(CALL_SAVE):] for line in lines if line.strip().startswith(CALL_SAVE)}
+    out = dict(used)
+    changed = True
+    while changed:
+        changed = False
+        for name, regs in out.items():
+            if regs is None:
+                continue
+            acc = set(regs)
+            for c in callees[name]:
+                cr = out.get(c)
+                if cr is None:
+                    acc = None
+                    break
+                acc |= cr
+            new = None if acc is None else frozenset(acc)
+            if new != regs:
+                out[name] = new
+                changed = True
+    return out
+
+
+def _resolve_calls(name: str, lines: list[str], regs: list[int], touched: dict[str, frozenset | None]) -> list[str]:
+    """Replaces the call markers of a function by the saves and reloads they need."""
+    out = []
+    for line in lines:
+        stripped = line.lstrip()
+        if stripped.startswith(CALL_SAVE) or stripped.startswith(CALL_LOAD):
+            pad = line[:len(line) - len(stripped)]
+            load = stripped.startswith(CALL_LOAD)
+            callee = stripped[len(CALL_LOAD if load else CALL_SAVE):]
+            t = touched.get(callee)
+            rs = regs if t is None else [r for r in regs if r in t]
+            if load:
+                parts = [f"r{r} = cpu.r[{r}]" for r in rs] + ["fn = cpu.fn, fz = cpu.fz, fc = cpu.fc, fv = cpu.fv",
+                                                               f"PROF_FN({name})"]
+            else:
+                parts = [f"cpu.r[{r}] = r{r}" for r in rs] + ["cpu.fn = fn, cpu.fz = fz, cpu.fc = fc, cpu.fv = fv"]
+            out.append(f"{pad}({', '.join(parts)});")
+        else:
+            out.append(line)
+    return out
+
+
+def original_name(hook: str) -> str:
+    """The name of a hooked function's own code, for the runtime to call: O_<hook without hook_>."""
+    return "O_" + hook.removeprefix("hook_")
+
+
 def _hooks(config: dict) -> dict[tuple[str, int], str]:
     hooks = {}
     for key, fn in config.get("hooks", {}).items():
         module, _, addr = key.partition(":")
         hooks[(module, int(addr, 16))] = fn
     return hooks
+
+
+def _c_string(text: str) -> str:
+    """A C string literal: UTF-8, with every byte outside printable ASCII escaped."""
+    out = []
+    for b in text.encode("utf-8"):
+        out.append(f"\\{b:03o}" if b < 0x20 or b >= 0x7F or b in (0x22, 0x5C) else chr(b))
+    return '"' + "".join(out) + '"'
+
+
+def _version_c(config: dict) -> list[str]:
+    game = config["game"]
+    lines = ["/* Généré par dqix3ds.py recomp : ne pas modifier. */", '#include "dispatch.h"', "",
+             "const GameVersion g_version = {",
+             f"    .code = {_c_string(game['game_code'])},",
+             f"    .name = {_c_string(game['name'])},",
+             f"    .sd_folder = {_c_string(game['sd_folder'])},"]
+    lines += [f"    .{name} = {hex32(value)}," for name, value in sorted(config.get("addresses", {}).items())]
+    return lines + ["};"]
 
 
 def _fingerprints(prog: Program, interpreted: set[str]) -> dict[str, list[tuple[int, int]]]:
@@ -621,7 +722,7 @@ def generate(an: Analysis, config: dict, out_dir: Path) -> dict:
     for fi in infos:
         proto.append(f"void {cname(fi.fn)}(void);")
         if (fi.fn.module, fi.fn.addr) in hooks:
-            proto.append(f"void O_{fi.fn.module}_{fi.fn.addr:08X}(void);")
+            proto.append(f"void {original_name(hooks[(fi.fn.module, fi.fn.addr)])}(void);")
     proto += sorted({f"void {h}(void);" for h in hooks.values()})
     write("funcs.h", proto)
 
@@ -645,23 +746,36 @@ def generate(an: Analysis, config: dict, out_dir: Path) -> dict:
         batch = []
         batch_insns = 0
 
+    # Every function first, then the registers each call needs (_call_registers).
+    generated: dict[str, tuple[list[str], list[int] | None]] = {}
+    order = []
     for fi in infos:
-        if fi.fn.module != batch_module or batch_insns >= INSNS_PER_FILE:
-            flush()
-            batch_module = fi.fn.module
         hook = hooks.get((fi.fn.module, fi.fn.addr))
         gen = FunctionGen(prog, an, fi)
         if hook:
-            batch += gen.generate(f"O_{fi.fn.module}_{fi.fn.addr:08X}")
-            batch += [f"/* {fi.fn.name} : remplacée par le runtime */",
-                      f"void {cname(fi.fn)}(void) {{ {hook}(); }}", ""]
+            orig = original_name(hook)
+            generated[orig] = (gen.generate(orig), gen.regs)
+            generated[cname(fi.fn)] = ([f"/* {fi.fn.name} : remplacée par le runtime */",
+                                        f"void {cname(fi.fn)}(void) {{ {hook}(); }}", ""], None)
+            order.append((fi, [orig, cname(fi.fn)]))
             stats["hooks"] += 1
         else:
-            batch += gen.generate(cname(fi.fn))
+            generated[cname(fi.fn)] = (gen.generate(cname(fi.fn)), gen.regs)
+            order.append((fi, [cname(fi.fn)]))
+        stats["unimplemented"] += gen.unimplemented
+    touched = _call_registers(generated)
+    stats["functions_touching_any_register"] = sum(1 for v in touched.values() if v is None)
+
+    for fi, names in order:
+        if fi.fn.module != batch_module or batch_insns >= INSNS_PER_FILE:
+            flush()
+            batch_module = fi.fn.module
+        for name in names:
+            lines, regs = generated[name]
+            batch += lines if regs is None else _resolve_calls(name, lines, regs, touched)
         batch_insns += len(fi.insns)
         stats["functions"] += 1
         stats["instructions"] += len(fi.insns)
-        stats["unimplemented"] += gen.unimplemented
     flush()
 
     # Address tables
@@ -695,6 +809,8 @@ def generate(an: Analysis, config: dict, out_dir: Path) -> dict:
     table.append(f"const int g_module_count = {len(mod_entries)};")
     write("table.c", table)
     files.append("table.c")
+    write("version.c", _version_c(config))
+    files.append("version.c")
 
     # Source list for the build
     write("sources.txt", files)

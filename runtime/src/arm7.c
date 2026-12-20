@@ -29,7 +29,8 @@ enum {
 /* Where each processor marks the channels it listens to (PXI_SetFifoRecvCallback). */
 #define PXI_HANDLERS_ARM7 0x027FFF8Cu
 
-static char save_path[1024];
+static char save_path[1024];         /* read at the start */
+static char save_write_path[1024];   /* written: the same, unless the PC drives the console */
 static s64 clock_start;
 static void buttons_xy_update(void);
 
@@ -40,6 +41,7 @@ void arm7_init(const char *path, s64 clock) {
     WR32A(PXI_HANDLERS_ARM7, tags);
     buttons_xy_update();
     snprintf(save_path, sizeof save_path, "%s", path);
+    snprintf(save_write_path, sizeof save_write_path, "%s", path);
 }
 
 /* IPCSYNC: at start-up (PXI_InitFifo) the ARM9 echoes the ARM7's value and waits for it to
@@ -77,9 +79,16 @@ static u8 *save;
 static u32 save_size;
 
 static void save_flush(void) {
-    FILE *f = fopen(save_path, "wb");
-    if (!f || fwrite(save, 1, save_size, f) != save_size) LOGE("save", "écriture de %s impossible", save_path);
+    FILE *f = fopen(save_write_path, "wb");
+    if (!f || fwrite(save, 1, save_size, f) != save_size) LOGE("save", "écriture de %s impossible", save_write_path);
     if (f) fclose(f);
+}
+
+/* From now on the save is written to `path` (the player's own file is left as it is). */
+void arm7_redirect_save(const char *path) {
+    snprintf(save_write_path, sizeof save_write_path, "%s", path);
+    if (save) save_flush();
+    LOGW("save", "la partie s'enregistre désormais dans %s", path);
 }
 
 static void save_open(u32 size) {

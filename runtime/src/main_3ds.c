@@ -1,12 +1,17 @@
 /* 3DS entry point: every model (3DS, 3DS XL, 2DS, New 3DS, New 3DS XL, New 2DS XL).
  *
- * Files live on the SD card, in /3ds/dqix3ds/:
+ * Files live on the SD card, in the folder of the version of the game the application was built
+ * from (g_version.sd_folder): /3ds/dqix3ds/ for the European one, /3ds/dqix3ds-usa/ and
+ * /3ds/dqix3ds-jpn/ for the others, so that each has its own ROM and save:
  *   dqix.nds     the user's own dump of the game, unless the application carries it (romfs)
  *   dqix.sav     the save, raw (the format of flashcarts and DS emulators)
+ *   dqix_pilote.sav  the save while the PC drives the console (net_3ds.c), the player's
+ *                own one left as it was
  *   diag/<date>_<time>/  one folder per launch: the log (journal.log), the report, the inputs
- *                to replay the session on PC, the captures (diag.c); the last 10 are kept
+ *                to replay the session on PC, the captures (diag.c); the last 10 are kept.
+ *                While the PC's Wi-Fi mode is open, it is copied there live (net_3ds.c)
  *
- * The game is shown on both screens (2D engines only for now: no 3D yet), the speed above it.
+ * The game is shown on both screens, the speed above it.
  * It runs at the DS's pace, one frame per VBlank of the console; when the console runs late,
  * a frame in two at most is not drawn, so the game keeps its pace. The load shows how much of
  * each frame the console needs (over 100 %: too slow), the line below it where the time goes:
@@ -19,15 +24,29 @@
 #include <sys/stat.h>
 #include <time.h>
 
+#include "dispatch.h"
 #include "platform.h"
+#include "sampler.h"
 
-#define DATA_DIR "sdmc:/3ds/dqix3ds"
+static char data_dir[64];       /* sdmc:/3ds/<sd_folder> */
+static char rom_path[96], save_path[96], pilot_save_path[96], diag_dir[96];
+static char title_line[64];     /* first line of the top screen */
+static bool new3ds;
+
+static void data_paths_init(void) {
+    snprintf(title_line, sizeof title_line, "Dragon Quest IX %s - dqix3ds  (%s)", g_version.code,
+             new3ds ? "New 3DS" : "3DS");
+    snprintf(data_dir, sizeof data_dir, "sdmc:/3ds/%s", g_version.sd_folder);
+    snprintf(rom_path, sizeof rom_path, "%s/dqix.nds", data_dir);
+    snprintf(save_path, sizeof save_path, "%s/dqix.sav", data_dir);
+    snprintf(pilot_save_path, sizeof pilot_save_path, "%s/dqix_pilote.sav", data_dir);
+    snprintf(diag_dir, sizeof diag_dir, "%s/diag", data_dir);
+}
 #define TICKS_PER_SECOND 268111856.0   /* SYSCLOCK_ARM11 */
 
 const u64 g_host_tick_hz = SYSCLOCK_ARM11;
 u64 host_ticks(void) { return svcGetSystemTick(); }
 
-static bool new3ds;
 static u64 run_start;          /* when the game got control back after the last VBlank */
 static u64 stat_start, stat_busy;
 static u32 stat_frames, stat_shown;
@@ -77,6 +96,9 @@ static bool video_on;           /* the game has drawn at least one frame */
 static char status_text[64] = "";
 static int full_clears = 2;     /* screens to clear whole (both buffers), after a change of layout */
 static char error_text[3][64];
+static bool error_red;          /* error_text[0] is an error (red) */
+static bool closing;            /* closed from the HOME menu: leave at once */
+static bool pilot_save;         /* the PC drove the keys: the save goes to dqix_pilote.sav */
 static char notice_text[64];    /* a short message under the top picture */
 static u64 notice_frame;        /* frame when it goes away */
 
@@ -88,6 +110,7 @@ static int log_head, log_count;
 #define GREY 0x8410
 #define RED 0xF800
 #define YELLOW 0xFFE0
+#define GREEN 0x07E0
 
 void platform_log(int level, const char *cat, const char *msg) {
     char text[512], line[600];
@@ -139,6 +162,17 @@ static void clear_rows(u16 *fb, int width, int y0, int y1) {
     for (int x = 0; x < width; x++) memset(fb + x * 240 + (240 - y1), 0, (size_t)(y1 - y0) * 2);
 }
 
+/* From the 2D thread, once it has drawn a frame (gpu2d.c): the game's thread is then waiting
+ * at the VBlank, and changes none of this before present(). */
+static bool pictures_ready;
+void platform_pictures(int top_engine) {
+    if (show_log || !video_on || full_clears > 0) return;
+    u16 w, h;
+    draw_picture((u16 *)gfxGetFramebuffer(GFX_TOP, GFX_LEFT, &w, &h), TOP_X, g_screen[top_engine]);
+    draw_picture((u16 *)gfxGetFramebuffer(GFX_BOTTOM, GFX_LEFT, &w, &h), BOTTOM_X, g_screen[top_engine ^ 1]);
+    pictures_ready = true;
+}
+
 static void present(void) {
     u16 w, h;
     u16 *top_fb = (u16 *)gfxGetFramebuffer(GFX_TOP, GFX_LEFT, &w, &h);
@@ -153,20 +187,27 @@ static void present(void) {
         clear_rows(top_fb, 400, PIC_Y + 192, 240);
     }
     int top = gpu2d_top_engine();
-    if (video_on) draw_picture(top_fb, TOP_X, g_screen[top]);
-    draw_text(top_fb, 0, 0, new3ds ? "Dragon Quest IX - dqix3ds  (New 3DS)" : "Dragon Quest IX - dqix3ds  (3DS)", GREY);
+    bool ready = pictures_ready;   /* drawn by the 2D thread */
+    pictures_ready = false;
+    if (video_on && !ready) draw_picture(top_fb, TOP_X, g_screen[top]);
+    draw_text(top_fb, 0, 0, title_line, GREY);
     draw_text(top_fb, 0, 8, status_text, WHITE);
     draw_text(top_fb, 0, 16, g_prof_summary, GREY);
     for (int i = 0; i < 3; i++)
-        if (error_text[i][0]) draw_text(top_fb, 0, 216 + 8 * i, error_text[i], i == 0 ? RED : WHITE);
+        if (error_text[i][0]) draw_text(top_fb, 0, 216 + 8 * i, error_text[i], i == 0 && error_red ? RED : WHITE);
     if (!error_text[0][0] && notice_text[0] && g_frame < notice_frame) draw_text(top_fb, 0, 224, notice_text, YELLOW);
+    if (!error_text[0][0]) {   /* the link with the PC (net_3ds.c) */
+        int color;
+        const char *net = net_status(&color);
+        draw_text(top_fb, 0, 232, net, color == 1 ? GREEN : color == 2 ? RED : GREY);
+    }
     if (show_log || !video_on) {
         for (int i = 0; i < log_count; i++) {
             int row = (log_head + i) % LOG_ROWS;
             draw_text(bot_fb, 0, 8 * i, log_rows[row], log_color[row]);
         }
     } else {
-        draw_picture(bot_fb, BOTTOM_X, g_screen[top ^ 1]);
+        if (!ready) draw_picture(bot_fb, BOTTOM_X, g_screen[top ^ 1]);
         draw_text(bot_fb, 4, 224, "Toucher hors de l'image : journal", GREY);
         draw_text(bot_fb, 4, 232, "A droite de l'image : capture", GREY);
     }
@@ -174,22 +215,47 @@ static void present(void) {
     gfxSwapBuffers();
 }
 
+static void refresh_screens(void) {
+    present();
+    gspWaitForVBlank();
+}
+
+/* Last screen, after the quit buttons or an error: the reports can go to the PC over Wi-Fi
+ * (reports_3ds.c) before leaving. */
+static void end_screen(bool error) {
+    show_log = true;
+    full_clears = 2;
+    error_red = error;
+    snprintf(error_text[0], sizeof error_text[0], error ? "Erreur : le jeu s'est arrete." : "Partie terminee.");
+    snprintf(error_text[1], sizeof error_text[1], error ? "Detail en bas, et dans %s/" : "", diag_dir + 5);
+    snprintf(error_text[2], sizeof error_text[2], "A : envoyer les rapports au PC   START : quitter");
+    log_flush();
+    while (aptMainLoop()) {
+        live_frame();   /* the live copy gets the final report */
+        hidScanInput();
+        u32 down = hidKeysDown();
+        if (down & KEY_START) {
+            live_flush(300);
+            break;
+        }
+        if (down & KEY_A) {
+            snprintf(error_text[2], sizeof error_text[2], "Envoi des rapports... (B : annuler)");
+            full_clears = 2;
+            refresh_screens();
+            bool ok = reports_send(diag_dir, diag_session_name(), refresh_screens);
+            snprintf(error_text[2], sizeof error_text[2], ok ? "Rapports envoyes.   START : quitter"
+                                                             : "Pas envoyes.  A : reessayer   START : quitter");
+            full_clears = 2;
+        }
+        refresh_screens();
+    }
+}
+
 void platform_exit(int code) {
     diag_close(code ? "arrêt sur erreur" : "fin normale");
-    if (code != 0) {
-        show_log = true;
-        full_clears = 2;
-        snprintf(error_text[0], sizeof error_text[0], "Erreur : le jeu s'est arrete.");
-        snprintf(error_text[1], sizeof error_text[1], "Detail en bas, et dans /3ds/dqix3ds/diag/");
-        snprintf(error_text[2], sizeof error_text[2], "START : quitter");
-        log_flush();
-        while (aptMainLoop()) {
-            hidScanInput();
-            if (hidKeysDown() & KEY_START) break;
-            present();
-            gspWaitForVBlank();
-        }
-    }
+    if (!closing) end_screen(code != 0);
+    else live_flush(60);   /* the end of the live copy, if the PC is there */
+    net_exit();
     romfsExit();
     gfxExit();
     exit(code);
@@ -199,7 +265,10 @@ void platform_vblank(void) {
     u64 now = svcGetSystemTick();
     stat_busy += now - run_start;
 
-    if (!aptMainLoop()) platform_exit(0);   /* closed from the HOME menu */
+    if (!aptMainLoop()) {   /* closed from the HOME menu: no time for the end screen */
+        closing = true;
+        platform_exit(0);
+    }
     hidScanInput();
     u32 held = hidKeysHeld(), down = hidKeysDown();
     /* The 3DS buttons have the DS layout (A B Select Start Right Left Up Down R L X Y); the
@@ -224,9 +293,41 @@ void platform_vblank(void) {
         show_log = !show_log;
         full_clears = 2;
     }
-    input_set(buttons, (held & KEY_TOUCH) && inside && !show_log, tx, ty);
+    bool touching = (held & KEY_TOUCH) && inside && !show_log;
+    if (pilot_input(&buttons, &touching, &tx, &ty) && !pilot_save) {
+        /* keys from the PC: the player's own save is left alone from now on */
+        pilot_save = true;
+        arm7_redirect_save(pilot_save_path);
+    }
+    input_set(buttons, touching, tx, ty);
+    live_frame();
+    switch (pilot_take_action()) {
+    case PILOT_CAPTURE: {
+        int n = diag_capture("pilotage");
+        LOGI("pilotage", n ? "capture %d faite" : "capture impossible", n);
+        break;
+    }
+    case PILOT_RESTART:
+        LOGI("pilotage", "relance demandée par le PC");
+        aptSetChainloaderToSelf();
+        closing = true;
+        platform_exit(0);
+        break;
+    case PILOT_QUIT:
+        LOGI("pilotage", "arrêt demandé par le PC");
+        closing = true;
+        platform_exit(0);
+        break;
+    }
     const u32 quit = KEY_L | KEY_R | KEY_START | KEY_SELECT;
-    if ((held & quit) == quit) platform_exit(0);
+    if ((held & quit) == quit) {
+        /* wait for the buttons to be let go, so that START does not leave the end screen at once */
+        while (aptMainLoop() && (hidKeysHeld() & (KEY_START | KEY_A))) {
+            refresh_screens();
+            hidScanInput();
+        }
+        platform_exit(0);
+    }
 
     if (++stat_frames == 60) {
         double elapsed = (double)(now - stat_start) / TICKS_PER_SECOND;
@@ -254,18 +355,20 @@ void platform_vblank(void) {
     }
 
     /* On time, wait for the console's VBlank (the next frame starts in step with the screen).
-     * Late, go on at once without drawing the next frame (never two in a row), to catch up; far
-     * behind, give up catching up. */
+     * Late, go on at once without drawing the next frame (never two in a row), to catch up, if
+     * drawing is what holds the game back (gpu2d_skip_helps); far behind, give up catching up. */
     now = svcGetSystemTick();
     deadline += (u64)FRAME_TICKS;
     if (now + (u64)(FRAME_TICKS / 32) < deadline) {   /* half a millisecond of margin */
+        PROF_PHASE(PH_WAIT_VBLANK);
         gspWaitForVBlank();
+        PROF_END();
         deadline = svcGetSystemTick();
         diag_wait(deadline - now);
         g_gpu2d_skip = false;
     } else {
         if (now > deadline + 4 * (u64)FRAME_TICKS) deadline = now;
-        g_gpu2d_skip = drawn;
+        g_gpu2d_skip = drawn && gpu2d_skip_helps();
     }
     run_start = svcGetSystemTick();
 }
@@ -276,16 +379,18 @@ int main(void) {
     osSetSpeedupEnable(true);
     APT_CheckNew3DS(&new3ds);
 
+    data_paths_init();
     mkdir("sdmc:/3ds", 0777);
-    mkdir(DATA_DIR, 0777);
+    mkdir(data_dir, 0777);
 
     BootOptions opt;
     memset(&opt, 0, sizeof opt);
-    opt.rom_path = DATA_DIR "/dqix.nds";
+    opt.rom_path = rom_path;
     if (R_SUCCEEDED(romfsInit()) && file_exists("romfs:/dqix.nds")) opt.rom_path = "romfs:/dqix.nds";
     else if (!file_exists(opt.rom_path))
-        fatal("ROM introuvable. Copie ta ROM de Dragon Quest IX (europeenne) en %s", opt.rom_path);
-    opt.save_path = DATA_DIR "/dqix.sav";
+        fatal("ROM introuvable. Copie ta ROM de Dragon Quest IX (version %s, %s) en %s", g_version.name,
+              g_version.code, opt.rom_path);
+    opt.save_path = save_path;
 
     /* Language and name of the console, as the DS firmware would have them. The DS and 3DS
      * number their languages alike up to Spanish; the game knows English, French, German,
@@ -302,12 +407,14 @@ int main(void) {
     opt.clock = (s64)time(NULL);   /* the console's clock, local time */
 
     /* The session folder for the developers, with the log in it (diag.c). */
-    DiagStart ds = {new3ds ? "New 3DS" : "3DS", DATA_DIR, opt.save_path, opt.clock, opt.language, opt.user_name};
+    DiagStart ds = {new3ds ? "New 3DS" : "3DS", data_dir, opt.save_path, opt.clock, opt.language, opt.user_name};
     const char *session = diag_open(&ds);
     char log_path[700];
-    snprintf(log_path, sizeof log_path, "%s/journal.log", session ? session : DATA_DIR);
+    snprintf(log_path, sizeof log_path, "%s/journal.log", session ? session : data_dir);
     log_open(log_path);
     LOGI("console", "%s", new3ds ? "New 3DS (804 MHz)" : "3DS (268 MHz)");
+    net_init();   /* listens for the PC, for the live copy of the session */
+    if (new3ds) sampler_console_start();
 
     run_start = stat_start = deadline = svcGetSystemTick();
     runtime_run(&opt);

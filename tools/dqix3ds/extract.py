@@ -5,15 +5,10 @@ recompilation) starts from these files."""
 from __future__ import annotations
 
 import json
-import tomllib
 from pathlib import Path
 
-from . import nitro
+from . import nitro, versions
 from .rom import NdsRom
-
-
-def load_config(path: Path) -> dict:
-    return tomllib.loads(path.read_text(encoding="utf-8"))
 
 
 def _program_info(prog: nitro.ProgramImage, out_dir: Path, rel: Path) -> dict:
@@ -47,12 +42,15 @@ def _program_info(prog: nitro.ProgramImage, out_dir: Path, rel: Path) -> dict:
 def extract(rom_path: Path, out_dir: Path, config: dict, log=print) -> dict:
     with NdsRom(rom_path) as rom:
         sha1 = rom.sha1()
-        expected = config["game"]["sha1"].lower()
+        version = versions.all_versions(config).get(rom.game_code)
+        expected = version.sha1 if version else None
         if sha1 == expected:
-            log(f"ROM reconnue : {config['game']['title']} ({rom.game_code})")
+            log(f"ROM reconnue : {config['game']['title']}, {version.label}")
+        elif version:
+            log(f"Attention : ce n'est pas la ROM visée par le portage (SHA-1 {sha1}, attendu {expected} pour la "
+                f"{version.label}). Extraction quand même.")
         else:
-            log(f"Attention : ce n'est pas la ROM visée par le portage (SHA-1 {sha1}, attendu {expected}). "
-                "Extraction quand même.")
+            log(f"Attention : jeu inconnu du portage ({rom.game_code}). Extraction quand même.")
 
         out_dir.mkdir(parents=True, exist_ok=True)
         arm9 = nitro.load_arm9(rom)
@@ -71,6 +69,8 @@ def extract(rom_path: Path, out_dir: Path, config: dict, log=print) -> dict:
 
         ov_dir = out_dir / "overlays9"
         ov_dir.mkdir(exist_ok=True)
+        for old in ov_dir.glob("ov_*.bin"):   # from another version: other load addresses, other names
+            old.unlink()
         for ov in rom.overlays9():
             data = nitro.load_overlay(rom, ov)
             name = f"ov_{ov.id:03d}_{ov.ram_addr:08X}.bin"

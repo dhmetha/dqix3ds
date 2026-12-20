@@ -7,7 +7,8 @@ The build runs `python dqix3ds.py build <rom>` in a child process and shows its 
 default the window then says which files to copy to the SD card, and where: it opens no
 network port and touches no network. Only if the user asks (a button) does it serve the .cia
 on the local network, for FBI's Remote Install (QR code, or the address sent to the console),
-until the user goes back or closes the window.
+and receive the console's diagnostic reports (reports.py), until the user goes back or closes
+the window.
 """
 
 from __future__ import annotations
@@ -26,7 +27,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from tkinter.scrolledtext import ScrolledText
 
-from . import netinstall
+from . import netinstall, reports, versions
 from .qr import qr_matrix
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -39,11 +40,16 @@ COMPILE_START, COMPILE_END = 15, 92
 NINJA_RE = re.compile(r"^\[(\d+)/(\d+)\]")
 
 SD_BUILD = REPO_ROOT / "build" / "sd"     # laid out like the SD card (build.py)
-# What to copy to the SD card: path in build/sd (= path on the card), and when.
-SD_FILES = [
-    ("cias/dqix3ds.cia", "à chaque nouvelle version, puis dans FBI : SD > cias > dqix3ds.cia > Install CIA"),
-    ("3ds/dqix3ds/dqix.nds", "une seule fois : ta ROM, sous ce nom (le jeu lit ses données dedans)"),
-]
+
+
+def sd_files(version: versions.Version) -> list[tuple[str, str]]:
+    """What to copy to the SD card for this version of the game: path in build/sd (= path on the
+    card), and when. Each version has its own folder and .cia (config/game.toml)."""
+    cia = version.sd_cia.as_posix()
+    return [
+        (cia, f"à chaque nouvelle version, puis dans FBI : SD > cias > {version.sd_cia.name} > Install CIA"),
+        (f"{version.sd_dir.as_posix()}/dqix.nds", "une seule fois : ta ROM, sous ce nom (le jeu lit ses données dedans)"),
+    ]
 
 
 def _python_for_children() -> str:
@@ -56,14 +62,14 @@ def _python_for_children() -> str:
 
 
 def _rom_looks_right(path: str) -> str | None:
-    """None if the file is the European Dragon Quest IX by its header, else why not."""
+    """None if the file is a version of Dragon Quest IX the project knows by its header, else why not."""
     try:
         with open(path, "rb") as f:
-            header = f.read(0x10)
+            f.read(0x10)
     except OSError as e:
         return f"illisible ({e.strerror})"
-    if len(header) < 0x10 or header[0x0C:0x10] != b"YDQP":
-        return "ce n'est pas Dragon Quest IX, version européenne (code YDQP)"
+    if versions.rom_version(Path(path)) is None:
+        return f"ce n'est pas Dragon Quest IX (version {versions.names()})"
     return None
 
 
@@ -73,6 +79,7 @@ class App:
         self.events: queue.Queue = queue.Queue()
         self.proc: subprocess.Popen | None = None
         self.server: netinstall.CiaServer | None = None   # only in the Wi-Fi mode
+        self.receiver: reports.ReportReceiver | None = None   # idem: the console's reports
         self.addresses: list[str] = []                   # asked for only in the Wi-Fi mode
         self.settings = self._load_settings()
 
@@ -129,14 +136,15 @@ class App:
         bold = ("TkDefaultFont", 9, "bold")
         for c, head in enumerate(("Sur la carte SD", "Fichier sur ce PC", "Quand")):
             ttk.Label(table, text=head, font=bold).grid(row=0, column=c, sticky="w", padx=(0, 14), pady=(0, 4))
-        self.sd_status = []
-        for r, (rel, when) in enumerate(SD_FILES, start=1):
-            ttk.Label(table, text="/" + rel, font="TkFixedFont").grid(row=r, column=0, sticky="nw", padx=(0, 14),
-                                                                     pady=2)
+        self.sd_status = []   # per file: (place on the card, status, when): they follow the ROM's version
+        for r in range(1, 3):
+            place = ttk.Label(table, font="TkFixedFont")
+            place.grid(row=r, column=0, sticky="nw", padx=(0, 14), pady=2)
             status = ttk.Label(table, justify="left")
             status.grid(row=r, column=1, sticky="nw", padx=(0, 14), pady=2)
-            self.sd_status.append((rel, status))
-            ttk.Label(table, text=when, wraplength=260, justify="left").grid(row=r, column=2, sticky="nw", pady=2)
+            when = ttk.Label(table, wraplength=260, justify="left")
+            when.grid(row=r, column=2, sticky="nw", pady=2)
+            self.sd_status.append((place, status, when))
         row = ttk.Frame(p)
         row.pack(fill="x", pady=(10, 0))
         ttk.Button(row, text="Ouvrir le dossier build/sd", command=self.open_sd_folder).pack(side="left")
@@ -147,8 +155,8 @@ class App:
         top = ttk.Frame(p)
         top.pack(fill="x")
         ttk.Label(top, wraplength=520, justify="left", foreground="#0050a0", text=(
-            "Partage Wi-Fi actif : ce PC sert le .cia sur ton réseau local, et seulement lui, tant que ce mode "
-            "est ouvert.")).pack(side="left", anchor="w")
+            "Partage Wi-Fi actif : ce PC sert le .cia sur ton réseau local, et seulement lui, et reçoit les "
+            "rapports de la console, tant que ce mode est ouvert.")).pack(side="left", anchor="w")
         ttk.Button(top, text="Arrêter le partage", command=self.show_sd_panel).pack(side="right")
         body = ttk.Frame(p)
         body.pack(fill="x", pady=(8, 0))
@@ -181,10 +189,14 @@ class App:
         self.send_button.pack(side="left", padx=6)
         self.transfer_label = ttk.Label(side, text="", foreground="#006000")
         self.transfer_label.pack(anchor="w", pady=(8, 0))
-        ttk.Label(p, wraplength=690, justify="left", foreground="gray", text=(
-            "La console et ce PC doivent être sur le même réseau. La ROM doit déjà être sur la carte SD, dans "
-            "/3ds/dqix3ds/dqix.nds : le .cia ne la contient pas. Windows peut demander d'autoriser Python sur le "
-            "réseau : accepte pour les réseaux privés.")).pack(anchor="w", pady=(8, 0))
+        ttk.Label(side, wraplength=420, justify="left", text=(
+            "Rapports : tant que ce mode est ouvert, le jeu lancé sur la console recopie ici en direct son "
+            "dossier de diagnostic. Les sessions plus anciennes : A sur l'écran de fin de partie "
+            "(L+R+START+SELECT).")).pack(anchor="w", pady=(10, 0))
+        self.reports_label = ttk.Label(side, text="", foreground="#006000", wraplength=420, justify="left")
+        self.reports_label.pack(anchor="w")
+        self.net_note = ttk.Label(p, wraplength=690, justify="left", foreground="gray")
+        self.net_note.pack(anchor="w", pady=(8, 0))
 
     # ---- settings -------------------------------------------------------------------------
 
@@ -205,10 +217,12 @@ class App:
 
     @staticmethod
     def _guess_rom() -> str:
-        for d in (REPO_ROOT, REPO_ROOT / "roms"):
-            for p in sorted(d.glob("*.nds")) if d.is_dir() else []:
-                if _rom_looks_right(str(p)) is None:
-                    return str(p)
+        """A ROM of the game at the root of the repository or in roms/: the European one if there
+        is one (the version the project started with), else the first found."""
+        found = versions.find_roms([REPO_ROOT, REPO_ROOT / "roms"])
+        for code in [versions.DEFAULT_CODE] + sorted(found):
+            if found.get(code):
+                return str(found[code][0])
         return ""
 
     # ---- ROM ------------------------------------------------------------------------------
@@ -219,18 +233,31 @@ class App:
         if path:
             self.rom_var.set(path)
 
+    def rom_version(self) -> versions.Version | None:
+        """The version of the chosen ROM, by its header; None if it is not one the project knows."""
+        path = self.rom_var.get().strip()
+        return versions.rom_version(Path(path)) if path else None
+
+    def shown_version(self) -> versions.Version:
+        """The version whose files the panels show: the chosen ROM's, else the European one."""
+        return self.rom_version() or versions.all_versions()[versions.DEFAULT_CODE]
+
     def check_rom(self) -> bool:
         path = self.rom_var.get().strip()
+        ok = False
         if not path:
             self.rom_status.configure(text="Choisis le fichier .nds extrait de ta cartouche.", foreground="gray")
-            return False
-        problem = _rom_looks_right(path)
-        if problem:
+        elif problem := _rom_looks_right(path):
             self.rom_status.configure(text=f"Ce fichier ne convient pas : {problem}.", foreground="#c00000")
-            return False
-        self.rom_status.configure(text="Dragon Quest IX, version européenne (l'empreinte exacte est vérifiée "
-                                       "à la fabrication).", foreground="#006000")
-        return True
+        else:
+            version = self.rom_version()
+            self.rom_status.configure(text=f"Dragon Quest IX, {version.label} (l'empreinte exacte est vérifiée "
+                                           "à la fabrication).", foreground="#006000")
+            ok = True
+        if hasattr(self, "sd_status"):   # not yet while the window is being made
+            self.refresh_sd_panel()
+            self.refresh_install()
+        return ok
 
     # ---- build ----------------------------------------------------------------------------
 
@@ -240,7 +267,7 @@ class App:
                 self.stop_build()
             return
         if not self.check_rom():
-            messagebox.showerror("ROM", "Choisis d'abord ta ROM de Dragon Quest IX (version européenne).")
+            messagebox.showerror("ROM", f"Choisis d'abord ta ROM de Dragon Quest IX (version {versions.names()}).")
             return
         from .build import BuildError, check_tools
         try:
@@ -340,6 +367,9 @@ class App:
         if self.server:
             self.server.close()
             self.server = None
+        if self.receiver:
+            self.receiver.close()
+            self.receiver = None
         self.net_panel.pack_forget()
         self.sd_panel.pack(fill="x", padx=8, pady=8)
         self.refresh_sd_panel()
@@ -348,7 +378,7 @@ class App:
         """Wi-Fi mode, on the user's request: serves the .cia on the local network."""
         if self.server is None:
             try:
-                self.server = netinstall.CiaServer(netinstall.default_cia(), netinstall.DEFAULT_PORT,
+                self.server = netinstall.CiaServer(netinstall.cia_for(self.shown_version()), netinstall.DEFAULT_PORT,
                                                    lambda *e: self.events.put(("net",) + e))
             except OSError as e:
                 messagebox.showerror("Wi-Fi", f"Impossible de partager le fichier sur le réseau : {e}")
@@ -358,13 +388,24 @@ class App:
             self.addresses = netinstall.local_addresses()
             self.addr_box.configure(values=self.addresses)
             self.addr_var.set(self.addresses[0])
+        if self.receiver is None:
+            try:
+                self.receiver = reports.ReportReceiver(reports.RECEIVED_DIR, events=lambda *e: self.events.put(
+                    ("reports",) + e), addresses=self.addresses)
+            except OSError as e:
+                self.log_add(f"Réception des rapports impossible : {e}", "error")
+            else:
+                if self.console_var.get().strip():
+                    self.receiver.add_target(self.console_var.get().strip())
         self.transfer_label.configure(text="")
         self.sd_panel.pack_forget()
         self.net_panel.pack(fill="x", padx=8, pady=8)
         self.refresh_install()
 
     def refresh_sd_panel(self) -> None:
-        for rel, label in self.sd_status:
+        for (rel, when), (place, label, when_label) in zip(sd_files(self.shown_version()), self.sd_status):
+            place.configure(text="/" + rel)
+            when_label.configure(text=when)
             path = SD_BUILD / rel
             if path.is_file():
                 st = path.stat()
@@ -385,7 +426,13 @@ class App:
     def refresh_install(self) -> None:
         if self.server is None:
             return
-        cia = netinstall.default_cia()
+        version = self.shown_version()
+        cia = netinstall.cia_for(version)
+        self.server.cia_path = cia
+        self.net_note.configure(text=(
+            f"La console et ce PC doivent être sur le même réseau. La ROM doit déjà être sur la carte SD, dans "
+            f"/{version.sd_dir.as_posix()}/dqix.nds : le .cia ne la contient pas. Windows peut demander d'autoriser "
+            "Python sur le réseau : accepte pour les réseaux privés."))
         building = self.proc is not None
         ready = self.server is not None and cia.is_file() and not building
         self.qr_canvas.delete("all")
@@ -394,7 +441,8 @@ class App:
             self.draw_qr(url)
             self.url_label.configure(text=url)
             stamp = time.strftime("%d/%m/%Y %H:%M", time.localtime(cia.stat().st_mtime))
-            self.cia_label.configure(text=f"Application du {stamp} ({cia.stat().st_size / 2**20:.0f} Mio)")
+            self.cia_label.configure(text=f"Application du {stamp} ({cia.stat().st_size / 2**20:.0f} Mio), "
+                                          f"version {version.name}")
             self.send_button.state(["!disabled"])
         else:
             msg = "Fabrication en cours…" if building else "Fabrique d'abord\nl'application"
@@ -422,6 +470,8 @@ class App:
         if not ip or not self.server:
             messagebox.showinfo("Console", "Entre l'adresse IP que FBI affiche dans « Receive URLs over the network ».")
             return
+        if self.receiver:
+            self.receiver.add_target(ip)
         self._save_settings()
         url = self.server.url(self.addr_var.get())
         self.transfer_label.configure(text=f"Envoi de l'adresse à {ip}…", foreground="#006000")
@@ -435,6 +485,8 @@ class App:
         threading.Thread(target=work, daemon=True).start()
 
     def on_net(self, kind: str, client: str, *rest) -> None:
+        if self.receiver:   # the console's address: the PC announces itself to it straight
+            self.receiver.add_target(client)
         if kind == "start":
             self.transfer_label.configure(text=f"La console {client} télécharge l'application…", foreground="#006000")
         elif kind == "progress":
@@ -459,6 +511,28 @@ class App:
                     self.on_build_exit(ev[1])
                 elif ev[0] == "net":
                     self.on_net(*ev[1:])
+                elif ev[0] == "reports":
+                    kind, client, info = ev[1:]
+                    if kind == "received":
+                        text = reports.describe(info)
+                        self.reports_label.configure(text=text, foreground="#006000")
+                        self.log_add(text)
+                    elif kind == "live":
+                        text = f"Console {client} reliée en direct : session {info}"
+                        self.reports_label.configure(text=text + f"\n(copie dans build/rapports/{info})",
+                                                     foreground="#006000")
+                        self.log_add(text)
+                    elif kind == "live-file":
+                        self.log_add(f"Capture reçue : {info}")
+                    elif kind == "live-end":
+                        self.reports_label.configure(text=f"Console {client} déconnectée (session {info})",
+                                                     foreground="gray")
+                        self.log_add(f"Console {client} déconnectée")
+                    elif kind == "pilot":
+                        self.log_add(f"Pilotage de {client} : {info}")
+                    else:
+                        self.reports_label.configure(text=f"Réception des rapports de {client} interrompue : {info}",
+                                                     foreground="#c00000")
                 elif ev[0] == "sent":
                     ip, err = ev[1], ev[2]
                     if not err:
@@ -478,6 +552,8 @@ class App:
         self._save_settings()
         if self.server:
             self.server.close()
+        if self.receiver:
+            self.receiver.close()
         self.root.destroy()
 
 

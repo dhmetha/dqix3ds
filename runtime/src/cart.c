@@ -1,6 +1,11 @@
-/* The ROM file, read on demand (the game reads its data through the cartridge registers). */
+/* The ROM file, read on demand (the game reads its data through the cartridge registers).
+ *
+ * The game asks for 512 bytes at a time. On the 3DS each read of the SD card costs a request to
+ * the system, far more than the bytes themselves: the ROM is read in pieces of 64 KiB, the last
+ * few kept, and the game's 512-byte blocks come out of them. */
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "runtime.h"
@@ -8,12 +13,29 @@
 static FILE *rom;
 static u32 rom_size;
 
+#define PIECE (64u << 10)
+#define PIECES 8
+
+typedef struct {
+    u32 base;   /* offset in the ROM; ~0 when empty */
+    u32 used;   /* when it was last used (a counter) */
+    u8 *data;
+} Piece;
+
+static Piece pieces[PIECES];
+static u32 clock_;
+static u64 file_reads, piece_hits;
+
 bool cart_open(const char *path) {
     rom = fopen(path, "rb");
     if (!rom) return false;
     fseek(rom, 0, SEEK_END);
     rom_size = (u32)ftell(rom);
     fseek(rom, 0, SEEK_SET);
+    for (int i = 0; i < PIECES; i++) {
+        pieces[i].base = ~0u;
+        pieces[i].data = NULL;
+    }
     return true;
 }
 
@@ -27,15 +49,50 @@ u32 cart_chip_id(void) {
     return 0xC2 | (size_code & 0xFF) << 8;
 }
 
+/* The piece of the ROM that starts at base (a multiple of PIECE, below rom_size). */
+static const u8 *piece(u32 base) {
+    Piece *slot = &pieces[0];
+    for (int i = 0; i < PIECES; i++) {
+        if (pieces[i].base == base) {
+            pieces[i].used = ++clock_;
+            piece_hits++;
+            return pieces[i].data;
+        }
+        if (pieces[i].used < slot->used) slot = &pieces[i];
+    }
+    if (!slot->data) {
+        slot->data = malloc(PIECE);
+        if (!slot->data) fatal("mémoire insuffisante pour lire la ROM");
+    }
+    u32 n = rom_size - base < PIECE ? rom_size - base : PIECE;
+    slot->base = ~0u;
+    fseek(rom, (long)base, SEEK_SET);
+    if (fread(slot->data, 1, n, rom) != n) fatal("lecture de la ROM impossible à %08X", base);
+    file_reads++;
+    slot->base = base;
+    slot->used = ++clock_;
+    return slot->data;
+}
+
 void cart_read(u32 offset, void *dst, u32 size) {
     u8 *out = dst;
-    if (offset >= rom_size) {
-        memset(out, 0xFF, size);
-        return;
+    while (size) {
+        if (offset >= rom_size) {
+            memset(out, 0xFF, size);
+            return;
+        }
+        u32 base = offset & ~(PIECE - 1), at = offset - base;
+        u32 n = PIECE - at;
+        if (n > size) n = size;
+        if (n > rom_size - offset) n = rom_size - offset;
+        memcpy(out, piece(base) + at, n);
+        out += n;
+        offset += n;
+        size -= n;
     }
-    u32 n = size;
-    if (offset + n > rom_size) n = rom_size - offset;
-    fseek(rom, (long)offset, SEEK_SET);
-    if (fread(out, 1, n, rom) != n) fatal("lecture de la ROM impossible à %08X", offset);
-    if (n < size) memset(out + n, 0xFF, size - n);
+}
+
+void cart_describe(char *out, size_t size) {
+    snprintf(out, size, "ROM lue par morceaux de %u Kio : %llu lectures du fichier, %llu fois déjà en mémoire",
+             PIECE >> 10, (unsigned long long)file_reads, (unsigned long long)piece_hits);
 }

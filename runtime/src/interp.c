@@ -656,6 +656,7 @@ void interp_run(u32 entry) {
             LOGW("interp", "code sans fonction recompilée en %08X (appelé depuis %s) : interprété", entry,
                  dispatch_describe(cpu.r[14]));
     }
+    PROF_PHASE(PH_INTERP);
     Interp it = {.exit = cpu.r[14]};
     u64 count = 0, t0 = host_ticks();
     branch(&it, entry);
@@ -671,6 +672,7 @@ void interp_run(u32 entry) {
             arm_step(&it, RD32A(pc));
         }
     }
+    PROF_END();
     u64 spent = host_ticks() - t0;
     g_prof_ticks[PROF_INTERP] += spent;
     if (!interpreted_module) diag_named(DN_INTERP, entry & ~1u, spent);

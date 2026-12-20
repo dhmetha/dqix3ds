@@ -1,9 +1,10 @@
 """The game's function list: address, instruction set (ARM or Thumb), size and name of each
 function, per module.
 
-The list comes from the DQIX decompilation project (github.com/DQIX/dqix-decomp, public
-domain), whose EUR configuration targets exactly our ROM. `import-functions` converts it to
-`config/functions.tsv`, which is versioned here so the build does not depend on that project.
+The lists come from the DQIX decompilation project (github.com/DQIX/dqix-decomp, public
+domain), whose configurations (eur, usa, jpn) target exactly the dumps we take (config/game.toml).
+`import-functions` converts them to `config/functions/<region>.tsv`, versioned here so the build
+does not depend on that project.
 """
 
 from __future__ import annotations
@@ -51,14 +52,16 @@ def read_decomp_config(arm9_config_dir: Path) -> list[Function]:
     return functions
 
 
-HEADER = ("# Functions of Dragon Quest IX (EUR, YDQP), from github.com/DQIX/dqix-decomp\n"
-          "# (config/eur/arm9, public domain / Unlicense), converted by `dqix3ds.py import-functions`.\n"
-          "# module\taddress\tmode\tsize\tname\n")
+def header(region: str, code: str) -> str:
+    return (f"# Functions of Dragon Quest IX ({region.upper()}, {code}), from github.com/DQIX/dqix-decomp\n"
+            f"# (config/{region}/arm9, public domain / Unlicense), converted by `dqix3ds.py import-functions`.\n"
+            "# module\taddress\tmode\tsize\tname\n")
 
 
-def write_tsv(functions: list[Function], path: Path, source_commit: str | None = None) -> None:
+def write_tsv(functions: list[Function], path: Path, region: str, code: str, source_commit: str | None = None) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w", encoding="utf-8", newline="\n") as f:
-        f.write(HEADER)
+        f.write(header(region, code))
         if source_commit:
             f.write(f"# source commit: {source_commit}\n")
         for fn in functions:

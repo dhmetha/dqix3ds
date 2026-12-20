@@ -3,8 +3,12 @@
  * Engine A (registers at 0x04000000) and engine B (0x04001000) each make a 256x192 picture
  * from up to four backgrounds and 128 sprites (OBJ), with windows, blending and a master
  * brightness. time.c reaches the HBlank of each visible line; io.c then calls gpu2d_line,
- * so registers the game changes during the frame (HBlank DMA, VCount interrupts) show up on
- * the right lines, as on the console.
+ * which takes the registers of the line, so registers the game changes during the frame
+ * (HBlank DMA, VCount interrupts) show up on the right lines, as on the console.
+ *
+ * The line is drawn from them at once (PC, Old 3DS), or on the New 3DS by a thread on the third
+ * core while the game goes on; at the VBlank the game waits for the last line (gpu2d_vblank),
+ * before it changes the graphics memory for the next frame.
  *
  * Each engine writes its lines to g_screen[engine], in the DS colour format (15 bits, red in
  * the low bits). POWCNT1 bit 15 says which engine goes to the top screen (gpu2d_top_engine).
@@ -12,13 +16,23 @@
  * When the platform runs late, it skips drawing some frames (g_gpu2d_skip): g_screen then keeps
  * the last frame drawn.
  *
- * Not drawn yet: the 3D picture (BG0 when DISPCNT bit 3 is set shows only the 3D clear colour
- * for now), mosaic, display capture and main memory display. What the game uses of them is
+ * The 3D picture (BG0 of engine A when DISPCNT bit 3 is set) comes from render3d.c, with its
+ * alpha: a translucent 3D pixel blends with the layer under it when that one is a second
+ * target of the blending, as on the console.
+ *
+ * Not drawn yet: mosaic, display capture and main memory display. What the game uses of them is
  * counted for the session report (diag.c). */
 
 #include <string.h>
 
+#include "gx.h"
 #include "runtime.h"
+
+#ifdef __3DS__
+#include <3ds.h>
+
+#include "platform.h"
+#endif
 
 u16 g_screen[2][192 * 256];
 bool g_gpu2d_skip;
@@ -36,19 +50,30 @@ static const u8 bg_types[8][4] = {
 
 typedef struct {
     int id;
-    u32 regs;                 /* register offset: 0x0000 (A) or 0x1000 (B) */
+    const u16 *r;             /* its registers (0x00-0x6F) for the line being drawn */
     u32 bg_vram, bg_mask;     /* BG area and its size - 1 */
     u32 obj_vram, obj_mask;
     const u8 *bg_pal, *obj_pal;
     const u8 *oam;
-    s32 ref_x[2], ref_y[2];   /* BG2 and BG3 internal reference points (affine) */
+    s32 ref_x[2], ref_y[2];   /* BG2 and BG3 internal reference points (affine), for the line */
 } Engine;
 
 static Engine engines[2] = {
-    {0, 0x0000, 0x06000000, 0x7FFFF, 0x06400000, 0x3FFFF, g_palette, g_palette + 0x200, g_oam, {0}, {0}},
-    {1, 0x1000, 0x06200000, 0x1FFFF, 0x06600000, 0x1FFFF, g_palette + 0x400, g_palette + 0x600, g_oam + 0x400,
+    {0, NULL, 0x06000000, 0x7FFFF, 0x06400000, 0x3FFFF, g_palette, g_palette + 0x200, g_oam, {0}, {0}},
+    {1, NULL, 0x06200000, 0x1FFFF, 0x06600000, 0x1FFFF, g_palette + 0x400, g_palette + 0x600, g_oam + 0x400,
      {0}, {0}},
 };
+
+/* What a line is drawn from, taken at its HBlank. */
+typedef struct {
+    u16 regs[2][0x38];        /* 0x04000000-0x0400006F and 0x04001000-0x0400106F */
+    u16 powcnt;               /* POWCNT1 */
+    u16 clear3d;              /* gpu3d_clear_color() */
+    s32 ref_x[2][2], ref_y[2][2];
+} LineRegs;
+static LineRegs line_regs[192];
+static bool frame_skip;       /* g_gpu2d_skip for the frame being drawn */
+static u16 line_clear3d;
 
 /* Line buffers. Colours carry bit 15 when the pixel is opaque. The BG lines have 8 pixels of
  * margin on each side, so a tile that sticks out of the screen is drawn whole. */
@@ -67,8 +92,8 @@ enum { OBJF_SEMI = 1, OBJF_BITMAP = 2 };
 
 static const u8 zero_palette[0x2000] __attribute__((aligned(16)));
 
-static inline u16 R16(const Engine *e, u32 off) { return (u16)io_reg16(e->regs + off); }
-static inline u32 R32(const Engine *e, u32 off) { return io_reg16(e->regs + off) | (io_reg16(e->regs + off + 2) << 16); }
+static inline u16 R16(const Engine *e, u32 off) { return e->r[off >> 1]; }
+static inline u32 R32(const Engine *e, u32 off) { return e->r[off >> 1] | (u32)e->r[(off >> 1) + 1] << 16; }
 static inline u16 rd16(const u8 *p) { return (u16)(p[0] | (p[1] << 8)); }
 static inline u32 rd32(const u8 *p) {
     u32 v;
@@ -550,7 +575,8 @@ static void render_graphics(Engine *e, int line, u32 dispcnt, u16 *out) {
     if (evb > 16) evb = 16;
     if (evy > 16) evy = 16;
     u16 backdrop = rd16(e->bg_pal) & 0x7FFF;
-    bool second = effect == 1 || (objs_on && obj_blended);
+    const u8 *alpha3d = NULL;   /* the 3D layer's alpha, when it is on this line */
+    bool second = effect == 1 || (objs_on && obj_blended) || (types[0] == BG_3D);
     /* without windows nor blending, the text BGs go straight to the composition */
     bool direct = !windows && !second;
 
@@ -558,13 +584,16 @@ static void render_graphics(Engine *e, int line, u32 dispcnt, u16 *out) {
     for (int n = 0; n < 4; n++) {
         if (types[n] == BG_NONE || (direct && types[n] == BG_TEXT)) continue;
         if (types[n] == BG_3D) {
-            /* The 3D picture is not drawn yet: only its clear colour, which covers the
-             * backdrop as on the console when no polygon is there. */
-            diag_hit(DIAG_3D_SHOWN);
-            u16 clear = gpu3d_clear_color();
             u16 *d = bg_line(n);
-            for (int x = 0; x < 256; x++) d[x] = clear;
-            drawn[n] = (clear & 0x8000) != 0;
+            const u16 *src = render3d_line(line, &alpha3d);
+            if (src) {
+                memcpy(d, src, 256 * sizeof *d);
+                drawn[n] = true;
+            } else {   /* no 3D frame yet: its clear colour */
+                u16 clear = line_clear3d;
+                for (int x = 0; x < 256; x++) d[x] = clear;
+                drawn[n] = (clear & 0x8000) != 0;
+            }
             continue;
         }
         memset(bg_buf[n], 0, sizeof bg_buf[n]);
@@ -606,6 +635,9 @@ static void render_graphics(Engine *e, int line, u32 dispcnt, u16 *out) {
         if (l1 == LAYER_OBJ && (obj_flags[x] & (OBJF_SEMI | OBJF_BITMAP)) && over) {
             if (obj_flags[x] & OBJF_BITMAP) c = blend(c1, under_c[x], obj_alpha[x], 16 - obj_alpha[x]);
             else c = blend(c1, under_c[x], eva, evb);
+        } else if (l1 == 0 && alpha3d && alpha3d[x] < 31 && over) {   /* translucent 3D pixel */
+            u32 a = (alpha3d[x] + 1u) >> 1;
+            c = blend(c1, under_c[x], a, 16 - a);
         } else if ((wm & 0x20) && (bldcnt & (1 << l1))) {
             if (effect == 1 && over) c = blend(c1, under_c[x], eva, evb);
             else if (effect >= 2) c = fade(&f, c1);
@@ -627,41 +659,29 @@ static void master_brightness(const Engine *e, u16 *out) {
 /* ---------------------------------------------------------------------------------------------
  * Lines */
 
-static void latch_affine(Engine *e, int i, bool x, bool y) {
-    u32 p = 0x28 + 0x10 * i;
-    if (x) e->ref_x[i] = (s32)(R32(e, p) << 4) >> 4;          /* 28-bit signed, 8 fraction bits */
-    if (y) e->ref_y[i] = (s32)(R32(e, p + 4) << 4) >> 4;
+/* The internal reference points of BG2 and BG3, kept by the game's thread: latched from their
+ * registers at line 0 and when the game writes them, moved on by PB/PD after each line. */
+static s32 ref_x[2][2], ref_y[2][2];
+
+static void latch_affine(int eng, int i, bool x, bool y) {
+    u32 p = (eng ? 0x1000u : 0u) + 0x28 + 0x10 * i;
+    if (x) ref_x[eng][i] = (s32)((io_reg16(p) | io_reg16(p + 2) << 16) << 4) >> 4;   /* 28 bits signed, 8 fraction bits */
+    if (y) ref_y[eng][i] = (s32)((io_reg16(p + 4) | io_reg16(p + 6) << 16) << 4) >> 4;
 }
 
 void gpu2d_affine_written(u32 off) {
-    Engine *e = &engines[(off >> 12) & 1];
+    int eng = (off >> 12) & 1;
     u32 r = off & 0xFFF;
     int i = r >= 0x38;
     u32 p = 0x28 + 0x10 * i;
-    latch_affine(e, i, r < p + 4, r >= p + 4);
+    latch_affine(eng, i, r < p + 4, r >= p + 4);
 }
 
-static void engine_line(Engine *e, int line) {
+static void engine_line(Engine *e, int line, u16 powcnt) {
     u16 *out = &g_screen[e->id][line * 256];
-    if (line == 0) {
-        latch_affine(e, 0, true, true);
-        latch_affine(e, 1, true, true);
-    }
     u32 dispcnt = R32(e, 0);
-    u16 powcnt = (u16)io_reg16(0x304);
     int display = (dispcnt >> 16) & (e->id == 0 ? 3 : 1);
-    if (line == 0) {
-        if (display == 3) diag_hit(DIAG_MAIN_MEM_DISPLAY);
-        if (display == 1 && R16(e, 0x4C)) {   /* MOSAIC set, and a displayed layer asks for it */
-            bool mosaic = false;
-            for (int n = 0; n < 4; n++)
-                if ((dispcnt & (0x100u << n)) && (R16(e, 0x08 + 2 * n) & 0x40)) mosaic = true;
-            if (mosaic) diag_hit(DIAG_MOSAIC);
-        }
-    }
-    if (g_gpu2d_skip) {
-        /* not drawn; the reference points still move on */
-    } else if (!(powcnt & 1) || !(powcnt & (e->id == 0 ? 0x002 : 0x200))) {
+    if (!(powcnt & 1) || !(powcnt & (e->id == 0 ? 0x002 : 0x200))) {
         memset(out, 0, 256 * sizeof *out);
     } else if (display == 0 || (display == 1 && (dispcnt & 0x80))) {
         for (int x = 0; x < 256; x++) out[x] = 0x7FFF;           /* off, or forced blank: white */
@@ -675,15 +695,147 @@ static void engine_line(Engine *e, int line) {
         render_graphics(e, line, dispcnt, out);
         master_brightness(e, out);
     }
+}
+
+/* Draws a line from what was taken at its HBlank. */
+static void draw_line(int line) {
+    if (line == 0) render3d_begin_frame();
+    if (frame_skip) return;   /* not drawn: g_screen keeps the last frame */
+    const LineRegs *s = &line_regs[line];
+    line_clear3d = s->clear3d;
     for (int i = 0; i < 2; i++) {
-        e->ref_x[i] += (s16)R16(e, 0x22 + 0x10 * i);
-        e->ref_y[i] += (s16)R16(e, 0x26 + 0x10 * i);
+        Engine *e = &engines[i];
+        e->r = s->regs[i];
+        for (int k = 0; k < 2; k++) {
+            e->ref_x[k] = s->ref_x[i][k];
+            e->ref_y[k] = s->ref_y[i][k];
+        }
+        engine_line(e, line, s->powcnt);
     }
 }
 
+/* ---------------------------------------------------------------------------------------------
+ * The drawing thread (New 3DS): lines are numbered from the start, so that it knows the frame;
+ * it draws line `lines_done % 192` while lines_done < lines_taken. */
+
+static volatile u32 lines_taken, lines_done;
+static bool async;
+static volatile u64 worker_ticks;   /* drawing time, for the profile */
+volatile u8 g_core2_2d;
+static u64 last_wait;               /* how long the game waited for the thread at the last VBlank */
+
+#ifdef __3DS__
+static LightEvent taken_ev, done_ev;
+static Thread worker;
+
+static void worker_main(void *arg) {
+    (void)arg;
+    for (;;) {
+        u32 done = lines_done;
+        if (done == __atomic_load_n(&lines_taken, __ATOMIC_ACQUIRE)) {
+            g_core2_2d = C2_IDLE;
+            LightEvent_Wait(&taken_ev);
+            continue;
+        }
+        g_core2_2d = C2_2D_LINES;
+        u64 t0 = svcGetSystemTick();
+        int line = (int)(done % 192);
+        draw_line(line);
+        if (line == 191 && !frame_skip) {
+            g_core2_2d = C2_2D_PICTURES;
+            platform_pictures((line_regs[191].powcnt & 0x8000) ? 0 : 1);
+        }
+        worker_ticks += svcGetSystemTick() - t0;
+        __atomic_store_n(&lines_done, done + 1, __ATOMIC_RELEASE);
+        if (done % 192 == 191) LightEvent_Signal(&done_ev);
+    }
+}
+#endif
+
+void gpu2d_init(void) {
+#ifdef __3DS__
+    bool n3ds = false;
+    APT_CheckNew3DS(&n3ds);
+    if (!n3ds) return;
+    LightEvent_Init(&taken_ev, RESET_ONESHOT);
+    LightEvent_Init(&done_ev, RESET_ONESHOT);
+    s32 prio = 0x30;
+    svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
+    /* above the 3D's thread on the same core (render3d.c): the lines are waited for at the VBlank */
+    worker = threadCreate(worker_main, NULL, 0x4000, prio - 1, 2, true);
+    async = worker != NULL;
+    LOGI("gpu2d", "%s", async ? "2D dessinée sur le troisième cœur" : "2D dessinée par le cœur du jeu");
+#endif
+}
+
+/* The game reaches the VBlank: every line of the frame must be drawn before it goes on. */
+void gpu2d_vblank(void) {
+#ifdef __3DS__
+    if (!async) return;
+    last_wait = 0;
+    if (__atomic_load_n(&lines_done, __ATOMIC_ACQUIRE) == lines_taken) return;
+    PROF_PHASE(PH_WAIT_2D);
+    u64 t0 = svcGetSystemTick();
+    while (__atomic_load_n(&lines_done, __ATOMIC_ACQUIRE) != lines_taken) LightEvent_Wait(&done_ev);
+    last_wait = svcGetSystemTick() - t0;
+    PROF_END();
+#endif
+}
+
+u64 gpu2d_take_worker_ticks(void) {
+    u64 t = worker_ticks;
+    worker_ticks = 0;
+    return t;
+}
+
+bool gpu2d_async(void) { return async; }
+
+/* Not drawing the next frame helps only if the thread is what holds the game back. */
+bool gpu2d_skip_helps(void) { return !async || last_wait > g_host_tick_hz / 1000; }
+
+/* The HBlank of a visible line (game's thread): what the line is drawn from. */
 void gpu2d_line(int line) {
-    engine_line(&engines[0], line);
-    engine_line(&engines[1], line);
+    if (line == 0) {
+        frame_skip = g_gpu2d_skip;
+        for (int i = 0; i < 2; i++) {
+            latch_affine(i, 0, true, true);
+            latch_affine(i, 1, true, true);
+            u32 dispcnt = io_reg16(i * 0x1000u) | io_reg16(i * 0x1000u + 2) << 16;
+            int display = (dispcnt >> 16) & (i == 0 ? 3 : 1);
+            if (display == 3) diag_hit(DIAG_MAIN_MEM_DISPLAY);
+            if (display == 1 && io_reg16(i * 0x1000u + 0x4C)) {   /* MOSAIC set, and a displayed layer asks for it */
+                bool mosaic = false;
+                for (int n = 0; n < 4; n++)
+                    if ((dispcnt & (0x100u << n)) && (io_reg16(i * 0x1000u + 0x08 + 2 * n) & 0x40)) mosaic = true;
+                if (mosaic) diag_hit(DIAG_MOSAIC);
+            }
+        }
+    }
+    LineRegs *s = &line_regs[line];
+    memcpy(s->regs[0], io_regs16(0x0000), sizeof s->regs[0]);
+    memcpy(s->regs[1], io_regs16(0x1000), sizeof s->regs[1]);
+    s->powcnt = (u16)io_reg16(0x304);
+    s->clear3d = gpu3d_clear_color();
+    memcpy(s->ref_x, ref_x, sizeof ref_x);
+    memcpy(s->ref_y, ref_y, sizeof ref_y);
+    for (int i = 0; i < 2; i++)
+        for (int k = 0; k < 2; k++) {
+            ref_x[i][k] += (s16)io_reg16(i * 0x1000u + 0x22 + 0x10 * k);
+            ref_y[i][k] += (s16)io_reg16(i * 0x1000u + 0x26 + 0x10 * k);
+        }
+    if (!frame_skip) {   /* the 3D picture on this line, for the report */
+        u32 d = s->regs[0][0] | (u32)s->regs[0][1] << 16;
+        if ((s->powcnt & 3) == 3 && ((d >> 16) & 3) == 1 && !(d & 0x80) && (d & 0x100) && ((d & 8) || (d & 7) == 6))
+            diag_hit(DIAG_3D_SHOWN);
+    }
+    if (!async) {
+        draw_line(line);
+        return;
+    }
+#ifdef __3DS__
+    __atomic_store_n(&lines_taken, lines_taken + 1, __ATOMIC_RELEASE);
+    if (line % 16 == 15) LightEvent_Signal(&taken_ev);   /* (the thread wakes for 16 lines at a time) */
+#endif
 }
 
 int gpu2d_top_engine(void) { return (io_reg16(0x304) & 0x8000) ? 0 : 1; }
@@ -695,7 +847,9 @@ void gpu2d_describe(void) {
          g_vramcnt[0], g_vramcnt[1], g_vramcnt[2], g_vramcnt[3], g_vramcnt[4], g_vramcnt[5], g_vramcnt[6],
          g_vramcnt[7], g_vramcnt[8]);
     for (int i = 0; i < 2; i++) {
-        const Engine *e = &engines[i];
+        Engine live = engines[i];
+        live.r = io_regs16(i * 0x1000u);   /* the registers of now */
+        const Engine *e = &live;
         u32 d = R32(e, 0);
         LOGI("gpu2d", "moteur %c : DISPCNT %08X (mode %u, affichage %u), BLDCNT %04X BLDALPHA %04X BLDY %04X, "
              "luminosité %04X, fenêtres %04X %04X", 'A' + i, d, d & 7, (d >> 16) & 3, R16(e, 0x50), R16(e, 0x52),

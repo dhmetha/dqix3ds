@@ -1,17 +1,24 @@
-/* The DS geometry engine: the game's 3D commands, decoded.
+/* The DS geometry engine: the game's 3D commands, run as the console runs them.
  *
  * The game sends its 3D scene as commands, either packed through GXFIFO (0x04000400: one word
  * holds up to four command numbers, their parameters follow) or one by one through the command
- * ports (0x04000440-0x040005FF, one port per command, one word per parameter). Nothing is drawn
- * yet: the commands are decoded and counted (polygons, 3D frames, tests whose results the game
- * reads back), for the session report and as the base of the 3D engine to come.
+ * ports (0x04000440-0x040005FF, one port per command, one word per parameter).
  *
- * Not done yet: matrices, lighting, clipping, the rasterizer, and the results of the box,
- * position and vector tests (GXSTAT bit 1 reads as "not visible", results as 0). */
+ * This file keeps the matrices (projection, position, vector and texture, with their stacks),
+ * lights the vertices, transforms them, builds the polygons (triangles, quads and their strips),
+ * culls their back or front faces and clips them to the view volume, into the polygon list of
+ * the frame (gx.h). It also answers what the game reads back: box, position and vector tests,
+ * the clip and vector matrices, the stack levels in GXSTAT. Everything here is in the console's
+ * fixed point: the game's own decisions depend on these results, and they must be the same on
+ * the console and on PC (deterministic replay).
+ *
+ * SWAP_BUFFERS closes the list; at the next VBlank it goes to the renderer (render3d.c), which
+ * draws it while the next frame is built, as the console does. */
 
 #include <stdio.h>
 #include <string.h>
 
+#include "gx.h"
 #include "runtime.h"
 
 /* Parameters of each command (0 for the numbers that are not commands). */
@@ -26,45 +33,555 @@ static const u8 param_count[256] = {
 /* Commands executed since the start, by number (for the report). */
 static u64 cmd_counts[256];
 
-/* Primitive being sent (BEGIN_VTXS): 0 triangles, 1 quads, 2 triangle strip, 3 quad strip. */
-static u32 prim_type, prim_vertices;
-static u32 frame_polygons, frame_vertices;
+/* ---------------------------------------------------------------------------------------------
+ * Matrices: 4x4, row major, 20.12. A vertex is a row vector: v' = v x M. */
 
-static void vertex(void) {
-    prim_vertices++;
-    frame_vertices++;
-    u32 n = prim_vertices;
-    bool done;
-    switch (prim_type) {
-    case 0: done = n % 3 == 0; break;
-    case 1: done = n % 4 == 0; break;
-    case 2: done = n >= 3; break;
-    default: done = n >= 4 && n % 2 == 0; break;
-    }
-    if (done) {
-        frame_polygons++;
-        diag_hit(DIAG_3D_POLY);
+typedef s32 Mtx[16];
+
+static Mtx proj, pos, vec, tex, clip;
+static Mtx proj_stack, tex_stack, pos_stack[32], vec_stack[32];
+static u32 proj_sp, tex_sp, pos_sp;     /* pos_sp: 0-31, bit 5 = out of range */
+static bool stack_error, clip_dirty = true;
+static u32 mtx_mode;
+
+static const Mtx identity = {4096, 0, 0, 0, 0, 4096, 0, 0, 0, 0, 4096, 0, 0, 0, 0, 4096};
+
+/* m = n x m (the new matrix applies first, as the console's MTX_MULT) */
+static void mtx_mult(s32 *m, const s32 *n) {
+    Mtx r;
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 4; j++) {
+            s64 sum = (s64)n[i * 4] * m[j] + (s64)n[i * 4 + 1] * m[4 + j] + (s64)n[i * 4 + 2] * m[8 + j] +
+                      (s64)n[i * 4 + 3] * m[12 + j];
+            r[i * 4 + j] = (s32)(sum >> 12);
+        }
+    memcpy(m, r, sizeof r);
+}
+
+static void update_clip(void) {   /* clip = pos x proj */
+    Mtx r;
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 4; j++) {
+            s64 sum = (s64)pos[i * 4] * proj[j] + (s64)pos[i * 4 + 1] * proj[4 + j] + (s64)pos[i * 4 + 2] * proj[8 + j] +
+                      (s64)pos[i * 4 + 3] * proj[12 + j];
+            r[i * 4 + j] = (s32)(sum >> 12);
+        }
+    memcpy(clip, r, sizeof r);
+    clip_dirty = false;
+}
+
+/* The parameters of MTX_LOAD/MULT 4x3 and 3x3 as a 4x4 matrix. */
+static void expand(Mtx out, const u32 *p, int rows, int cols) {
+    memcpy(out, identity, sizeof(Mtx));
+    for (int r = 0; r < rows; r++)
+        for (int c = 0; c < cols; c++) out[r * 4 + c] = (s32)p[r * cols + c];
+}
+
+static void mtx_load(const Mtx m) {
+    switch (mtx_mode) {
+    case 0: memcpy(proj, m, sizeof(Mtx)); clip_dirty = true; break;
+    case 1: memcpy(pos, m, sizeof(Mtx)); clip_dirty = true; break;
+    case 2: memcpy(pos, m, sizeof(Mtx)); memcpy(vec, m, sizeof(Mtx)); clip_dirty = true; break;
+    default: memcpy(tex, m, sizeof(Mtx)); break;
     }
 }
 
-static void execute(u32 cmd, const u32 *params) {
+static void mtx_apply(const Mtx n) {
+    switch (mtx_mode) {
+    case 0: mtx_mult(proj, n); clip_dirty = true; break;
+    case 1: mtx_mult(pos, n); clip_dirty = true; break;
+    case 2: mtx_mult(pos, n); mtx_mult(vec, n); clip_dirty = true; break;
+    default: mtx_mult(tex, n); break;
+    }
+}
+
+static void mtx_scale(s32 *m, const u32 *p) {
+    for (int r = 0; r < 3; r++)
+        for (int c = 0; c < 4; c++) m[r * 4 + c] = (s32)(((s64)(s32)p[r] * m[r * 4 + c]) >> 12);
+}
+
+static void mtx_trans(s32 *m, const u32 *p) {
+    for (int c = 0; c < 4; c++)
+        m[12 + c] += (s32)(((s64)(s32)p[0] * m[c] + (s64)(s32)p[1] * m[4 + c] + (s64)(s32)p[2] * m[8 + c]) >> 12);
+}
+
+/* ---------------------------------------------------------------------------------------------
+ * Vertex state */
+
+static GxList *list;                 /* the frame being built */
+static GxList *pending;              /* finished by SWAP_BUFFERS, shown from the next VBlank */
+static bool list_full;
+
+static s32 vtx_last[3];              /* last vertex given, before transformation (VTX_XY...) */
+static u8 cur_r, cur_g, cur_b;       /* 0-63 */
+static s32 raw_s, raw_t, cur_s, cur_t;
+static u32 attr_next, attr_cur, tex_param, pal_base, viewport = 0xBFFF0000u;
+
+static u32 dif_amb, spe_emi;
+static s32 light_dir[4][3];          /* transformed by the vector matrix, 20.12 */
+static u16 light_color[4];
+static u8 shininess[128];
+
+static s32 pos_result[4];
+static s16 vec_result[3];
+static bool box_result;
+
+static u32 frame_polygons, frame_vertices;   /* sent by the game, for the report */
+
+static inline s32 sext10(u32 v) { return (s32)(v << 22) >> 22; }
+static inline u8 c6(u32 c5) { return c5 ? (u8)(c5 * 2 + 1) : 0; }
+
+static void set_color(u32 rgb) {
+    cur_r = c6(rgb & 31);
+    cur_g = c6((rgb >> 5) & 31);
+    cur_b = c6((rgb >> 10) & 31);
+}
+
+static void transform3(s32 out[3], const s32 in[3], const s32 *m) {
+    for (int c = 0; c < 3; c++)
+        out[c] = (s32)(((s64)in[0] * m[c] + (s64)in[1] * m[4 + c] + (s64)in[2] * m[8 + c]) >> 12);
+}
+
+/* NORMAL: texture coordinates from the normal (mode 2), and the lighting of the vertex. */
+static void normal_cmd(u32 p) {
+    s32 n[3] = {sext10(p) << 3, sext10(p >> 10) << 3, sext10(p >> 20) << 3};   /* 1.0 = 4096 */
+    if ((tex_param >> 30) == 2) {
+        s64 nx = (s64)(sext10(p) << 6), ny = (s64)(sext10(p >> 10) << 6), nz = (s64)(sext10(p >> 20) << 6);
+        cur_s = raw_s + (s32)((nx * tex[0] + ny * tex[4] + nz * tex[8]) >> 21);
+        cur_t = raw_t + (s32)((nx * tex[1] + ny * tex[5] + nz * tex[9]) >> 21);
+    }
+    s32 nt[3];
+    transform3(nt, n, vec);
+    u32 dif = dif_amb & 0x7FFF, amb = (dif_amb >> 16) & 0x7FFF;
+    u32 spe = spe_emi & 0x7FFF, emi = (spe_emi >> 16) & 0x7FFF;
+    bool table = spe_emi & 0x8000;
+    s64 acc[3];
+    for (int c = 0; c < 3; c++) acc[c] = (s64)((emi >> (5 * c)) & 31) << 17;
+    for (int i = 0; i < 4; i++) {
+        if (!(attr_cur & (1u << i))) continue;
+        const s32 *l = light_dir[i];
+        s32 diff = -(s32)(((s64)l[0] * nt[0] + (s64)l[1] * nt[1] + (s64)l[2] * nt[2]) >> 12);
+        if (diff < 0) diff = 0;
+        if (diff > 4096) diff = 4096;
+        /* half vector between the light and the line of sight (0, 0, -1) */
+        s32 h[3] = {l[0] / 2, l[1] / 2, (l[2] - 4096) / 2};
+        s32 spec = -(s32)(((s64)h[0] * nt[0] + (s64)h[1] * nt[1] + (s64)h[2] * nt[2]) >> 12);
+        if (spec < 0) spec = 0;
+        if (spec > 4096) spec = 4096;
+        spec = (s32)(((s64)spec * spec) >> 12);
+        if (table) spec = shininess[spec >> 5] << 4;
+        u32 lc = light_color[i];
+        for (int c = 0; c < 3; c++) {
+            s64 lcc = (lc >> (5 * c)) & 31;
+            acc[c] += lcc * ((spe >> (5 * c)) & 31) * spec + lcc * ((dif >> (5 * c)) & 31) * diff +
+                      ((lcc * ((amb >> (5 * c)) & 31)) << 12);
+        }
+    }
+    u32 rgb = 0;
+    for (int c = 0; c < 3; c++) {
+        s64 v = acc[c] >> 17;
+        rgb |= (u32)(v > 31 ? 31 : v) << (5 * c);
+    }
+    set_color(rgb);
+}
+
+/* ---------------------------------------------------------------------------------------------
+ * Polygons */
+
+static u32 prim_type;
+static GxVertex prim[4];
+static int prim_n;
+static bool strip_odd;
+
+static int outcode(const GxVertex *v) {
+    int c = 0;
+    if (v->x < -v->w) c |= 1;
+    if (v->x > v->w) c |= 2;
+    if (v->y < -v->w) c |= 4;
+    if (v->y > v->w) c |= 8;
+    if (v->z < -v->w) c |= 16;
+    if (v->z > v->w) c |= 32;
+    return c;
+}
+
+/* Distance of a vertex to a plane of the view volume (>= 0 inside). */
+static s64 plane_dist(const GxVertex *v, int plane) {
+    switch (plane) {
+    case 0: return (s64)v->w + v->x;
+    case 1: return (s64)v->w - v->x;
+    case 2: return (s64)v->w + v->y;
+    case 3: return (s64)v->w - v->y;
+    case 4: return (s64)v->w + v->z;
+    default: return (s64)v->w - v->z;
+    }
+}
+
+/* a + (b - a) * f, f in 0.30 fixed point. */
+static inline s32 lerp(s32 a, s32 b, s64 f) { return a + (s32)(((s64)(b - a) * f) >> 30); }
+
+/* The point where the edge a-b crosses the plane (da >= 0 > db: their distances to it). One
+ * division per new vertex: the 3DS's ARM11 divides 64-bit numbers in software. Only the picture
+ * depends on these values, never what the game reads back. */
+static GxVertex vlerp(const GxVertex *a, const GxVertex *b, s64 da, s64 db) {
+    s64 f = (da << 30) / (da - db);
+    GxVertex r;
+    r.x = lerp(a->x, b->x, f);
+    r.y = lerp(a->y, b->y, f);
+    r.z = lerp(a->z, b->z, f);
+    r.w = lerp(a->w, b->w, f);
+    r.s = lerp(a->s, b->s, f);
+    r.t = lerp(a->t, b->t, f);
+    r.r = (u8)lerp(a->r, b->r, f);
+    r.g = (u8)lerp(a->g, b->g, f);
+    r.b = (u8)lerp(a->b, b->b, f);
+    r.pad = 0;
+    return r;
+}
+
+/* Clips a convex polygon to one plane; returns the new vertex count. */
+static int clip_plane(GxVertex *out, const GxVertex *in, int n, int plane) {
+    int m = 0;
+    for (int i = 0; i < n; i++) {
+        const GxVertex *a = &in[i], *b = &in[(i + 1) % n];
+        s64 da = plane_dist(a, plane), db = plane_dist(b, plane);
+        if (da >= 0) out[m++] = *a;
+        if ((da >= 0) != (db >= 0)) out[m++] = da >= 0 ? vlerp(a, b, da, db) : vlerp(b, a, db, da);
+    }
+    return m;
+}
+
+/* The screen row of a vertex, for the order of the translucent polygons. */
+static int screen_row(const GxVertex *v) {
+    if (v->w <= 0) return 0;
+    int y1 = (viewport >> 8) & 0xFF, y2 = viewport >> 24;
+    float h = (float)(y2 - y1 + 1);
+    return 191 - (int)(((float)v->y + (float)v->w) * h / (2.0f * (float)v->w)) - y1;
+}
+
+static void polygon(const GxVertex *const *vs, int n) {
+    frame_polygons++;
+    diag_hit(DIAG_3D_POLY);
+    if (list_full) {
+        diag_hit(DIAG_3D_LIST_FULL);
+        return;
+    }
+    if (!(attr_cur & (31u << 16))) diag_hit(DIAG_3D_WIREFRAME);
+
+    /* Facing, from the sign of the polygon's area as seen on screen (x, y over w). */
+    double det = 0;
+    for (int i = 1; i + 1 < n; i++) {
+        const GxVertex *a = vs[0], *b = vs[i], *c = vs[i + 1];
+        det += (double)a->x * ((double)b->y * c->w - (double)c->y * b->w) -
+               (double)a->y * ((double)b->x * c->w - (double)c->x * b->w) +
+               (double)a->w * ((double)b->x * c->y - (double)c->x * b->y);
+    }
+    bool front = det >= 0;
+    if (!(attr_cur & (front ? 0x80u : 0x40u))) return;
+
+    int code_or = 0, code_and = 0x3F;
+    for (int i = 0; i < n; i++) {
+        int c = outcode(vs[i]);
+        code_or |= c;
+        code_and &= c;
+    }
+    if (code_and) return;                                     /* wholly outside */
+    if ((code_or & 32) && !(attr_cur & (1u << 12))) return;   /* crosses the far plane: not drawn */
+
+    GxVertex a[12], b[12];
+    for (int i = 0; i < n; i++) a[i] = *vs[i];
+    GxVertex *cur = a, *other = b;
+    for (int plane = 0; plane < 6 && n >= 3; plane++) {
+        if (!(code_or & (1 << plane))) continue;
+        n = clip_plane(other, cur, n, plane);
+        GxVertex *t = cur;
+        cur = other;
+        other = t;
+    }
+    if (n < 3) return;
+    if (list->np >= GX_MAX_POLYS || list->nv + (u32)n > GX_MAX_VERTS) {
+        list_full = true;
+        return;
+    }
+
+    GxPolygon *p = &list->p[list->np++];
+    p->attr = attr_cur;
+    p->tex = tex_param;
+    p->pal = pal_base;
+    p->viewport = viewport;
+    p->first = list->nv;
+    p->count = (u8)n;
+    u32 alpha = (attr_cur >> 16) & 31, fmt = (tex_param >> 26) & 7, mode = (attr_cur >> 4) & 3;
+    p->translucent = (alpha != 0 && alpha != 31) || fmt == 1 || fmt == 6 || mode == 3;
+    memcpy(&list->v[list->nv], cur, (size_t)n * sizeof *cur);
+    list->nv += (u32)n;
+    p->ymin = p->ymax = 0;
+    if (p->translucent) {
+        int ymin = 1 << 30, ymax = -(1 << 30);
+        for (int i = 0; i < n; i++) {
+            int y = screen_row(&cur[i]);
+            if (y < ymin) ymin = y;
+            if (y > ymax) ymax = y;
+        }
+        p->ymin = (s16)ymin;
+        p->ymax = (s16)ymax;
+    }
+}
+
+static void vertex(s32 x, s32 y, s32 z) {
+    vtx_last[0] = x;
+    vtx_last[1] = y;
+    vtx_last[2] = z;
+    frame_vertices++;
+    if (clip_dirty) update_clip();
+    GxVertex v;
+    v.x = (s32)(((s64)x * clip[0] + (s64)y * clip[4] + (s64)z * clip[8]) >> 12) + clip[12];
+    v.y = (s32)(((s64)x * clip[1] + (s64)y * clip[5] + (s64)z * clip[9]) >> 12) + clip[13];
+    v.z = (s32)(((s64)x * clip[2] + (s64)y * clip[6] + (s64)z * clip[10]) >> 12) + clip[14];
+    v.w = (s32)(((s64)x * clip[3] + (s64)y * clip[7] + (s64)z * clip[11]) >> 12) + clip[15];
+    if ((tex_param >> 30) == 3) {
+        cur_s = raw_s + (s32)(((s64)x * tex[0] + (s64)y * tex[4] + (s64)z * tex[8]) >> 24);
+        cur_t = raw_t + (s32)(((s64)x * tex[1] + (s64)y * tex[5] + (s64)z * tex[9]) >> 24);
+    }
+    v.s = cur_s;
+    v.t = cur_t;
+    v.r = cur_r;
+    v.g = cur_g;
+    v.b = cur_b;
+    v.pad = 0;
+
+    prim[prim_n++] = v;
+    const GxVertex *vs[4];
+    switch (prim_type) {
+    case 0:   /* separate triangles */
+        if (prim_n == 3) {
+            vs[0] = &prim[0], vs[1] = &prim[1], vs[2] = &prim[2];
+            polygon(vs, 3);
+            prim_n = 0;
+        }
+        break;
+    case 1:   /* separate quads */
+        if (prim_n == 4) {
+            vs[0] = &prim[0], vs[1] = &prim[1], vs[2] = &prim[2], vs[3] = &prim[3];
+            polygon(vs, 4);
+            prim_n = 0;
+        }
+        break;
+    case 2:   /* triangle strip: every other one turned round, so that all face the same way */
+        if (prim_n == 3) {
+            if (strip_odd) vs[0] = &prim[1], vs[1] = &prim[0];
+            else vs[0] = &prim[0], vs[1] = &prim[1];
+            vs[2] = &prim[2];
+            polygon(vs, 3);
+            strip_odd = !strip_odd;
+            prim[0] = prim[1];
+            prim[1] = prim[2];
+            prim_n = 2;
+        }
+        break;
+    default:  /* quad strip: 0 1 3 2, then 2 3 5 4... */
+        if (prim_n == 4) {
+            vs[0] = &prim[0], vs[1] = &prim[1], vs[2] = &prim[3], vs[3] = &prim[2];
+            polygon(vs, 4);
+            prim[0] = prim[2];
+            prim[1] = prim[3];
+            prim_n = 2;
+        }
+        break;
+    }
+}
+
+/* ---------------------------------------------------------------------------------------------
+ * Tests */
+
+static void box_test(const u32 *p) {
+    s32 x = (s16)p[0], y = (s16)(p[0] >> 16), z = (s16)p[1];
+    s32 w = (s16)(p[1] >> 16), h = (s16)p[2], d = (s16)(p[2] >> 16);
+    if (clip_dirty) update_clip();
+    int code_and = 0x3F;
+    for (int i = 0; i < 8; i++) {
+        s32 cx = x + ((i & 1) ? w : 0), cy = y + ((i & 2) ? h : 0), cz = z + ((i & 4) ? d : 0);
+        GxVertex v;
+        v.x = (s32)(((s64)cx * clip[0] + (s64)cy * clip[4] + (s64)cz * clip[8]) >> 12) + clip[12];
+        v.y = (s32)(((s64)cx * clip[1] + (s64)cy * clip[5] + (s64)cz * clip[9]) >> 12) + clip[13];
+        v.z = (s32)(((s64)cx * clip[2] + (s64)cy * clip[6] + (s64)cz * clip[10]) >> 12) + clip[14];
+        v.w = (s32)(((s64)cx * clip[3] + (s64)cy * clip[7] + (s64)cz * clip[11]) >> 12) + clip[15];
+        code_and &= outcode(&v);
+    }
+    /* outside if all the corners are beyond the same plane; otherwise (conservatively) inside */
+    box_result = code_and == 0;
+}
+
+static void pos_test(const u32 *p) {
+    s32 x = (s16)p[0], y = (s16)(p[0] >> 16), z = (s16)p[1];
+    vtx_last[0] = x;
+    vtx_last[1] = y;
+    vtx_last[2] = z;
+    if (clip_dirty) update_clip();
+    for (int c = 0; c < 4; c++)
+        pos_result[c] = (s32)(((s64)x * clip[c] + (s64)y * clip[4 + c] + (s64)z * clip[8 + c]) >> 12) + clip[12 + c];
+}
+
+static void vec_test(u32 p) {
+    s32 n[3] = {sext10(p) << 3, sext10(p >> 10) << 3, sext10(p >> 20) << 3}, r[3];
+    transform3(r, n, vec);
+    for (int c = 0; c < 3; c++) {
+        /* 1 sign bit, 3 integer bits, 12 fraction bits; the sign fills the integer bits */
+        s32 v = r[c];
+        vec_result[c] = (s16)((v & 0x0FFF) | (v < 0 ? 0xF000 : 0));
+    }
+}
+
+/* ---------------------------------------------------------------------------------------------
+ * Commands */
+
+static void execute(u32 cmd, const u32 *p) {
     cmd_counts[cmd]++;
+    Mtx m;
     switch (cmd) {
-    case 0x23: case 0x24: case 0x25: case 0x26: case 0x27: case 0x28:
-        vertex();
+    case 0x10: mtx_mode = p[0] & 3; break;
+    case 0x11:   /* MTX_PUSH */
+        if (mtx_mode == 0) {
+            if (proj_sp) stack_error = true;
+            memcpy(proj_stack, proj, sizeof(Mtx));
+            proj_sp = 1;
+        } else if (mtx_mode == 3) {
+            if (tex_sp) stack_error = true;
+            memcpy(tex_stack, tex, sizeof(Mtx));
+            tex_sp = 1;
+        } else {
+            if (pos_sp >= 31) stack_error = true;
+            memcpy(pos_stack[pos_sp & 31], pos, sizeof(Mtx));
+            memcpy(vec_stack[pos_sp & 31], vec, sizeof(Mtx));
+            pos_sp = (pos_sp + 1) & 63;
+        }
         break;
-    case 0x40:
-        prim_type = params[0] & 3;
-        prim_vertices = 0;
+    case 0x12: {   /* MTX_POP */
+        if (mtx_mode == 0) {
+            if (!proj_sp) stack_error = true;
+            proj_sp = 0;
+            memcpy(proj, proj_stack, sizeof(Mtx));
+            clip_dirty = true;
+        } else if (mtx_mode == 3) {
+            if (!tex_sp) stack_error = true;
+            tex_sp = 0;
+            memcpy(tex, tex_stack, sizeof(Mtx));
+        } else {
+            s32 n = (s32)(p[0] << 26) >> 26;
+            pos_sp = (u32)((s32)pos_sp - n) & 63;
+            if (pos_sp >= 31) stack_error = true;
+            memcpy(pos, pos_stack[pos_sp & 31], sizeof(Mtx));
+            memcpy(vec, vec_stack[pos_sp & 31], sizeof(Mtx));
+            clip_dirty = true;
+        }
         break;
-    case 0x50:   /* SWAP_BUFFERS: the 3D frame is complete, shown from the next VBlank */
+    }
+    case 0x13: {   /* MTX_STORE */
+        if (mtx_mode == 0) memcpy(proj_stack, proj, sizeof(Mtx));
+        else if (mtx_mode == 3) memcpy(tex_stack, tex, sizeof(Mtx));
+        else {
+            u32 i = p[0] & 31;
+            if (i == 31) stack_error = true;
+            memcpy(pos_stack[i], pos, sizeof(Mtx));
+            memcpy(vec_stack[i], vec, sizeof(Mtx));
+        }
+        break;
+    }
+    case 0x14: {   /* MTX_RESTORE */
+        if (mtx_mode == 0) {
+            memcpy(proj, proj_stack, sizeof(Mtx));
+            clip_dirty = true;
+        } else if (mtx_mode == 3) {
+            memcpy(tex, tex_stack, sizeof(Mtx));
+        } else {
+            u32 i = p[0] & 31;
+            if (i == 31) stack_error = true;
+            memcpy(pos, pos_stack[i], sizeof(Mtx));
+            memcpy(vec, vec_stack[i], sizeof(Mtx));
+            clip_dirty = true;
+        }
+        break;
+    }
+    case 0x15: mtx_load(identity); break;
+    case 0x16: expand(m, p, 4, 4); mtx_load(m); break;
+    case 0x17: expand(m, p, 4, 3); mtx_load(m); break;
+    case 0x18: expand(m, p, 4, 4); mtx_apply(m); break;
+    case 0x19: expand(m, p, 4, 3); mtx_apply(m); break;
+    case 0x1A: expand(m, p, 3, 3); mtx_apply(m); break;
+    case 0x1B:   /* MTX_SCALE: the vector matrix is not scaled */
+        if (mtx_mode == 0) { mtx_scale(proj, p); clip_dirty = true; }
+        else if (mtx_mode == 3) mtx_scale(tex, p);
+        else { mtx_scale(pos, p); clip_dirty = true; }
+        break;
+    case 0x1C:   /* MTX_TRANS */
+        if (mtx_mode == 0) { mtx_trans(proj, p); clip_dirty = true; }
+        else if (mtx_mode == 3) mtx_trans(tex, p);
+        else {
+            mtx_trans(pos, p);
+            if (mtx_mode == 2) mtx_trans(vec, p);
+            clip_dirty = true;
+        }
+        break;
+    case 0x20: set_color(p[0]); break;
+    case 0x21: normal_cmd(p[0]); break;
+    case 0x22:   /* TEXCOORD */
+        raw_s = (s16)p[0];
+        raw_t = (s16)(p[0] >> 16);
+        if ((tex_param >> 30) == 1) {
+            cur_s = (s32)(((s64)raw_s * tex[0] + (s64)raw_t * tex[4] + tex[8] + tex[12]) >> 12);
+            cur_t = (s32)(((s64)raw_s * tex[1] + (s64)raw_t * tex[5] + tex[9] + tex[13]) >> 12);
+        } else {
+            cur_s = raw_s;
+            cur_t = raw_t;
+        }
+        break;
+    case 0x23: vertex((s16)p[0], (s16)(p[0] >> 16), (s16)p[1]); break;
+    case 0x24: vertex(sext10(p[0]) << 6, sext10(p[0] >> 10) << 6, sext10(p[0] >> 20) << 6); break;
+    case 0x25: vertex((s16)p[0], (s16)(p[0] >> 16), vtx_last[2]); break;
+    case 0x26: vertex((s16)p[0], vtx_last[1], (s16)(p[0] >> 16)); break;
+    case 0x27: vertex(vtx_last[0], (s16)p[0], (s16)(p[0] >> 16)); break;
+    case 0x28:   /* VTX_DIFF: 0.9 differences */
+        vertex(vtx_last[0] + (sext10(p[0]) << 3), vtx_last[1] + (sext10(p[0] >> 10) << 3),
+               vtx_last[2] + (sext10(p[0] >> 20) << 3));
+        break;
+    case 0x29: attr_next = p[0]; break;
+    case 0x2A: tex_param = p[0]; break;
+    case 0x2B: pal_base = p[0] & 0x1FFF; break;
+    case 0x30:   /* DIF_AMB */
+        dif_amb = p[0];
+        if (p[0] & 0x8000) set_color(p[0] & 0x7FFF);
+        break;
+    case 0x31: spe_emi = p[0]; break;
+    case 0x32: {   /* LIGHT_VECTOR: kept transformed by the vector matrix of the moment */
+        s32 l[3] = {sext10(p[0]) << 3, sext10(p[0] >> 10) << 3, sext10(p[0] >> 20) << 3};
+        transform3(light_dir[p[0] >> 30], l, vec);
+        break;
+    }
+    case 0x33: light_color[p[0] >> 30] = (u16)(p[0] & 0x7FFF); break;
+    case 0x34:
+        for (int i = 0; i < 32; i++)
+            for (int b = 0; b < 4; b++) shininess[i * 4 + b] = (u8)(p[i] >> (8 * b));
+        break;
+    case 0x40:   /* BEGIN_VTXS */
+        prim_type = p[0] & 3;
+        prim_n = 0;
+        strip_odd = false;
+        attr_cur = attr_next;
+        break;
+    case 0x41: break;
+    case 0x50:   /* SWAP_BUFFERS: the frame is complete; shown from the next VBlank */
         diag_hit(DIAG_3D_SWAP);
         diag_3d_frame(frame_polygons, frame_vertices);
         frame_polygons = frame_vertices = 0;
+        list->swap = p[0] & 3;
+        if (pending) render3d_drop_list(pending);
+        pending = list;
+        list = render3d_new_list();
+        list_full = false;
         break;
-    case 0x70: case 0x71: case 0x72:
-        diag_hit(DIAG_3D_TEST);
-        break;
+    case 0x60: viewport = p[0]; break;
+    case 0x70: diag_hit(DIAG_3D_TEST); box_test(p); break;
+    case 0x71: diag_hit(DIAG_3D_TEST); pos_test(p); break;
+    case 0x72: diag_hit(DIAG_3D_TEST); vec_test(p[0]); break;
     }
 }
 
@@ -93,18 +610,20 @@ static void fifo_next(void) {
 }
 
 void gpu3d_fifo_write(u32 word) {
+    PROF_PHASE(PH_GPU3D);
     diag_hit(DIAG_3D_WORDS);
     if (fifo_need == 0) {
         fifo_cmds = word;
         fifo_left = 4;
         fifo_next();
-        return;
+    } else {
+        fifo_params[fifo_have++] = word;
+        if (fifo_have == fifo_need) {
+            execute(fifo_cmd, fifo_params);
+            fifo_next();
+        }
     }
-    fifo_params[fifo_have++] = word;
-    if (fifo_have == fifo_need) {
-        execute(fifo_cmd, fifo_params);
-        fifo_next();
-    }
+    PROF_END();
 }
 
 /* Command ports: a write per parameter; a command without parameters runs on any write. */
@@ -113,30 +632,136 @@ static int port_have;
 static u32 port_params[32];
 
 void gpu3d_port_write(u32 off, u32 word) {
+    PROF_PHASE(PH_GPU3D);
     diag_hit(DIAG_3D_WORDS);
     u32 cmd = (off - 0x400) >> 2;
     int need = param_count[cmd];
     if (need == 0) {
         execute(cmd, port_params);
-        return;
+    } else {
+        if (cmd != port_cmd) {
+            port_cmd = cmd;
+            port_have = 0;
+        }
+        port_params[port_have++] = word;
+        if (port_have == need) {
+            execute(cmd, port_params);
+            port_have = 0;
+        }
     }
-    if (cmd != port_cmd) {
-        port_cmd = cmd;
-        port_have = 0;
+    PROF_END();
+}
+
+/* ---------------------------------------------------------------------------------------------
+ * Frames */
+
+static u32 tex_gen = 1;
+
+/* VRAMCNT was written. The game can only write a texture or palette bank while it is mapped
+ * elsewhere (to the ARM9): the textures may have changed when a bank comes back to them. */
+static u8 seen_cnt[7];
+static u64 tex_gen_bumps;
+
+void gpu3d_vram_changed(void) {
+    bool bump = false;
+    for (int b = 0; b < 7; b++) {
+        u8 cnt = g_vramcnt[b];
+        bool tex = (cnt & 0x80) && (cnt & (b < 2 ? 3 : 7)) == 3;
+        if (tex && cnt != seen_cnt[b]) bump = true;
+        seen_cnt[b] = cnt;
     }
-    port_params[port_have++] = word;
-    if (port_have == need) {
-        execute(cmd, port_params);
-        port_have = 0;
+    if (bump) {
+        tex_gen++;
+        tex_gen_bumps++;
     }
 }
 
-void gpu3d_frame(void) {}
+/* The texture and texture palette slots, from VRAMCNT (banks A-D: textures; E-G: palettes). */
+static void map_slots(GxList *l) {
+    static const u32 bank_offset[7] = {0x00000, 0x20000, 0x40000, 0x60000, 0x80000, 0x90000, 0x94000};
+    memset(l->tex_slot, 0, sizeof l->tex_slot);
+    memset(l->pal_slot, 0, sizeof l->pal_slot);
+    for (int b = 0; b < 7; b++) {
+        u8 cnt = g_vramcnt[b];
+        if (!(cnt & 0x80)) continue;
+        u32 mst = cnt & (b < 2 ? 3 : 7), ofs = (cnt >> 3) & 3;
+        if (mst != 3) continue;
+        u8 *mem = g_vram + bank_offset[b];
+        if (b < 4) l->tex_slot[ofs] = mem;
+        else if (b == 4) for (int i = 0; i < 4; i++) l->pal_slot[i] = mem + 0x4000 * i;
+        else l->pal_slot[(ofs & 1) + (ofs >> 1) * 4] = mem;
+    }
+}
+
+void gpu3d_init(void) {
+    memcpy(proj, identity, sizeof(Mtx));
+    memcpy(pos, identity, sizeof(Mtx));
+    memcpy(vec, identity, sizeof(Mtx));
+    memcpy(tex, identity, sizeof(Mtx));
+    render3d_init();
+    list = render3d_new_list();
+}
+
+/* Once per frame, at VBlank: the frame finished by SWAP_BUFFERS goes to the renderer, with the
+ * rendering registers of now. */
+void gpu3d_frame(void) {
+    if (!pending) return;
+    PROF_PHASE(PH_GPU3D);
+    GxList *l = pending;
+    pending = NULL;
+    l->disp3dcnt = io_reg16(0x060);
+    l->clear_color = io_reg16(0x350) | (io_reg16(0x352) << 16);
+    l->clear_depth = io_reg16(0x354) & 0x7FFF;
+    l->fog_color = io_reg16(0x358) | (io_reg16(0x35A) << 16);
+    l->fog_offset = io_reg16(0x35C) & 0x7FFF;
+    l->alpha_ref = io_reg16(0x340) & 31;
+    for (int i = 0; i < 32; i += 2) {
+        u16 v = (u16)io_reg16(0x360 + i);
+        l->fog_table[i] = (u8)(v & 0x7F);
+        l->fog_table[i + 1] = (u8)((v >> 8) & 0x7F);
+    }
+    for (int i = 0; i < 8; i++) l->edge_color[i] = (u16)io_reg16(0x330 + 2 * i);
+    for (int i = 0; i < 32; i++) l->toon[i] = (u16)io_reg16(0x380 + 2 * i);
+    map_slots(l);
+    l->tex_gen = tex_gen;
+    if (l->disp3dcnt & (1 << 14)) diag_hit(DIAG_3D_CLEAR_BITMAP);
+    if (l->disp3dcnt & (1 << 4)) diag_hit(DIAG_3D_ANTIALIAS);
+    render3d_submit(l);
+    PROF_END();
+}
+
+/* ---------------------------------------------------------------------------------------------
+ * What the game reads back */
+
+u32 gpu3d_gxstat(void) {
+    return (box_result ? 2u : 0u) | (pos_sp & 31) << 8 | (proj_sp & 1) << 13 | (stack_error ? 1u << 15 : 0) |
+           1u << 25 | 1u << 26;   /* FIFO empty, engine idle */
+}
+
+void gpu3d_gxstat_write(u32 value) {
+    if (value & 0x8000) stack_error = false;
+}
+
+u32 gpu3d_ram_count(void) { return (list->np & 0xFFF) | (list->nv & 0x1FFF) << 16; }
+
+static u32 result_word(u32 off) {
+    if (off < 0x630) return (u32)pos_result[(off - 0x620) >> 2];
+    if (off < 0x640) {
+        u32 i = (off - 0x630) >> 1;
+        u32 lo = i < 3 ? (u16)vec_result[i] : 0, hi = i + 1 < 3 ? (u16)vec_result[i + 1] : 0;
+        return lo | hi << 16;
+    }
+    if (off < 0x680) {
+        if (clip_dirty) update_clip();
+        return (u32)clip[(off - 0x640) >> 2];
+    }
+    u32 i = (off - 0x680) >> 2;   /* the vector matrix, 3x3 */
+    return (u32)vec[(i / 3) * 4 + i % 3];
+}
 
 u32 gpu3d_read(u32 off) {
     diag_hit(DIAG_3D_READ);
-    (void)off;
-    return 0;
+    return result_word(off & ~3u) >> ((off & 2) * 8);
 }
 
 /* CLEAR_COLOR (0x04000350): colour in bits 0-14, alpha in bits 16-20. */
@@ -168,5 +793,6 @@ void gpu3d_describe(char *out, size_t size) {
     u64 other = 0;
     for (int c = 0; c < 256; c++)
         if (!param_count[c] && c != 0x11 && c != 0x15 && c != 0x41 && c != 0) other += cmd_counts[c];
-    if (other && n + 40 < size) snprintf(out + n, size - n, "%sinconnues %llu", n ? ", " : "", (unsigned long long)other);
+    if (other && n + 40 < size) n += (size_t)snprintf(out + n, size - n, "%sinconnues %llu", n ? ", " : "", (unsigned long long)other);
+    if (n + 60 < size) snprintf(out + n, size - n, " ; banques de textures remises %llu fois", (unsigned long long)tex_gen_bumps);
 }

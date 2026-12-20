@@ -90,11 +90,17 @@ void io_set_keys(u16 keyinput);
 bool io_irq_pending(void);       /* IME && (IE & IF) */
 bool io_irq_waiting(void);       /* IE & IF, whatever IME says: ends a halt */
 u32 io_reg16(u32 off);           /* stored value of a register (offset from 0x04000000) */
+const u16 *io_regs16(u32 off);   /* where the registers from that offset are stored */
 
 /* ---- gpu2d.c ---- */
 /* Pictures of the two 2D engines (A, B), 256x192, DS colours (15 bits, red in the low bits). */
 extern u16 g_screen[2][192 * 256];
-void gpu2d_line(int line);               /* draws a visible line of both engines */
+void gpu2d_init(void);                   /* the drawing thread, on the New 3DS */
+void gpu2d_line(int line);               /* HBlank of a visible line: drawn now or by the thread */
+void gpu2d_vblank(void);                 /* VBlank: waits for the thread to finish the frame */
+bool gpu2d_async(void);                  /* lines drawn by the thread */
+bool gpu2d_skip_helps(void);             /* not drawing a frame would let the game catch up */
+u64 gpu2d_take_worker_ticks(void);       /* the thread's drawing time since the last call */
 extern bool g_gpu2d_skip;                /* frame not drawn (frame skipping, set by the platform) */
 void gpu2d_affine_written(u32 off);      /* the game wrote a BG reference point */
 int gpu2d_top_engine(void);              /* engine shown on the top screen (POWCNT1 bit 15) */
@@ -103,10 +109,15 @@ void gpu2d_describe(void);               /* state of both engines, in the log */
 /* ---- gpu3d.c ---- */
 /* The geometry engine receives the game's 3D commands. For now it only decodes and counts
  * them (nothing is drawn yet); the counts go to the session report. */
+void gpu3d_init(void);
 void gpu3d_fifo_write(u32 word);         /* GXFIFO (0x04000400): packed commands and their parameters */
 void gpu3d_port_write(u32 off, u32 word); /* a command port (0x04000440-0x040005FF) */
 void gpu3d_frame(void);                  /* once per frame, at VBlank */
 u32 gpu3d_read(u32 off);                 /* results the game reads back (0x04000620-0x040006A3) */
+u32 gpu3d_gxstat(void);                  /* GXSTAT (0x04000600) */
+void gpu3d_gxstat_write(u32 value);      /* bit 15: clears the matrix stack error */
+u32 gpu3d_ram_count(void);               /* RAM_COUNT (0x04000604): polygons and vertices of the frame */
+void gpu3d_vram_changed(void);           /* VRAMCNT changed: textures may have changed */
 u16 gpu3d_clear_color(void);             /* colour of the empty 3D picture, bit 15 = opaque */
 void gpu3d_describe(char *out, size_t size);   /* commands seen, by name, for the report */
 
@@ -133,6 +144,10 @@ enum {
     DIAG_3D_TEST,         /* box, position or vector tests (results the game reads back) */
     DIAG_3D_READ,         /* reads of 3D results (matrices, tests) */
     DIAG_3D_SHOWN,        /* lines where the 3D layer (BG0) is on screen */
+    DIAG_3D_WIREFRAME,    /* wireframe polygons (alpha 0), not drawn */
+    DIAG_3D_CLEAR_BITMAP, /* rear plane from a bitmap (DISP3DCNT bit 14), not drawn */
+    DIAG_3D_LIST_FULL,    /* polygons beyond the polygon memory, dropped */
+    DIAG_3D_ANTIALIAS,    /* anti-aliasing asked (DISP3DCNT bit 4), not done */
     DIAG_CAPTURE,         /* display capture (DISPCAPCNT) */
     DIAG_MOSAIC,          /* mosaic on a displayed layer */
     DIAG_MAIN_MEM_DISPLAY,/* display from main memory */
@@ -179,6 +194,15 @@ void diag_wait(u64 ticks);          /* host time the platform spent waiting (not
 /* Screens and VRAM to files, noted in the report; returns the capture number (0: failed). */
 int diag_capture(const char *why);
 void diag_close(const char *why);   /* final report (end of the run, or fatal error) */
+const char *diag_session_name(void); /* "2026-12-20_14h03m22", or NULL before diag_open */
+const char *diag_session_dir(void);  /* its folder, or NULL */
+void diag_flush(void);               /* writes out what the session files hold in memory */
+
+/* Live copy of the session folder on the PC (3DS: net_3ds.c; nothing on PC): bytes added at
+ * the end of a session file, or a file of the session written whole. */
+void live_append(const char *name, const void *data, size_t size);
+void live_file(const char *name);
+bool diag_is_session_name(const char *name);   /* the name of a session folder */
 
 /* Local time <-> seconds since 1970 (no time zone: the DS clock has none). */
 s64 diag_days_from_civil(int y, int m, int d);
@@ -191,6 +215,8 @@ void diag_civil(s64 seconds, int *y, int *mo, int *d, int *h, int *mi, int *s, i
 #define CYCLES_PER_FRAME (CYCLES_PER_LINE * LINES_PER_FRAME)
 u64 time_now(void);
 void time_advance_to(u64 when);
+extern u32 g_irq_count;          /* interrupts taken (cpu.c) */
+extern u32 g_thread_switches;    /* switches between the game's threads (threads.c) */
 void time_halt(void);            /* wait for an interrupt (BIOS Halt, CP15 wait) */
 extern u64 g_frame;
 
@@ -202,14 +228,28 @@ extern const u64 g_host_tick_hz;
  * spent halted (waiting for an interrupt). profile_report sums them up every 60 frames into
  * g_prof_summary, for the screen and the log. */
 enum { PROF_GPU2D, PROF_GPU3D, PROF_INTERP, PROF_PRESENT, PROF_COUNT };
+
+/* Phases of the runtime for the sampling profiler (g_prof_fn holds the number instead of a
+ * function while in them; sampler_3ds.c names them). */
+enum { PH_GPU3D = 1, PH_GPU2D, PH_WAIT_2D, PH_VBLANK, PH_WAIT_VBLANK, PH_INTERP, PH_EVENTS, PH_COUNT };
+/* What the two threads of the New 3DS's third core are doing, for the sampler (sampler_3ds.c):
+ * the 2D's thread (gpu2d.c) goes first, the 3D's (render3d.c, pica3d.c) runs when it waits. */
+enum { C2_IDLE, C2_2D_LINES, C2_2D_PICTURES, C2_3D_POLYGONS, C2_3D_GPU, C2_3D_AFTER, C2_COUNT };
+extern volatile u8 g_core2_2d, g_core2_3d;
+#define PROF_PHASE(id) void (*const prof_saved_)(void) = g_prof_fn; g_prof_fn = (void (*)(void))(uintptr_t)(id)
+#define PROF_END() (g_prof_fn = prof_saved_)
 extern u64 g_prof_ticks[PROF_COUNT];
 extern u64 g_halted_cycles;
 extern char g_prof_summary[96];
+
+/* ---- arm7.c ---- */
+void arm7_redirect_save(const char *path);   /* save writes go there from now on */
 
 /* ---- cart.c ---- */
 bool cart_open(const char *rom_path);
 void cart_read(u32 offset, void *dst, u32 size);
 u32 cart_size(void);
+void cart_describe(char *out, size_t size);   /* for the report */
 u32 cart_chip_id(void);
 
 /* ---- dispatch.c / threads.c / bios.c ---- */

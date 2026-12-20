@@ -12,9 +12,19 @@ modèle au fur et à mesure (un émulateur ne la mesure pas).
 - [x] Lecture de la ROM : en-tête, tables d'overlays, système de fichiers
 - [x] Décompression de l'ARM9 et des overlays (vérifiée sur les 35 overlays)
 - [x] Vérification de la ROM par SHA-1 (`config/game.toml`)
+- [x] Trois versions du jeu (20/12/2026) : européenne (YDQP), américaine (YDQE), japonaise
+      (YDQJ), reconnues au code de l'en-tête puis vérifiées par SHA-1. Chacune a sa liste de
+      fonctions (`config/functions/`, de dqix-decomp), ses adresses dans `config/game.toml`
+      (fonctions remplacées, adresses du runtime, écrites dans `build/gen/version.c`), son
+      dossier de fabrication (`build/`, `build/usa/`, `build/jpn/`), son dossier sur la carte SD
+      et son titre sur le menu HOME. Vérifié sur PC : les versions américaine et japonaise
+      vont jusqu'à la scène d'introduction après la création du personnage. Piège réglé pour la
+      japonaise : le premier contrôle anti-copie (`021D9B60`) était pris pour une fonction de
+      l'overlay 30 à la même adresse ; les entrées des trois contrôles sont maintenant déclarées
+      dans l'overlay 29 pour chaque version
 - [x] Décodeur d'instructions ARM et Thumb (ARMv5TE), identique à objdump de devkitARM sur
       les 726 528 instructions exécutables du jeu (`check-decoder`)
-- [x] Liste des fonctions importée de dqix-decomp (`config/functions.tsv`) et complétée par
+- [x] Liste des fonctions importée de dqix-decomp (`config/functions/eur.tsv`) et complétée par
       l'analyse : 14 809 fonctions, dont 33 ajoutées
 - [x] Analyse de flot : code et données séparés, 441 tables de sauts, aucune cible inconnue
 - [x] Overlay 29 (anti-copie chiffré) identifié : laissé à l'interpréteur
@@ -74,15 +84,21 @@ permanence et refermait l'écran titre.
 - [x] Fenêtre SDL3 sur PC, captures PNG et état des moteurs pour les essais
 - [x] Commandes et écran tactile (clavier, souris)
 - [x] Interruption du FIFO géométrique (le jeu attendait la fin de ses envois 3D)
-- [ ] Moteur 3D : traitement des commandes, puis rendu. Depuis le 20/12/2026, les commandes
-      (paquets du FIFO, ports, DMA) sont décodées et comptées (`runtime/src/gpu3d.c`), et la
-      couche 3D montre la couleur de fond 3D (`CLEAR_COLOR`) au lieu du fond magenta du jeu.
-      Mesuré : la scène d'ouverture envoie environ 700 polygones par image 3D (976 au plus),
-      avec des tests de boîte et des lectures de matrices dont le jeu se sert ; restent les
-      matrices, l'éclairage, le découpage, le rendu et les résultats des tests
+- [x] Moteur 3D (20/12/2026) : moteur géométrique de la DS en virgule fixe, exact
+      (`runtime/src/gpu3d.c` : matrices et piles, éclairage, coordonnées de texture,
+      triangles, quadrilatères et bandes, faces cachées, découpage, tests de boîte, de position
+      et de vecteur, GXSTAT et RAM_COUNT), et rendu logiciel (`runtime/src/render3d.c` :
+      tampon Z ou W, couleurs et textures corrigées en perspective, les sept formats de
+      texture, modulation, décalque, toon et surbrillance, test et mélange alpha, ombres,
+      contours, brouillard ; textures décodées en cache). La couche 3D est mélangée à la 2D avec
+      son alpha. Vérifié sur PC avec une session de la console rejouée : village, cinématiques,
+      combat. Sur PC, 1,3 ms par image 3D pour 1 800 polygones (environ 150 000 pixels
+      remplis) ; une division tous les 16 pixels, le reste en virgule fixe, pour l'ARM11
+- [ ] 3D : anticrénelage, polygones en fil de fer, fond 3D tiré d'une image, lignes (comptés
+      dans le rapport quand le jeu s'en sert)
 
 **Résultat :** logos, générique d'ouverture, écran titre, menus et création du personnage
-s'affichent et répondent aux boutons (image 2000 environ). Ce qui est en 3D manque. Depuis le
+s'affichent et répondent aux boutons (image 2000 environ). Depuis le 20/12/2026, la 3D aussi. Depuis le
 19/12/2026, la création du personnage est suivie de son chargement, puis de la première scène
 (texte « Hé ho ! Il y a quelqu'un, là-haut ? ») : le jeu attendait l'horloge de l'ARM7, puis
 ne trouvait pas les données de la console décrites en phase 2.
@@ -103,7 +119,22 @@ La vidéo d'ouverture (Mobiclip, overlay 16) se lit déjà, en VRAM affichée di
 - [ ] Même mesure sur Old 3DS
 - [x] Les deux écrans DS sur la console (rendu 2D logiciel copié dans les framebuffers),
       vitesse au-dessus, journal en touchant l'écran du bas hors de l'image
-- [ ] Rendu sur PICA200 (citro3d) : 2D en textures si le logiciel est trop lent, 3D, effets DS
+- [x] 3D sur la console : la liste de polygones de chaque image est dessinée sur le troisième
+      cœur de la New 3DS pendant que le jeu continue (une image de décalage, invisible) ; sur
+      Old 3DS, à la VBlank. Le temps de dessin de chaque image 3D est mesuré (`vitesse.csv`,
+      rapport : « dessin 3D »)
+- [x] 3D sur la PICA200 (20/12/2026, `runtime/src/pica3d.c`, citro3d) : les polygones de la
+      liste DS, déjà transformés et découpés par `gpu3d.c`, sont envoyés tels quels (shader de
+      passage `runtime/shaders/gx.v.pica`) ; textures décodées en cache (RGBA5551, RGBA8 pour
+      A3I5/A5I3), tampon Z ou W, test et mélange alpha, translucides triés comme la DS. L'image,
+      la profondeur et le stencil (ID de polygone, brouillard) sont relus pour que contours,
+      brouillard et mélange avec la 2D restent ceux de `render3d.c`. Un test au démarrage
+      vérifie le sens des lignes, des textures et du stencil ; s'il échoue, rendu logiciel.
+      Test réussi sur New 3DS le 20/12/2026 : toutes les images 3D passent par la puce
+- [x] 2D sur le troisième cœur de la New 3DS (20/12/2026) : à chaque HBlank, le jeu ne fait que
+      copier les registres de la ligne ; un thread dessine les lignes et convertit les images
+      pour les écrans ; à la VBlank, le jeu attend la dernière ligne. Sur PC et Old 3DS, le
+      dessin reste immédiat (images identiques au pixel près)
 - [ ] Son via le DSP, sur un cœur séparé
 - [ ] Commandes, écran tactile, mise en veille, bouton HOME
 
@@ -123,8 +154,33 @@ La vidéo d'ouverture (Mobiclip, overlay 16) se lit déjà, en VRAM affichée di
       - copie vers les écrans par bandes de 16 colonnes, sans table de couleurs ;
       - en retard, une image sur deux au plus n'est pas dessinée ;
       - une ligne d'état détaille le temps par image (2D, affichage, charge de la DS).
-      Reste à mesurer sur la console. Si ce n'est pas assez, la piste suivante est le rendu 2D
-      sur un autre cœur du New 3DS. Profileur PC : `DQIX_PROFILE=<fichier>`, puis
+      Mesuré sur New 3DS le 20/12/2026 (3D en logiciel) : 33,9 ms par image dans les champs
+      (jeu 25, 2D 6,6, affichage 2,2), soit la moitié de la vitesse ; 17,9 ms en combat.
+      Depuis :
+      - 3D sur la puce graphique, 2D sur le troisième cœur (phase 5) ;
+      - le thread du chargeur en arrière-plan du jeu (`BackgroundLoaderThreadFunction`)
+        interrogeait son état environ 2 000 fois par image en attendant le thread principal :
+        un appel qui ne change rien laisse maintenant le temps aller jusqu'à la prochaine
+        interruption, comme l'instruction Halt (`hook_BackgroundLoaderThread`, threads.c).
+        Sur PC, 60 % de temps en moins dans le code du jeu, images identiques ;
+      - un appel direct ne sauvegarde et ne recharge plus que les registres que la fonction
+        appelée (et celles qu'elle appelle directement) peut toucher (`_call_registers`,
+        recomp.py) : code 7 % plus petit, mémoire identique au bit près sur deux sessions
+        rejouées ;
+      - le rapport donne le temps par thread du jeu, et sur New 3DS un profileur par
+        échantillonnage (`runtime/src/sampler_3ds.c`, troisième cœur) liste les fonctions du
+        jeu où va le temps (option CMake `DQIX3DS_PROFILE_FUNCTIONS`), et à quoi sert le
+        troisième cœur ;
+      - la ROM est lue sur la carte SD par morceaux de 64 Kio gardés en mémoire (`cart.c`) : le
+        jeu la demande par blocs de 512 octets, et chaque lecture de la carte coûtait un appel au
+        système (548 lectures au lieu de plus de 19 000 sur une session) ;
+      - après la puce graphique, contours, brouillard et conversion de l'image se font en une
+        seule passe (`finish_gpu`, render3d.c), vérifiée identique au pixel près sur PC ;
+      - les copies DMA de mémoire à mémoire se font par pages entières.
+      Mesuré sur New 3DS le 20/12/2026 avec la puce graphique : 20 à 25 ms par image dans les
+      champs et en combat. Le cœur du jeu attend la 2D un tiers du temps : il calcule l'image
+      puis attend que le troisième cœur la dessine. Piste suivante : dessiner chaque image
+      pendant que le jeu calcule la suivante. Profileur PC : `DQIX_PROFILE=<fichier>`, puis
       `tools/profile.py`
 - [x] `.cia` avec icône et titre tirés de ta ROM (bannière : le haut de l'écran titre, logo dans
       les 5 langues du jeu), installé et lancé sur New 3DS ; depuis le 19/12/2026, c'est la
@@ -156,6 +212,19 @@ de l'horloge de départ (l'horloge DS suit ensuite le temps du jeu) et des entr�
 `python dqix3ds.py replay <session>` rejoue sur PC une session de la console, image pour image,
 et compare les empreintes de la mémoire (vérifié identique d'une exécution à l'autre sur PC ;
 reste à le vérifier entre la console et le PC).
+
+Sur la console, la session se recopie en direct sur le PC par le Wi-Fi tant que le PC est en
+mode Wi-Fi (`runtime/src/net_3ds.c` ↔ `tools/dqix3ds/reports.py`, dans `build/rapports/`) : le
+PC s'annonce en UDP (port 8644), la console s'y connecte en TCP et envoie le dossier puis chaque
+ajout, à la VBlank, sans jamais bloquer le jeu. Validé sur New 3DS le 20/12/2026.
+
+Par la même liaison, le PC peut piloter la console (`python dqix3ds.py console ...`,
+`tools/dqix3ds/pilot.py`) : touches, captures, relance, installation d'une nouvelle version
+(AM, puis relance de l'application). Commandes signées en HMAC-SHA256 avec une clé propre au
+PC qui fabrique (`build/pilotage.key`, intégrée au `.cia`), un nonce par liaison et un compteur ;
+la partie s'enregistre alors à part (`dqix_pilote.sav`). Testé côté PC avec une fausse console
+(`tools/tests/test_pilot.py`). Validé sur New 3DS le 20/12/2026 (installation et relance d'une
+nouvelle version, touches, captures).
 
 ## Outils
 

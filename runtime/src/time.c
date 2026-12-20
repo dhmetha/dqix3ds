@@ -62,6 +62,7 @@ static u64 next_event(void) {
 }
 
 void time_advance_to(u64 when) {
+    PROF_PHASE(PH_EVENTS);
     /* While events are processed, time_now() is exactly the event's time. */
     now_base = time_now();
     budget_start = g_budget = 0;
@@ -79,6 +80,7 @@ void time_advance_to(u64 when) {
     if (slice > MAX_SLICE) slice = MAX_SLICE;
     if (slice < 1) slice = 1;
     budget_start = g_budget = (s32)slice;
+    PROF_END();
 }
 
 u64 time_next_event(void) { return next_event(); }

@@ -12,8 +12,9 @@ BasicInfo:
 
 TitleInfo:
   Category                : Application
-  # Title ID 000400000FD90900, in the range homebrew applications use.
-  UniqueId                : 0xFD909
+  # Title ID 000400000FD90900 for the European version, in the range homebrew applications use;
+  # each version has its own (unique_id in config/game.toml, given by cia.py: -DUNIQUE_ID=...).
+  UniqueId                : $(UNIQUE_ID)
 
 Option:
   UseOnSD                 : true

@@ -7,6 +7,10 @@ start with the same inputs, so it goes through the same frames: the screens at t
 captures can be looked at on PC, with the debugging tools of the PC (logs, VRAM dumps,
 profiler). The fingerprints of main RAM, taken every 600 frames on both sides, show whether the
 two runs stayed identical and, if not, from where they differ.
+
+The session names the version of the game it ran (jeu= in session.txt; the European one for
+sessions older than that line): replay takes a ROM of that version and the PC program built
+from it, which it builds first if there is none yet.
 """
 
 from __future__ import annotations
@@ -17,8 +21,9 @@ import shutil
 import subprocess
 from pathlib import Path
 
+from . import versions
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
-PC_EXE = REPO_ROOT / "build" / "pc" / ("dqix3ds.exe" if os.name == "nt" else "dqix3ds")
 REPLAY_DIR = REPO_ROOT / "build" / "replay"
 
 
@@ -68,9 +73,10 @@ def last_input_frame(keys: Path) -> int:
     return last
 
 
-def find_rom() -> Path | None:
+def find_rom(code: str) -> Path | None:
+    """The ROM of this version at the root of the repository or in roms/, if there is one."""
     for folder in (REPO_ROOT, REPO_ROOT / "roms"):
-        roms = sorted(folder.glob("*.nds")) if folder.exists() else []
+        roms = versions.find_roms([folder]).get(code, [])
         if len(roms) == 1:
             return roms[0]
     return None
@@ -82,11 +88,25 @@ def replay(session: Path, rom: Path | None, until: int | None, extra_frames: lis
     keys = session / "touches.txt"
     if not keys.exists():
         raise ReplayError(f"pas de touches.txt dans {session}")
-    rom = rom or find_rom()
+    all_versions = versions.all_versions()
+    code = info.get("jeu", versions.DEFAULT_CODE)   # sessions made before the line existed: European only
+    version = all_versions.get(code)
+    if version is None:
+        raise ReplayError(f"session d'une version du jeu inconnue : {code}")
+    rom = rom or find_rom(code)
     if not rom or not rom.exists():
-        raise ReplayError("ROM introuvable : donne-la avec --rom")
-    if not PC_EXE.exists():
-        raise ReplayError(f"{PC_EXE} n'existe pas : fabrique d'abord la version PC (python dqix3ds.py build <rom> --target pc)")
+        raise ReplayError(f"ROM de la {version.label} introuvable : donne-la avec --rom")
+    rom_code = versions.header_code(rom)
+    if rom_code != code:
+        raise ReplayError(f"{rom} n'est pas la {version.label} de la session (c'est {rom_code})")
+    from .build import BuildError, build, program_path
+    exe = program_path(version, "pc")
+    if not exe.exists():
+        print(f"Pas encore de version PC pour la {version.label} : fabrication.")
+        try:
+            build(rom, target="pc")
+        except BuildError as e:
+            raise ReplayError(str(e)) from e
 
     console_prints = read_fingerprints(session / "empreintes.txt")
     captures = read_captures(keys)
@@ -113,13 +133,13 @@ def replay(session: Path, rom: Path | None, until: int | None, extra_frames: lis
         env["DQIX_RTC"] = info["horloge"]
     if shots:
         env["DQIX_SHOTS"] = ",".join(str(f) for f in shots)
-    cmd = [str(PC_EXE), str(rom), "--save", str(save), "--lang", info.get("langue", "2")]
+    cmd = [str(exe), str(rom), "--save", str(save), "--lang", info.get("langue", "2")]
     if info.get("nom"):
         cmd += ["--name-utf16", info["nom"]]
     if not window:
         cmd.append("--headless")
 
-    print(f"Session {session.name} ({info.get('plateforme', '?')}), horloge {info.get('horloge', '?')}, "
+    print(f"Session {session.name} ({info.get('plateforme', '?')}, {version.label}), horloge {info.get('horloge', '?')}, "
           f"{len(captures)} capture(s) ; rejeu jusqu'à l'image {until}")
     with open(out / "stderr.txt", "w", encoding="utf-8", errors="replace") as err:
         proc = subprocess.run(cmd, cwd=out, env=env, stderr=err)

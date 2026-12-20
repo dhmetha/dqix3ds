@@ -1,0 +1,20 @@
+; Vertex shader of the 3D on the 3DS's GPU (pica3d.c). The DS's vertices arrive already
+; transformed and clipped by the geometry engine (gpu3d.c): the position goes through as it is,
+; the colour comes as bytes (0-255) and leaves as 0-1, the texture coordinates go through.
+
+.constf scale(0.0039215686, 0.0039215686, 0.0039215686, 0.0039215686)
+
+.out outpos position
+.out outclr color
+.out outtc0 texcoord0
+
+.alias inpos v0
+.alias inclr v1
+.alias intc0 v2
+
+.proc main
+	mov outpos, inpos
+	mul outclr, scale, inclr
+	mov outtc0, intc0
+	end
+.end

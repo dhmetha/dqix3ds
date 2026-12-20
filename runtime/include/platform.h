@@ -20,6 +20,26 @@ _Noreturn void runtime_run(const BootOptions *opt);
  * and the pen, as a pixel of the DS bottom screen (256x192). */
 void input_set(u32 buttons, bool touching, int x, int y);
 
+/* 3DS, link with the PC over Wi-Fi (net_3ds.c). net_init starts the network and listens for
+ * the PC; live_frame, once per frame, keeps the live copy of the session going; live_flush
+ * sends what is still waiting (up to max_frames frames) and says whether all of it went;
+ * reports_send sends the session folders not sent yet in `diag_dir`, and `current`, while
+ * `refresh` redraws the screens, and says whether the PC got them. */
+void net_init(void);
+void net_exit(void);
+const char *net_status(int *color);   /* one line for the screen; color: 0 grey, 1 green, 2 red */
+void live_frame(void);
+bool live_flush(int max_frames);
+bool reports_send(const char *diag_dir, const char *current, void (*refresh)(void));
+/* Remote control by the PC over the live link (net_3ds.c): pilot_input adds the keys the PC
+ * sent for this frame (true if it did); pilot_take_action gives what the PC asked for. */
+enum { PILOT_NONE, PILOT_CAPTURE, PILOT_RESTART, PILOT_QUIT };
+bool pilot_input(u32 *buttons, bool *touch, int *tx, int *ty);
+int pilot_take_action(void);
+/* The 2D thread (gpu2d.c, New 3DS) has drawn a frame: its pictures go to the screens' back
+ * buffers from that thread, the VBlank then only adds the text. */
+void platform_pictures(int top_engine);
+
 /* The interpreter self-test runs at frame 30 when this is set (selftest.c). */
 extern bool g_selftest_interp;
 
