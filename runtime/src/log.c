@@ -1,0 +1,56 @@
+/* Log: shown by the platform (terminal, or the 3DS bottom screen) and written to a file. */
+
+#include <stdio.h>
+#include <stdlib.h>
+
+#include "platform.h"
+
+int g_log_level = LOG_INFO;
+static FILE *log_file;
+
+static const char *level_names[] = {"ERREUR", "attention", "info", "debug", "trace"};
+
+void log_open(const char *path) {
+    log_file = fopen(path, "w");
+    if (!log_file) platform_log(LOG_WARN, "journal", "impossible d'ouvrir le fichier du journal");
+}
+
+static void vlog(int level, const char *cat, const char *fmt, va_list ap) {
+    char msg[1024];
+    vsnprintf(msg, sizeof msg, fmt, ap);
+    if (level <= g_log_level) platform_log(level, cat, msg);
+    if (log_file) {
+        fprintf(log_file, "[%6llu] %-9s %-8s %s\n", (unsigned long long)g_frame, level_names[level], cat, msg);
+        if (level <= LOG_WARN) fflush(log_file);
+    }
+}
+
+const char *log_level_name(int level) { return level_names[level]; }
+
+void log_flush(void) {
+    if (log_file) fflush(log_file);
+}
+
+void log_msg(int level, const char *cat, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vlog(level, cat, fmt, ap);
+    va_end(ap);
+}
+
+void fatal(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    char msg[1024];
+    vsnprintf(msg, sizeof msg, fmt, ap);
+    va_end(ap);
+    log_msg(LOG_ERROR, "fatal", "%s", msg);
+    char why[1100];
+    snprintf(why, sizeof why, "arrêt sur erreur : %s", msg);
+    diag_close(why);
+    if (log_file) {
+        fclose(log_file);
+        log_file = NULL;
+    }
+    platform_exit(1);
+}

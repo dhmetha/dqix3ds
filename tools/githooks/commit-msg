@@ -1,0 +1,10 @@
+#!/bin/sh
+# Publication guard (tools/publish_guard.py). Enabled by: git config core.hooksPath tools/githooks
+guard="$(dirname "$0")/../publish_guard.py"
+for py in python py python3; do
+    if command -v "$py" >/dev/null 2>&1 && "$py" -c "import sys; sys.exit(sys.version_info < (3, 8))" 2>/dev/null; then
+        exec "$py" "$guard" commit-msg "$@"
+    fi
+done
+echo "publish-guard : Python 3 introuvable, commit-msg refusé." >&2
+exit 1

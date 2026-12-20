@@ -1,0 +1,35 @@
+/* Between the common runtime and each platform (PC: main_pc.c, 3DS: main_3ds.c). */
+#pragma once
+
+#include "runtime.h"
+
+typedef struct {
+    const char *rom_path;     /* the user's own dump of the game */
+    const char *save_path;    /* raw save memory (.sav), created if missing */
+    int language;             /* DS firmware language: 0 ja, 1 en, 2 fr, 3 de, 4 it, 5 es */
+    u16 user_name[10];        /* firmware user name (UTF-16), empty for a default one */
+    s64 clock;                /* the console's clock at the start (seconds since 1970, local time):
+                                 the DS clock then follows the game's own time (arm7.c) */
+} BootOptions;
+
+/* boot.c: loads the game like the DS cartridge loader and firmware do, then runs it. Does not
+ * return: the platform gets control back through platform_vblank, once per frame. */
+_Noreturn void runtime_run(const BootOptions *opt);
+
+/* Buttons in NitroSDK order (bit 0 A, B, Select, Start, Right, Left, Up, Down, R, L, X, bit 11 Y)
+ * and the pen, as a pixel of the DS bottom screen (256x192). */
+void input_set(u32 buttons, bool touching, int x, int y);
+
+/* The interpreter self-test runs at frame 30 when this is set (selftest.c). */
+extern bool g_selftest_interp;
+
+/* ---- provided by each platform ---- */
+
+/* Once per DS frame, at the start of VBlank, on the game's own stack: read the controls, keep
+ * to real time, show the state. */
+void platform_vblank(void);
+/* A log message of a level the user asked to see (log.c also writes every message to the log
+ * file). */
+void platform_log(int level, const char *cat, const char *msg);
+/* Ends the program (after a fatal error when code != 0: shows it first). */
+_Noreturn void platform_exit(int code);

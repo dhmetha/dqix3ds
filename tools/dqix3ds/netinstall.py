@@ -1,0 +1,185 @@
+"""Installing the application on the console over the local network, with FBI's Remote Install.
+
+The PC serves the .cia over HTTP on the local network, and only that file. FBI then fetches it,
+either from a QR code holding its address (Remote Install > Scan QR Code) or from an address
+this module sends it (Remote Install > Receive URLs over the network). The file goes from the
+user's PC to the user's console and nowhere else: like copying it to the SD card.
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import os
+import socket
+import struct
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Callable
+
+DEFAULT_PORT = 8642
+FBI_PORT = 5000                  # FBI's "Receive URLs over the network"
+CIA_URL_NAME = "dqix3ds.cia"
+
+
+def local_addresses() -> list[str]:
+    """IPv4 addresses of this PC on its local networks, the most likely first."""
+    found: list[str] = []
+    try:
+        # Asks the system which interface it would use; a UDP socket sends nothing when connecting.
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("10.255.255.255", 1))
+            found.append(s.getsockname()[0])
+    except OSError:
+        pass
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            found.append(info[4][0])
+    except OSError:
+        pass
+    result = []
+    for a in found:
+        try:
+            ip = ipaddress.ip_address(a)
+        except ValueError:
+            continue
+        if ip.is_loopback or ip.is_link_local or a in result:
+            continue
+        result.append(a)
+    result.sort(key=lambda a: not ipaddress.ip_address(a).is_private)
+    return result or ["127.0.0.1"]
+
+
+class CiaServer:
+    """Serves one file at /dqix3ds.cia while it runs. `events` receives what happens, for the
+    interface: ("start", client, size), ("progress", client, sent, size), ("done", client, size),
+    ("error", client, message)."""
+
+    def __init__(self, cia_path: Path, port: int = DEFAULT_PORT,
+                 events: Callable[..., None] | None = None):
+        self.cia_path = Path(cia_path)
+        self.events = events or (lambda *a: None)
+        self.paused = False            # while a build rewrites the file
+        server = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):   # quiet: events say what matters
+                pass
+
+            def _head(self) -> int | None:
+                if self.path.split("?")[0] != "/" + CIA_URL_NAME:
+                    self.send_error(404)
+                    return None
+                if server.paused or not server.cia_path.is_file():
+                    self.send_error(503, "application en cours de fabrication")
+                    return None
+                size = server.cia_path.stat().st_size
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(size))
+                self.send_header("Content-Disposition", f'attachment; filename="{CIA_URL_NAME}"')
+                self.end_headers()
+                return size
+
+            def do_HEAD(self):
+                self._head()
+
+            def do_GET(self):
+                size = self._head()
+                if size is None:
+                    return
+                client = self.client_address[0]
+                server.events("start", client, size)
+                sent, last = 0, 0.0
+                try:
+                    with open(server.cia_path, "rb") as f:
+                        while chunk := f.read(256 * 1024):
+                            self.wfile.write(chunk)
+                            sent += len(chunk)
+                            now = time.monotonic()
+                            if now - last > 0.25:
+                                server.events("progress", client, sent, size)
+                                last = now
+                    server.events("done", client, size)
+                except OSError as e:
+                    server.events("error", client, str(e))
+
+        self.httpd = None
+        for p in (port, 0):            # the usual port, or any free one
+            try:
+                self.httpd = ThreadingHTTPServer(("0.0.0.0", p), Handler)
+                break
+            except OSError:
+                continue
+        if self.httpd is None:
+            raise OSError("impossible d'ouvrir un port réseau")
+        self.httpd.daemon_threads = True
+        self.port = self.httpd.server_address[1]
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+
+    def url(self, address: str) -> str:
+        return f"http://{address}:{self.port}/{CIA_URL_NAME}"
+
+    def close(self) -> None:
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+def send_to_fbi(console_ip: str, url: str, timeout: float = 10.0) -> None:
+    """Hands `url` to FBI waiting in "Receive URLs over the network" (the protocol of FBI's own
+    servefiles.py): a big-endian length, the URLs one per line, then FBI answers one byte
+    once it has them."""
+    payload = url.encode("ascii")
+    with socket.create_connection((console_ip, FBI_PORT), timeout=timeout) as s:
+        s.sendall(struct.pack("!L", len(payload)) + payload)
+        s.settimeout(None)            # FBI answers when the user has confirmed the install
+        s.recv(1)
+
+
+def default_cia() -> Path:
+    return Path(__file__).resolve().parents[2] / "build" / "sd" / "cias" / CIA_URL_NAME
+
+
+def cmd_serve(args) -> int:
+    """python dqix3ds.py serve [--send IP]: serves the last application built, shows the QR code."""
+    from .qr import qr_matrix, terminal_lines
+
+    cia = default_cia()
+    if not cia.is_file():
+        print(f"Pas d'application à installer ({cia}) : lance d'abord `python dqix3ds.py build <rom.nds>`.")
+        return 1
+
+    def events(kind, client, *rest):
+        if kind == "start":
+            print(f"La console {client} télécharge l'application ({rest[0] / 2**20:.0f} Mio)…", flush=True)
+        elif kind == "done":
+            print(f"Envoyée à {client}. FBI l'installe.", flush=True)
+        elif kind == "error":
+            print(f"Envoi interrompu ({client}) : {rest[0]}", flush=True)
+
+    server = CiaServer(cia, args.port, events)
+    addresses = local_addresses()
+    url = server.url(args.address or addresses[0])
+    if os.name == "nt":
+        os.system("")                 # turns on ANSI colours in the Windows console
+    print("\n".join(terminal_lines(qr_matrix(url))))
+    print(f"\n{url}\n")
+    if len(addresses) > 1 and not args.address:
+        print("Autres adresses de ce PC : " + ", ".join(addresses[1:]) + " (--address pour en choisir une)")
+    print("Sur la console, dans FBI : Remote Install > Scan QR Code, puis vise ce code.")
+    if args.send:
+        print(f"Envoi de l'adresse à FBI sur {args.send} (Remote Install > Receive URLs over the network)…")
+        try:
+            send_to_fbi(args.send, url)
+        except OSError as e:
+            print(f"La console ne répond pas ({e}) : FBI attend-il dans « Receive URLs over the network » ?")
+    print("Ctrl+C pour arrêter.")
+    try:
+        while True:
+            time.sleep(1)
+    except KeyboardInterrupt:
+        pass
+    server.close()
+    return 0

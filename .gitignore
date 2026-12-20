@@ -1,0 +1,52 @@
+# Nothing from the game, from Nintendo or from the user's console ever goes into the repository:
+# everything is built locally from the user's own dump. The repository holds only tools, the
+# runtime and facts about the game (addresses, names, the ROM's SHA-1).
+
+# Everything produced from the ROM: extracted and generated code, builds, the .cia, replays
+build/
+
+# The user's game, saves and archives that may hold them
+roms/
+*.nds
+*.NDS
+*.srl
+*.dsi
+*.sav
+*.SAV
+*.dsv
+*.duc
+*.zip
+*.7z
+*.rar
+
+# Console firmware, BIOS, keys
+*.bin
+*.key
+aes_keys.txt
+seeddb.bin
+
+# Applications made from the game (they contain it)
+*.cia
+*.3dsx
+*.3ds
+*.cxi
+*.cfa
+*.elf
+*.smdh
+*.bnr
+
+# Runs of the runtime outside build/: session folders (save, console name, screens of the
+# game, VRAM dumps), screenshots, logs, profiles
+diag/
+shot_*.png
+vram_*.bin
+capture_*
+*.log
+
+# Python, editors, local settings
+__pycache__/
+*.pyc
+.venv/
+.vscode/
+.idea/
+.claude/settings.local.json

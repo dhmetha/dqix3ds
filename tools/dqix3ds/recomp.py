@@ -1,0 +1,706 @@
+"""Recompiler: turns every analyzed function into a C function.
+
+The generated code follows the machine closely. Each DS register is a C local (`r0`..`r14`)
+and each condition flag too (`fn`, `fz`, `fc`, `fv`); the compiler keeps them in host
+registers. The shared CPU state (`cpu` in the runtime) is only touched where another piece of
+code can see it: `S()` stores the locals into it before a call, a return or a runtime
+service, `L()` reloads them after. r15 is never a variable: an instruction that reads it gets
+its address as a constant.
+
+- Direct calls become C calls, branches inside a function become `goto`.
+- Indirect calls and jumps go through `rt_call`, which finds the C function for an address
+  (choosing the overlay loaded at that moment) or hands the address to the interpreter.
+- Jump tables become `switch` statements.
+- Backward branches count down an instruction budget (`TICK`): when it runs out, the runtime
+  catches up with the hardware (timers, display, interrupts) at a point where `cpu` is exact.
+- A function listed in `[hooks]` of the game config is replaced by a runtime function; its
+  original code is still generated, under the `O_` prefix.
+
+Output: `funcs.h` (prototypes), one C file per batch of functions, and `table.c` (address ->
+function tables per module, overlay regions and the words that tell which overlay is loaded).
+"""
+
+from __future__ import annotations
+
+import bisect
+import json
+from collections import defaultdict
+from dataclasses import dataclass
+from pathlib import Path
+
+from .analysis import Analysis, FunctionInfo, JumpTable, Program
+from .arm import AL, ASR, LR, LSL, LSR, PC, ROR, RRX, SP, Flow, Insn, format_insn
+from .functions import Function
+
+COND = {
+    0: "fz", 1: "!fz", 2: "fc", 3: "!fc", 4: "fn", 5: "!fn", 6: "fv", 7: "!fv",
+    8: "(fc && !fz)", 9: "(!fc || fz)", 10: "(fn == fv)", 11: "(fn != fv)",
+    12: "(!fz && fn == fv)", 13: "(fz || fn != fv)",
+}
+SHIFT_FN = {LSL: "lsl", LSR: "lsr", ASR: "asr", ROR: "ror"}
+INSNS_PER_FILE = 12000
+
+
+def cname(fn: Function) -> str:
+    return f"F_{fn.module}_{fn.addr:08X}"
+
+
+def hex32(v: int) -> str:
+    return f"0x{v & 0xFFFFFFFF:X}u"
+
+
+class GenError(Exception):
+    pass
+
+
+@dataclass
+class Target:
+    """Where a call or a jump to another function goes: a C function or the dispatcher."""
+    func: Function | None
+    addr: int
+    thumb: bool
+
+    def call(self) -> str:
+        if self.func is not None:
+            return f"{cname(self.func)}();"
+        return f"rt_call({hex32(self.addr | int(self.thumb))});"
+
+
+class FunctionGen:
+    def __init__(self, prog: Program, an: Analysis, fi: FunctionInfo):
+        self.prog = prog
+        self.an = an
+        self.fi = fi
+        self.fn = fi.fn
+        self.mem = prog.modules[fi.fn.module].mem
+        self.out: list[str] = []
+        self.addrs = sorted(fi.insns)
+        self.tables = {jt.addr: jt for jt in fi.jump_tables}
+        self.dynamic = {i.addr for i in fi.dynamic}
+        self.labels = set(fi.labels)
+        for jt in fi.jump_tables:
+            self.labels.update(t for t in jt.targets if t in fi.insns)
+        self.labels.update(fi.local_jumps.values())
+        self.uses_lr_in = False
+        self.continues = False  # the instruction just generated goes on to the next one
+        self.unimplemented = 0
+
+    # -- helpers ----------------------------------------------------------------------------
+
+    def target(self, addr: int, thumb: bool) -> Target:
+        module, _ = self.prog.target_module(self.fn.module, addr)
+        if module is not None and module not in self.an.interpreted:
+            f = self.prog.by_module.get(module, {}).get(addr)
+            if f is not None and f.thumb == thumb:
+                return Target(f, addr, thumb)
+        return Target(None, addr, thumb)
+
+    def reg(self, n: int, i: Insn, pc_extra: int = 0) -> str:
+        if n == PC:
+            return hex32(i.pc_value + pc_extra)
+        return f"r{n}"
+
+    def emit(self, line: str, depth: int = 1) -> None:
+        self.out.append("    " * depth + line)
+
+    def label(self, addr: int) -> str:
+        return f"L_{addr:08X}"
+
+    def shifted(self, i: Insn, need_carry: bool) -> tuple[str, str | None, list[str]]:
+        """Operand 2 of an instruction: (value expression, carry expression, setup statements)."""
+        if i.imm is not None and i.rm < 0:
+            carry = None
+            if need_carry:
+                carry = "fc" if i.rot == 0 else str(i.imm >> 31)
+            return hex32(i.imm), carry, []
+        extra = 4 if i.shift_reg >= 0 else 0
+        rm = self.reg(i.rm, i, extra)
+        if i.shift_reg >= 0:
+            rs = f"({self.reg(i.shift_reg, i, 4)} & 0xFF)"
+            name = SHIFT_FN[i.shift]
+            if need_carry:
+                return "sv", "sc", [f"u32 sc = fc, sv = {name}_c({rm}, {rs}, &sc);"]
+            return f"{name}_r({rm}, {rs})", None, []
+        n = i.shift_imm
+        if i.shift == RRX:
+            carry = f"({rm} & 1)" if need_carry else None
+            return f"(({rm} >> 1) | (fc << 31))", carry, []
+        if i.shift == LSL:
+            if n == 0:
+                return rm, ("fc" if need_carry else None), []
+            return f"({rm} << {n})", (f"(({rm} >> {32 - n}) & 1)" if need_carry else None), []
+        if i.shift == LSR:
+            if n == 32:
+                return "0u", (f"({rm} >> 31)" if need_carry else None), []
+            return f"({rm} >> {n})", (f"(({rm} >> {n - 1}) & 1)" if need_carry else None), []
+        if i.shift == ASR:
+            if n == 32:
+                return f"(u32)((s32){rm} >> 31)", (f"({rm} >> 31)" if need_carry else None), []
+            return f"(u32)((s32){rm} >> {n})", (f"(({rm} >> {n - 1}) & 1)" if need_carry else None), []
+        if i.shift == ROR:
+            return f"ror32({rm}, {n})", (f"(({rm} >> {n - 1}) & 1)" if need_carry else None), []
+        raise GenError(f"décalage inconnu en {i.addr:08X}")
+
+    # -- control flow -----------------------------------------------------------------------
+
+    def leave_to(self, t: Target) -> list[str]:
+        """Jump to another function: the callee returns straight to our caller (or to lr, if
+        the code changed it before jumping)."""
+        self.uses_lr_in = True
+        return ["S();", t.call(), "TAILRET(r14);", "return;"]
+
+    def dynamic_jump(self, value: str) -> list[str]:
+        """Jump to an address known only at run time. Going back to our caller is a return."""
+        self.uses_lr_in = True
+        return [f"u32 t = {value};", "S();", "if ((t ^ lr_in) & ~1u) { rt_call(t); TAILRET(r14); }", "return;"]
+
+    def ret(self, value: str | None) -> list[str]:
+        """Return to the caller. `value` is the address the code jumps to, checked in debug builds."""
+        out = []
+        if value is not None:
+            self.uses_lr_in = True
+            out.append(f"RETCHK({value});")
+        return out + ["S();", "return;"]
+
+    def call_to(self, i: Insn, t: Target) -> list[str]:
+        ret = i.addr + i.size
+        return [f"r14 = {hex32(ret | int(i.thumb))};", "S();", t.call(), "L();"]
+
+    # -- instructions -----------------------------------------------------------------------
+
+    def gen_data_processing(self, i: Insn) -> list[str]:
+        op = i.op
+        logical = op in ("and", "eor", "orr", "bic", "mov", "mvn", "tst", "teq")
+        need_carry = i.setflags and logical
+        b, carry, setup = self.shifted(i, need_carry)
+        a = self.reg(i.rn, i, 4 if i.shift_reg >= 0 else 0) if i.rn >= 0 else None
+        rd = f"r{i.rd}" if 0 <= i.rd < PC else None
+        out = list(setup)
+
+        if logical:
+            res = {"and": f"{a} & {b}", "eor": f"{a} ^ {b}", "orr": f"{a} | {b}", "bic": f"{a} & ~{b}",
+                   "mov": b, "mvn": f"~{b}", "tst": f"{a} & {b}", "teq": f"{a} ^ {b}"}[op]
+            if not i.setflags:
+                return out + [f"{rd} = {res};"]
+            if rd is None and op not in ("tst", "teq"):
+                raise GenError("écriture de pc non traitée")
+            out.append(f"{{ u32 c_ = {carry}, res = {res}; LOGIC_FLAGS(res, c_);"
+                       + (f" {rd} = res;" if rd else "") + " }")
+            return out
+
+        # arithmetic
+        if op in ("cmp", "cmn"):
+            return out + [f"{'SUB' if op == 'cmp' else 'ADD'}_FLAGS({a}, {b});"]
+        macro = {"add": "ADD", "sub": "SUB", "rsb": "RSB", "adc": "ADC", "sbc": "SBC", "rsc": "RSC"}[op]
+        if rd is None:
+            raise GenError("écriture de pc non traitée")
+        if i.setflags:
+            return out + [f"{macro}S({rd}, {a}, {b});"]
+        plain = {"add": f"{a} + {b}", "sub": f"{a} - {b}", "rsb": f"{b} - {a}",
+                 "adc": f"{a} + {b} + fc", "sbc": f"{a} - {b} - (fc ^ 1)", "rsc": f"{b} - {a} - (fc ^ 1)"}[op]
+        return out + [f"{rd} = {plain};"]
+
+    def dp_value(self, i: Insn) -> list[str]:
+        """Value an instruction writing pc computes, into `t` (for indirect jumps through mov/add)."""
+        b, _, setup = self.shifted(i, False)
+        a = self.reg(i.rn, i) if i.rn >= 0 else None
+        expr = {"mov": b, "mvn": f"~{b}", "add": f"{a} + {b}", "sub": f"{a} - {b}", "rsb": f"{b} - {a}",
+                "orr": f"{a} | {b}", "and": f"{a} & {b}", "eor": f"{a} ^ {b}", "bic": f"{a} & ~{b}"}.get(i.op)
+        if expr is None:
+            raise GenError(f"saut par {i.op} non traité")
+        return setup + [f"u32 v = {expr};"]
+
+    def mem_access(self, i: Insn) -> tuple[list[str], str]:
+        """Address computation of a single load/store: (statements, address expression).
+        Writeback is done in the statements, after the address is known."""
+        base = self.reg(i.rn, i)
+        if i.imm is not None:
+            off = hex32(i.imm) if i.imm else None
+        else:
+            off, _, setup = self.shifted(i, False)
+            if setup:
+                raise GenError("décalage par registre dans un accès mémoire")
+        sign = "+" if i.up else "-"
+        moved = f"{base} {sign} {off}" if off else base
+        if not (i.writeback and i.rn != PC):
+            return [], moved
+        out = [f"u32 a = {moved if i.pre else base};", f"r{i.rn} = {'a' if i.pre else moved};"]
+        return out, "a"
+
+    def aligned(self, i: Insn) -> bool:
+        return i.rn == SP and (i.imm is not None and i.imm % 4 == 0)
+
+    def gen_load_store(self, i: Insn) -> list[str]:
+        mem = i.mem
+        # Literal pool load: the value is a constant of the function.
+        if (i.load and mem == "" and i.lit_addr is not None and not i.writeback and i.lit_addr % 4 == 0
+                and (i.lit_addr in self.fi.data_words) and self.mem.contains(i.lit_addr, 4)):
+            return [f"r{i.rd} = {hex32(self.mem.u32(i.lit_addr))};"]
+        if i.rd == PC:
+            raise GenError("pc chargé hors des cas connus")
+        if not i.load:
+            # The value stored is read before writeback (str rX, [rX], #4 stores the old rX).
+            pre, addr = self.mem_access(i)
+            if mem == "d":
+                if not pre:
+                    pre = [f"u32 a = {addr};"]
+                    addr = "a"
+                vals = [f"u32 v0 = r{i.rd}, v1 = r{i.rd + 1};"]
+                writes = [f"WR32A({addr} & ~3u, v0);", f"WR32A(({addr} & ~3u) + 4, v1);"]
+                return vals + pre + writes
+            fn = {"": "WR32", "h": "WR16", "b": "WR8"}[mem]
+            if fn == "WR32" and self.aligned(i):
+                fn = "WR32A"
+            v = self.reg(i.rd, i, 4)
+            if not pre:
+                return [f"{fn}({addr}, {v});"]
+            return [f"u32 v = {v};"] + pre + [f"{fn}({addr}, v);"]
+        pre, addr = self.mem_access(i)
+        if mem == "d":
+            if not pre:
+                pre = [f"u32 a = {addr};"]
+                addr = "a"
+            return pre + [f"r{i.rd + 1} = RD32A(({addr} & ~3u) + 4);", f"r{i.rd} = RD32A({addr} & ~3u);"]
+        fn = {"": "RD32", "h": "RD16", "b": "RD8", "sb": "RDS8", "sh": "RDS16"}[mem]
+        if fn == "RD32" and self.aligned(i):
+            fn = "RD32A"
+        return pre + [f"r{i.rd} = {fn}({addr});"]
+
+    def multiple(self, i: Insn) -> tuple[list[str], list[tuple[int, str]]]:
+        """ldm/stm: (setup with writeback for stm, list of (register, address expr))."""
+        regs = [r for r in range(16) if i.regs & (1 << r)]
+        n = len(regs)
+        base = self.reg(i.rn, i)
+        if i.up:
+            start = 4 if i.pre else 0
+        else:
+            start = -4 * n + (0 if i.pre else 4)
+        slots = [(r, f"a + {start + 4 * k}" if start + 4 * k >= 0 else f"a - {-(start + 4 * k)}")
+                 for k, r in enumerate(regs)]
+        slots = [(r, "a" if expr == "a + 0" else expr) for r, expr in slots]
+        setup = [f"u32 a = {base};"]
+        if i.writeback and (i.regs & (1 << i.rn)):
+            raise GenError("ldm/stm avec écriture du registre de base dans la liste")
+        return setup, slots
+
+    def writeback_multiple(self, i: Insn) -> list[str]:
+        if not i.writeback:
+            return []
+        n = bin(i.regs).count("1")
+        return [f"r{i.rn} = a {'+' if i.up else '-'} {4 * n};"]
+
+    def gen_ldm(self, i: Insn) -> list[str]:
+        setup, slots = self.multiple(i)
+        out = list(setup)
+        pc_val = None
+        if i.user and not (i.regs & (1 << PC)):
+            raise GenError("ldm des registres utilisateur")
+        for r, a in slots:
+            if r == PC:
+                out.append(f"u32 v = RD32A({a});")
+                pc_val = "v"
+            else:
+                out.append(f"r{r} = RD32A({a});")
+        out += self.writeback_multiple(i)
+        if pc_val is None:
+            return out
+        if i.user:  # ldm ... {pc}^ : return from exception
+            return out + ["S();", "rt_exception_return();", "return;"]
+        if i.flow == Flow.RETURN:
+            return out + self.ret(pc_val)
+        return out + self.indirect(i, pc_val)
+
+    def gen_stm(self, i: Insn) -> list[str]:
+        if i.user:
+            raise GenError("stm des registres utilisateur")
+        setup, slots = self.multiple(i)
+        out = list(setup)
+        for r, a in slots:
+            out.append(f"WR32A({a}, {self.reg(r, i, 4)});")
+        return out + self.writeback_multiple(i)
+
+    def indirect(self, i: Insn, value: str) -> list[str]:
+        """Jump through a computed address `value` (already evaluated into a variable)."""
+        if i.addr in self.fi.local_jumps:
+            return [f"goto {self.label(self.fi.local_jumps[i.addr])};"]
+        if i.addr in self.fi.resolved:
+            t, th = self.fi.resolved[i.addr]
+            return self.leave_to(self.target(t, th))
+        prev = self.fi.insns.get(i.addr - 4) if not i.thumb else None
+        if (prev is not None and prev.op == "mov" and prev.rd == LR and prev.rm == PC and prev.imm is None
+                and not prev.conditional):
+            # mov lr, pc ; bx rX : an old-style call, returning to the next instruction
+            self.continues = True
+            return [f"u32 t = {value};", "S();", "rt_call(t);", "L();"]
+        return self.dynamic_jump(value)
+
+    def gen_jump_table(self, i: Insn, jt: JumpTable) -> list[str]:
+        if jt.kind == "ldr_pc":
+            index = f"r{i.rm}"
+            cases = [(k, t) for k, t in enumerate(jt.targets)]
+            out = [f"switch ({index}) {{"]
+            for k, t in cases:
+                if t in self.fi.insns:
+                    out.append(f"    case {k}: goto {self.label(t)};")
+            out.append(f"    default: rt_bad_jump({hex32(i.addr)}, RD32({hex32(jt.table_addr)} + ({index} << 2))); return;")
+            out.append("}")
+            return out
+        # add pc, pc, rX, lsl #2: the target is computed, then matched against the known ones
+        out = [f"u32 t = {hex32(i.pc_value)} + (r{i.rm} << 2);", "switch (t) {"]
+        for t in jt.targets:
+            if t in self.fi.insns:
+                out.append(f"    case {hex32(t)}: goto {self.label(t)};")
+        out.append(f"    default: rt_bad_jump({hex32(i.addr)}, t); return;")
+        out.append("}")
+        return out
+
+    def gen_branch(self, i: Insn) -> list[str]:
+        t = i.target
+        if t not in self.fi.insns or t not in self.labels or i.target_thumb != i.thumb:
+            return self.leave_to(self.target(t, i.target_thumb))
+        out = []
+        if t <= i.addr:  # loop: let the runtime catch up from time to time
+            n = bisect.bisect_right(self.addrs, i.addr) - bisect.bisect_left(self.addrs, t)
+            out.append(f"TICK({max(1, n)}, {hex32(i.addr)});")
+        return out + [f"goto {self.label(t)};"]
+
+    def gen_insn(self, i: Insn) -> list[str]:
+        op = i.op
+        flow = i.flow
+        if flow == Flow.BRANCH:
+            return self.gen_branch(i)
+        if flow == Flow.CALL:
+            return self.call_to(i, self.target(i.target, i.target_thumb))
+        if flow == Flow.ICALL:
+            if op in ("bl_suffix", "blx_suffix"):
+                return [f"rt_unimplemented({hex32(i.addr)}, {hex32(i.raw)});"]
+            if i.addr in self.fi.resolved:  # register loaded with a constant just before
+                t, th = self.fi.resolved[i.addr]
+                return self.call_to(i, self.target(t, th))
+            ret = hex32((i.addr + i.size) | int(i.thumb))
+            return [f"u32 t = r{i.rm};", f"r14 = {ret};", "S();", "rt_call(t);", "L();"]
+        if flow == Flow.SWI:
+            n = i.imm >> 16 if not i.thumb else i.imm
+            return ["S();", f"rt_swi({n});", "L();"]
+        if flow == Flow.UNDEF:
+            return [f"rt_unimplemented({hex32(i.addr)}, {hex32(i.raw)});"]
+
+        if flow == Flow.RETURN:
+            if op == "bx":
+                return self.ret(f"r{i.rm}")
+            if op == "mov" and not i.setflags:
+                return self.ret("r14")
+            if op in ("sub", "mov") and i.setflags:  # subs pc, lr, #4 / movs pc, lr
+                return ["S();", "rt_exception_return();", "return;"]
+            if op == "ldm":
+                return self.gen_ldm(i)
+            if op == "ldr":
+                pre, addr = self.mem_access(i)
+                return pre + [f"u32 v = RD32A({addr});"] + self.ret("v")
+            raise GenError(f"retour par {op} non traité")
+
+        if flow == Flow.IBRANCH:
+            if i.addr in self.tables:
+                return self.gen_jump_table(i, self.tables[i.addr])
+            if op == "bx":
+                return self.indirect(i, f"r{i.rm}")
+            if op == "ldm":
+                return self.gen_ldm(i)
+            if op == "ldr":
+                if i.addr in self.fi.resolved or i.addr in self.fi.local_jumps:
+                    return self.indirect(i, "0")
+                pre, addr = self.mem_access(i)
+                return pre + [f"u32 v = RD32({addr});"] + self.indirect(i, "v")
+            if i.addr in self.fi.resolved or i.addr in self.fi.local_jumps:
+                return self.indirect(i, "0")
+            return self.dp_value(i) + self.indirect(i, "v")
+
+        if op in ("and", "eor", "sub", "rsb", "add", "adc", "sbc", "rsc", "tst", "teq", "cmp", "cmn",
+                  "orr", "mov", "bic", "mvn"):
+            return self.gen_data_processing(i)
+        if op in ("ldr", "str"):
+            return self.gen_load_store(i)
+        if op == "ldm":
+            return self.gen_ldm(i)
+        if op == "stm":
+            return self.gen_stm(i)
+        if op in ("mul", "mla"):
+            acc = f" + r{i.ra}" if op == "mla" else ""
+            out = [f"r{i.rd} = r{i.rm} * r{i.rs}{acc};"]
+            if i.setflags:
+                out.append(f"fn = r{i.rd} >> 31; fz = r{i.rd} == 0;")
+            return out
+        if op in ("umull", "smull", "umlal", "smlal"):
+            if op[0] == "u":
+                prod = f"(u64)r{i.rm} * r{i.rs}"
+            else:
+                prod = f"(u64)((s64)(s32)r{i.rm} * (s32)r{i.rs})"
+            if op.endswith("mlal"):
+                prod = f"((((u64)r{i.rn} << 32) | r{i.rd}) + {prod})"
+            out = [f"u64 p = {prod};", f"r{i.rd} = (u32)p;", f"r{i.rn} = (u32)(p >> 32);"]
+            if i.setflags:
+                out.append("fn = (u32)(p >> 63); fz = p == 0;")
+            return out
+        if op in ("smla", "smul"):
+            x = f"(s32)(s16)(r{i.rm}{' >> 16' if i.x else ''})"
+            y = f"(s32)(s16)(r{i.rs}{' >> 16' if i.y else ''})"
+            if op == "smul":
+                return [f"r{i.rd} = (u32)({x} * {y});"]
+            return [f"r{i.rd} = qadd_flag((u32)({x} * {y}), r{i.ra});"]
+        if op in ("smlaw", "smulw"):
+            y = f"(s64)(s16)(r{i.rs}{' >> 16' if i.y else ''})"
+            prod = f"(u32)(((s64)(s32)r{i.rm} * {y}) >> 16)"
+            if op == "smulw":
+                return [f"r{i.rd} = {prod};"]
+            return [f"r{i.rd} = qadd_flag({prod}, r{i.ra});"]
+        if op == "smlalxy":
+            x = f"(s64)(s16)(r{i.rm}{' >> 16' if i.x else ''})"
+            y = f"(s64)(s16)(r{i.rs}{' >> 16' if i.y else ''})"
+            return [f"u64 p = (((u64)r{i.rd} << 32) | r{i.ra}) + (u64)({x} * {y});",
+                    f"r{i.ra} = (u32)p;", f"r{i.rd} = (u32)(p >> 32);"]
+        if op in ("qadd", "qsub", "qdadd", "qdsub"):
+            n = f"r{i.rn}"
+            if op in ("qdadd", "qdsub"):
+                n = f"qadd_sat({n}, {n})"
+            fn = "qadd_sat" if op in ("qadd", "qdadd") else "qsub_sat"
+            return [f"r{i.rd} = {fn}(r{i.rm}, {n});"]
+        if op == "clz":
+            return [f"r{i.rd} = r{i.rm} ? (u32)__builtin_clz(r{i.rm}) : 32u;"]
+        if op == "swp":
+            if i.mem == "b":
+                return [f"u32 a = r{i.rn}, v = RD8(a);", f"WR8(a, r{i.rm});", f"r{i.rd} = v;"]
+            return [f"u32 a = r{i.rn}, v = RD32(a);", f"WR32(a, r{i.rm});", f"r{i.rd} = v;"]
+        if op == "mrs":
+            return [f"r{i.rd} = {'cpu.spsr' if i.spsr else 'MRS_CPSR()'};"]
+        if op == "msr":
+            value = hex32(i.imm) if i.imm is not None else f"r{i.rm}"
+            if not i.spsr and i.mask == 8:
+                return [f"SET_FLAGS({value});"]
+            return [f"u32 v = {value};", "S();", f"rt_msr({int(i.spsr)}, {i.mask}, v);", "L();"]
+        if op == "mcr":
+            return [f"u32 v = {self.reg(i.rd, i)};", "S();",
+                    f"rt_mcr({i.cp}, {i.cp_opc1}, {i.crn}, {i.crm}, {i.cp_opc2}, v);", "L();"]
+        if op == "mrc":
+            return ["S();", f"u32 v = rt_mrc({i.cp}, {i.cp_opc1}, {i.crn}, {i.crm}, {i.cp_opc2});", "L();",
+                    f"r{i.rd} = v;" if i.rd != PC else "SET_FLAGS(v);"]
+        if op == "pld":
+            return []
+        return [f"rt_unimplemented({hex32(i.addr)}, {hex32(i.raw)});"]
+
+    # -- whole function ---------------------------------------------------------------------
+
+    def used_regs(self) -> list[int]:
+        used = {SP, LR, 0, 1, 2, 3}
+        for i in self.fi.insns.values():
+            for r in (i.rd, i.rn, i.rm, i.rs, i.ra, i.shift_reg):
+                if 0 <= r < PC:
+                    used.add(r)
+            if i.op in ("ldm", "stm"):
+                used.update(r for r in range(15) if i.regs & (1 << r))
+            if i.op in ("umull", "umlal", "smull", "smlal") or (i.op in ("ldr", "str") and i.mem == "d"):
+                used.add(i.rd + 1 if i.mem == "d" else i.rd)
+        return sorted(used)
+
+    def generate(self, name: str) -> list[str]:
+        fi = self.fi
+        body: list[str] = []
+        for addr in self.addrs:
+            i = fi.insns[addr]
+            if addr in self.labels:
+                body.append(f"{self.label(addr)}:;")
+            self.continues = False
+            try:
+                stmts = self.gen_insn(i)
+            except GenError as e:
+                stmts = [f"rt_unimplemented({hex32(i.addr)}, {hex32(i.raw)}); /* {e} */"]
+            self.unimplemented += sum(1 for st in stmts if st.startswith("rt_unimplemented"))
+            comment = f"/* {addr:08X}: {format_insn(i)} */"
+            pad = "    "
+            if i.conditional and len(stmts) == 1:
+                body.append(f"    if ({COND[i.cond]}) {stmts[0]} {comment}")
+                pad = None
+            elif i.conditional:
+                body.append(f"    if ({COND[i.cond]}) {{ {comment}")
+                pad = "        "
+            elif len(stmts) != 1:
+                body.append(f"    {{ {comment}")
+                pad = "        "
+            if pad is None:
+                pass
+            elif pad == "    ":
+                body.append(f"    {stmts[0]} {comment}")
+            else:
+                body += [pad + st for st in stmts]
+                body.append("    }")
+            # Code that runs past the end of what we decoded falls into the next function.
+            nxt = addr + i.size
+            falls = i.flow in (Flow.SEQ, Flow.CALL, Flow.ICALL, Flow.SWI) or i.conditional or self.continues
+            if falls and nxt not in fi.insns:
+                t = self.target(nxt, self.fn.thumb)
+                if t.func is not None:
+                    body.append("    " + " ".join(self.leave_to(t)) + " /* suite dans la fonction suivante */")
+                else:
+                    body.append(f"    rt_bad_jump({hex32(addr)}, {hex32(nxt)}); return;")
+        regs = self.used_regs()
+        rlist = ", ".join(f"r{r}" for r in regs)
+        save = ", ".join([f"cpu.r[{r}] = r{r}" for r in regs] + ["cpu.fn = fn, cpu.fz = fz, cpu.fc = fc, cpu.fv = fv"])
+        load = ", ".join([f"r{r} = cpu.r[{r}]" for r in regs] + ["fn = cpu.fn, fz = cpu.fz, fc = cpu.fc, fv = cpu.fv"])
+        mode = "thumb" if self.fn.thumb else "arm"
+        head = [f"/* {self.fn.name} ({self.fn.module} {self.fn.addr:08X}, {mode}, {self.fn.size:#x}) */",
+                f"void {name}(void) {{",
+                f"    u32 {rlist};",
+                "    u32 fn, fz, fc, fv;",
+                f"#define S() ({save})",
+                f"#define L() ({load})",
+                "    L();"]
+        if self.uses_lr_in:
+            head.append("    const u32 lr_in = cpu.r[14];")
+        tail = ["#undef S", "#undef L", "}", ""]
+        return head + body + tail
+
+
+def _hooks(config: dict) -> dict[tuple[str, int], str]:
+    hooks = {}
+    for key, fn in config.get("hooks", {}).items():
+        module, _, addr = key.partition(":")
+        hooks[(module, int(addr, 16))] = fn
+    return hooks
+
+
+def _fingerprints(prog: Program, interpreted: set[str]) -> dict[str, list[tuple[int, int]]]:
+    """For each overlay, a few words at the start of its region that tell it apart from every
+    other overlay loaded at the same address. Overlays start with code, which never changes."""
+    by_base: dict[int, list[str]] = defaultdict(list)
+    for name, mod in prog.modules.items():
+        if mod.overlay_id is not None:
+            by_base[mod.base].append(name)
+    result = {}
+    for base, names in by_base.items():
+        for name in names:
+            mem = prog.modules[name].mem
+            others = [prog.modules[o].mem for o in names if o != name]
+            words: list[tuple[int, int]] = []
+            pos = base
+            while mem.contains(pos, 4) and len(words) < 16:
+                w = mem.u32(pos)
+                words.append((pos, w))
+                pos += 4
+                if all(any(not m.contains(a, 4) or m.u32(a) != v for a, v in words) for m in others):
+                    break
+            else:
+                if any(all(m.contains(a, 4) and m.u32(a) == v for a, v in words) for m in others):
+                    print(f"Attention : impossible de distinguer {name} des autres overlays en {base:08X}")
+            # Keep only the words that differ from at least one other overlay.
+            useful = [(a, v) for a, v in words if any(not m.contains(a, 4) or m.u32(a) != v for m in others)]
+            result[name] = useful or words[:1]
+    return result
+
+
+def generate(an: Analysis, config: dict, out_dir: Path) -> dict:
+    prog = an.prog
+    hooks = _hooks(config)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    written: set[str] = set()
+
+    def write(name: str, lines: list[str]) -> None:
+        # Unchanged files keep their date, so the C compiler only redoes what changed.
+        text = "\n".join(lines) + "\n"
+        path = out_dir / name
+        written.add(name)
+        if not path.exists() or path.read_text(encoding="utf-8") != text:
+            path.write_text(text, encoding="utf-8", newline="\n")
+
+    infos = sorted(an.infos, key=lambda fi: (fi.fn.module, fi.fn.addr))
+    known = {(fi.fn.module, fi.fn.addr) for fi in infos}
+    for key in hooks:
+        if key not in known:
+            raise GenError(f"fonction remplacée introuvable : {key[0]}:{key[1]:08X}")
+
+    # Prototypes
+    proto = ["/* Généré par dqix3ds.py recomp : ne pas modifier. */", "#pragma once", ""]
+    for fi in infos:
+        proto.append(f"void {cname(fi.fn)}(void);")
+        if (fi.fn.module, fi.fn.addr) in hooks:
+            proto.append(f"void O_{fi.fn.module}_{fi.fn.addr:08X}(void);")
+    proto += sorted({f"void {h}(void);" for h in hooks.values()})
+    write("funcs.h", proto)
+
+    stats = defaultdict(int)
+    files: list[str] = []
+    batch: list[str] = []
+    batch_insns = 0
+    batch_module = None
+    file_no: dict[str, int] = defaultdict(int)
+
+    def flush() -> None:
+        nonlocal batch, batch_insns
+        if not batch:
+            return
+        fname = f"{batch_module}_{file_no[batch_module]:02d}.c"
+        file_no[batch_module] += 1
+        text = ["/* Généré par dqix3ds.py recomp : ne pas modifier. */", '#include "recomp.h"',
+                '#include "funcs.h"', ""] + batch
+        write(fname, text)
+        files.append(fname)
+        batch = []
+        batch_insns = 0
+
+    for fi in infos:
+        if fi.fn.module != batch_module or batch_insns >= INSNS_PER_FILE:
+            flush()
+            batch_module = fi.fn.module
+        hook = hooks.get((fi.fn.module, fi.fn.addr))
+        gen = FunctionGen(prog, an, fi)
+        if hook:
+            batch += gen.generate(f"O_{fi.fn.module}_{fi.fn.addr:08X}")
+            batch += [f"/* {fi.fn.name} : remplacée par le runtime */",
+                      f"void {cname(fi.fn)}(void) {{ {hook}(); }}", ""]
+            stats["hooks"] += 1
+        else:
+            batch += gen.generate(cname(fi.fn))
+        batch_insns += len(fi.insns)
+        stats["functions"] += 1
+        stats["instructions"] += len(fi.insns)
+        stats["unimplemented"] += gen.unimplemented
+    flush()
+
+    # Address tables
+    fps = _fingerprints(prog, an.interpreted)
+    table = ["/* Généré par dqix3ds.py recomp : ne pas modifier. */", '#include "recomp.h"', '#include "funcs.h"',
+             '#include "dispatch.h"', ""]
+    by_module: dict[str, list[FunctionInfo]] = defaultdict(list)
+    for fi in infos:
+        by_module[fi.fn.module].append(fi)
+    mod_entries = []
+    for name, mod in sorted(prog.modules.items(), key=lambda kv: (kv[1].base, kv[0])):
+        fis = by_module.get(name, [])
+        if fis:
+            table.append(f"static const GuestFunc funcs_{name}[] = {{")
+            for fi in fis:
+                table.append(f"    {{{hex32(fi.fn.addr)}, {cname(fi.fn)}, {int(fi.fn.thumb)}, \"{fi.fn.name}\"}},")
+            table.append("};")
+        fp = fps.get(name, [])
+        if fp:
+            table.append(f"static const FingerprintWord fp_{name}[] = {{"
+                         + ", ".join(f"{{{hex32(a)}, {hex32(v)}}}" for a, v in fp) + "};")
+        size = len(mod.mem.data)
+        interp = int(name in an.interpreted)
+        mod_entries.append(
+            f"    {{\"{name}\", {mod.overlay_id if mod.overlay_id is not None else -1}, {hex32(mod.base)}, "
+            f"{hex32(mod.base + size)}, {f'funcs_{name}' if fis else 'NULL'}, {len(fis)}, "
+            f"{f'fp_{name}' if fp else 'NULL'}, {len(fp)}, {interp}}},")
+    table.append("const GuestModule g_modules[] = {")
+    table += mod_entries
+    table.append("};")
+    table.append(f"const int g_module_count = {len(mod_entries)};")
+    write("table.c", table)
+    files.append("table.c")
+
+    # Source list for the build
+    write("sources.txt", files)
+    for old in out_dir.glob("*.c"):
+        if old.name not in written:
+            old.unlink()
+    (out_dir / "stats.json").write_text(json.dumps(stats, indent=1), encoding="utf-8")
+    stats["files"] = len(files)
+    return dict(stats)

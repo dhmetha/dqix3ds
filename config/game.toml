@@ -1,0 +1,37 @@
+# Dragon Quest IX: Sentinels of the Starry Skies, European release (En, Fr, De, Es, It).
+# Only this exact dump is supported: function boundaries, hooks and patches are tied to
+# its code bytes.
+
+[game]
+title = "Dragon Quest IX"
+game_code = "YDQP"
+sha1 = "ff761d349709f329c8ac4bd0023fdce21861e8a1"
+
+[output]
+app_title = "Dragon Quest IX"
+app_name = "dqix3ds"
+
+[recompiler]
+# Overlay 29 holds the anti-piracy code. Most of it is encrypted in the ROM and only
+# decrypted by the game at run time, so it cannot be recompiled ahead of time: the
+# runtime's interpreter runs it.
+interpreted_modules = ["ov029"]
+# Functions that only indirect calls reach and that the dqix-decomp list does not have
+# ("module:address:arm|thumb"). The runtime names them when it has to interpret them
+# ("code sans fonction recompilée" in the log).
+extra_functions = [
+    "ov016:02195F78:arm",
+]
+# Not listed on purpose: the rest of the Mobiclip video decoder in ov016 (02196024-0219B4xx).
+# This hand-written assembly jumps between its blocks through computed jumps (add pc, ...)
+# that never return; made into C functions, those jumps nest calls until the stack runs out.
+# The interpreter runs them for now ("code sans fonction recompilée" in the log).
+
+[hooks]
+# Functions the runtime replaces. NitroSDK switches threads by saving and reloading the CPU
+# registers by hand, which recompiled code cannot do: the runtime gives each thread of the
+# game its own coroutine instead (runtime/src/threads.c).
+"main:020C7D44" = "hook_SaveContext"
+"main:020C7D90" = "hook_RestoreContext"
+"main:020C75C4" = "hook_PopulateContext"
+"itcm:01FF8068" = "hook_IrqThreadSwitch"

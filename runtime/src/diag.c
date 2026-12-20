@@ -1,0 +1,609 @@
+/* Diagnostics: one folder per run (a "session") with what the developers need to move on,
+ * the same on PC and on the console. See runtime.h for the files.
+ *
+ * A "scene" is the set of overlays in memory (the game loads one per part of the game: menus,
+ * field, battle...): speed and the missing features are reported scene by scene. */
+
+#include <dirent.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#ifdef _WIN32
+#include <direct.h>
+#define MAKE_DIR(p) _mkdir(p)
+#else
+#define MAKE_DIR(p) mkdir(p, 0777)
+#endif
+
+#include "dispatch.h"
+#include "runtime.h"
+
+#define KEEP_SESSIONS 10           /* older session folders are deleted */
+#define REPORT_EVERY 600           /* frames between two reports (10 s) */
+#define DS_FPS 59.8261
+
+extern u64 g_overlay_mask;          /* dispatch.c: overlays in memory, bit = overlay number */
+void gpu3d_describe(char *out, size_t size);
+
+DiagCounter g_diag[DIAG_COUNT];
+
+static const char *const counter_names[DIAG_COUNT] = {
+    [DIAG_3D_WORDS] = "3D : mots envoyés au moteur géométrique (décodés, rien n'est dessiné)",
+    [DIAG_3D_DMA] = "3D : transferts DMA vers le moteur géométrique",
+    [DIAG_3D_SWAP] = "3D : images 3D terminées par le jeu (SWAP_BUFFERS)",
+    [DIAG_3D_POLY] = "3D : polygones envoyés",
+    [DIAG_3D_TEST] = "3D : tests de visibilité (boîte, position, vecteur), résultat faux pour l'instant",
+    [DIAG_3D_READ] = "3D : lectures de résultats (matrices, tests), 0 pour l'instant",
+    [DIAG_3D_SHOWN] = "3D : lignes où la couche 3D est à l'écran (fond uni à la place de l'image 3D)",
+    [DIAG_CAPTURE] = "2D : capture d'écran demandée (DISPCAPCNT), non faite",
+    [DIAG_MOSAIC] = "2D : mosaïque sur une couche affichée, non faite",
+    [DIAG_MAIN_MEM_DISPLAY] = "2D : affichage depuis la mémoire principale, non fait",
+    [DIAG_SND_SEQ] = "son : séquences lancées (pas de son pour l'instant)",
+    [DIAG_SND_LIST] = "son : listes de commandes du son",
+};
+
+static bool active;
+static char dir[700];
+static FILE *keys_file, *speed_file, *hash_file;
+static char platform_name[32], session_name[32];
+
+static FILE *open_in_dir(const char *name, const char *mode) {
+    char path[800];
+    snprintf(path, sizeof path, "%s/%s", dir, name);
+    return fopen(path, mode);
+}
+
+/* ---------------------------------------------------------------------------------------------
+ * Dates (proleptic Gregorian calendar, Howard Hinnant's algorithms) */
+
+s64 diag_days_from_civil(int y, int m, int d) {
+    y -= m <= 2;
+    s64 era = (y >= 0 ? y : y - 399) / 400;
+    s64 yoe = y - era * 400;
+    s64 doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    s64 doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + doe - 719468;
+}
+
+void diag_civil(s64 t, int *y, int *mo, int *d, int *h, int *mi, int *s, int *wday) {
+    s64 days = t >= 0 ? t / 86400 : (t - 86399) / 86400, sec = t - days * 86400;
+    *h = (int)(sec / 3600);
+    *mi = (int)(sec / 60 % 60);
+    *s = (int)(sec % 60);
+    *wday = (int)((days % 7 + 11) % 7);   /* 1 January 1970 was a Thursday (4) */
+    days += 719468;
+    s64 era = (days >= 0 ? days : days - 146096) / 146097;
+    s64 doe = days - era * 146097;
+    s64 yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    s64 doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    s64 mp = (5 * doy + 2) / 153;
+    *d = (int)(doy - (153 * mp + 2) / 5 + 1);
+    *mo = (int)(mp < 10 ? mp + 3 : mp - 9);
+    *y = (int)(yoe + era * 400 + (*mo <= 2));
+}
+
+/* ---------------------------------------------------------------------------------------------
+ * Scenes */
+
+typedef struct {
+    u64 mask;
+    u32 first_frame, frames, skipped, late;
+    u64 ticks, busy, prof[PROF_COUNT], halted;
+    u64 counts[DIAG_COUNT];
+    u32 swaps, max_polygons, max_vertices;
+    double worst_fps;
+    u32 worst_frame;
+} Scene;
+
+#define MAX_SCENES 64
+static Scene scenes[MAX_SCENES];
+static int scene_count, cur_scene = -1;
+
+static const char *scene_name(int i, char *buf, size_t size) {
+    if (i < 0) return "(aucune)";
+    size_t n = 0;
+    buf[0] = 0;
+    for (int b = 0; b < 64; b++)
+        if (scenes[i].mask >> b & 1) n += (size_t)snprintf(buf + n, size > n ? size - n : 0, "%sov%03d", n ? "+" : "", b);
+    if (!n) snprintf(buf, size, "(sans overlay)");
+    return buf;
+}
+
+static int find_scene(u64 mask) {
+    for (int i = 0; i < scene_count; i++)
+        if (scenes[i].mask == mask) return i;
+    if (scene_count == MAX_SCENES) return MAX_SCENES - 1;   /* full: the last one gathers the rest */
+    Scene *s = &scenes[scene_count];
+    memset(s, 0, sizeof *s);
+    s->mask = mask;
+    s->first_frame = (u32)g_frame;
+    s->worst_fps = 1e9;
+    char name[400];
+    LOGI("diag", "nouvelle scène %d : %s", scene_count, scene_name(scene_count, name, sizeof name));
+    return scene_count++;
+}
+
+/* ---------------------------------------------------------------------------------------------
+ * Counters */
+
+void diag_new_frame_slow(DiagCounter *c) {
+    if (c->frames++ == 0) {
+        c->first = (u32)g_frame;
+        c->scene = cur_scene < 0 ? 0 : (u32)cur_scene;
+    }
+    c->last = (u32)g_frame;
+    c->seen_frame = (u32)g_frame + 1;
+}
+
+typedef struct {
+    bool used;
+    u8 kind;
+    u32 key;
+    u64 count, ticks;
+    u32 first, last, scene;
+    char desc[100];
+} Named;
+#define NAMED_SIZE 512
+static Named named[NAMED_SIZE];
+static int named_used;
+
+static const char *const named_kinds[DN_COUNT] = {
+    [DN_INTERP] = "code interprété (pas de fonction recompilée)",
+    [DN_IO_READ] = "registre inconnu lu",
+    [DN_IO_WRITE] = "registre inconnu écrit",
+    [DN_UNMAPPED] = "accès hors mémoire (page de 4 Kio)",
+    [DN_ARM7] = "ARM7 : canal PXI non géré",
+    [DN_SND_CMD] = "son : commande",
+    [DN_CARD] = "carte : commande inconnue",
+};
+
+static void named_describe(Named *n) {
+    switch (n->kind) {
+    case DN_INTERP: snprintf(n->desc, sizeof n->desc, "%s", dispatch_describe(n->key)); break;
+    case DN_SND_CMD: {
+        static const char *const snd[] = {
+            "START_SEQ", "STOP_SEQ", "PREPARE_SEQ", "START_PREPARED_SEQ", "PAUSE_SEQ", "SKIP_SEQ",
+            "PLAYER_PARAM", "TRACK_PARAM", "MUTE_TRACK", "ALLOCATABLE_CHANNEL", "PLAYER_LOCAL_VAR",
+            "PLAYER_GLOBAL_VAR", "START_TIMER", "STOP_TIMER", "SETUP_CHANNEL_PCM", "SETUP_CHANNEL_PSG",
+            "SETUP_CHANNEL_NOISE", "SETUP_CAPTURE", "SETUP_ALARM", "CHANNEL_TIMER", "CHANNEL_VOLUME",
+            "CHANNEL_PAN", "SURROUND_DECAY", "MASTER_VOLUME", "MASTER_PAN", "OUTPUT_SELECTOR",
+            "LOCK_CHANNEL", "UNLOCK_CHANNEL", "STOP_UNLOCKED_CHANNEL", "SHARED_WORK", "INVALIDATE_SEQ",
+            "INVALIDATE_BANK", "INVALIDATE_WAVE", "READ_DRIVER_INFO",
+        };
+        snprintf(n->desc, sizeof n->desc, "%u %s", n->key, n->key < sizeof snd / sizeof snd[0] ? snd[n->key] : "?");
+        break;
+    }
+    case DN_ARM7: snprintf(n->desc, sizeof n->desc, "canal %u", n->key); break;
+    case DN_CARD: snprintf(n->desc, sizeof n->desc, "%02X", n->key); break;
+    default: snprintf(n->desc, sizeof n->desc, "%08X", n->key); break;
+    }
+}
+
+void diag_named(int kind, u32 key, u64 ticks) {
+    u32 h = ((key * 2654435761u) ^ (u32)kind * 0x9E37u) & (NAMED_SIZE - 1);
+    for (int probe = 0; probe < NAMED_SIZE; probe++, h = (h + 1) & (NAMED_SIZE - 1)) {
+        Named *n = &named[h];
+        if (n->used && n->kind == kind && n->key == key) {
+            n->count++;
+            n->ticks += ticks;
+            n->last = (u32)g_frame;
+            return;
+        }
+        if (!n->used) {
+            if (named_used >= NAMED_SIZE * 3 / 4) return;   /* full enough: the rest is dropped */
+            named_used++;
+            n->used = true;
+            n->kind = (u8)kind;
+            n->key = key;
+            n->count = 1;
+            n->ticks = ticks;
+            n->first = n->last = (u32)g_frame;
+            n->scene = cur_scene < 0 ? 0 : (u32)cur_scene;
+            named_describe(n);
+            return;
+        }
+    }
+}
+
+/* ---------------------------------------------------------------------------------------------
+ * Speed */
+
+static u64 last_tick, wait_ticks;
+static u64 prof_last[PROF_COUNT], halted_last, count_last[DIAG_COUNT];
+static struct {
+    u32 frames, drawn, late;
+    u64 ticks, busy, prof[PROF_COUNT], halted, polys;
+    u32 swaps;
+} sec;
+
+void diag_wait(u64 ticks) { wait_ticks += ticks; }
+
+void diag_prof_reset(void) {
+    memset(prof_last, 0, sizeof prof_last);
+    halted_last = 0;
+}
+
+void diag_3d_frame(u32 polygons, u32 vertices) {
+    if (cur_scene < 0) return;
+    Scene *s = &scenes[cur_scene];
+    s->swaps++;
+    if (polygons > s->max_polygons) s->max_polygons = polygons;
+    if (vertices > s->max_vertices) s->max_vertices = vertices;
+}
+
+static double ms(u64 ticks, u32 frames) {
+    return frames ? (double)ticks * 1000.0 / (double)g_host_tick_hz / frames : 0.0;
+}
+
+static void speed_second(void) {
+    if (!speed_file || !sec.frames) return;
+    double secs = (double)sec.ticks / (double)g_host_tick_hz;
+    double fps = secs > 0 ? sec.frames / secs : 0, shown = secs > 0 ? sec.drawn / secs : 0;
+    double load = 100.0 * (double)sec.busy / (double)g_host_tick_hz / (sec.frames / DS_FPS);
+    u64 parts = sec.prof[PROF_GPU2D] + sec.prof[PROF_GPU3D] + sec.prof[PROF_PRESENT] + sec.prof[PROF_INTERP];
+    double ds = 100.0 - 100.0 * (double)sec.halted / ((double)sec.frames * CYCLES_PER_FRAME);
+    fprintf(speed_file, "%llu,%d,%.1f,%.1f,%.0f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.0f,%u,%u,%llu\n",
+            (unsigned long long)g_frame, cur_scene, fps, shown, load, ms(sec.busy, sec.frames),
+            ms(sec.busy > parts ? sec.busy - parts : 0, sec.frames), ms(sec.prof[PROF_GPU2D], sec.frames),
+            ms(sec.prof[PROF_GPU3D], sec.frames), ms(sec.prof[PROF_PRESENT], sec.frames),
+            ms(sec.prof[PROF_INTERP], sec.frames), ds < 0 ? 0 : ds, sec.late, sec.swaps,
+            sec.swaps ? (unsigned long long)(sec.polys / sec.swaps) : 0ull);
+    if (cur_scene >= 0 && fps < scenes[cur_scene].worst_fps) {
+        scenes[cur_scene].worst_fps = fps;
+        scenes[cur_scene].worst_frame = (u32)g_frame;
+    }
+}
+
+/* ---------------------------------------------------------------------------------------------
+ * Report */
+
+typedef struct {
+    u32 frame;
+    char why[40], file[40];
+} Capture;
+static Capture captures[100];
+static int capture_count;
+
+static void write_report(const char *end) {
+    if (!active) return;
+    FILE *f = open_in_dir("rapport.txt.tmp", "w");
+    if (!f) return;
+    char name[400], cmds[1600];
+    double secs = (double)g_frame / DS_FPS;
+    fprintf(f, "dqix3ds : rapport de session\n\n");
+    fprintf(f, "Session %s, %s\n", session_name, platform_name);
+    fprintf(f, "Écrit à l'image %llu (%d min %02d s de jeu DS)%s%s\n", (unsigned long long)g_frame, (int)secs / 60,
+            (int)secs % 60, end ? " ; " : "", end ? end : "");
+    fprintf(f, "Rejouer sur PC : python dqix3ds.py replay <ce dossier>\n");
+
+    fprintf(f, "\n== Ce que le jeu utilise et qui manque ou reste partiel (par ordre d'apparition) ==\n");
+    fprintf(f, "%-9s %-9s %-9s %-14s  %s\n", "1re img", "dern.", "images", "nombre", "quoi (scène de la 1re fois)");
+    bool done[DIAG_COUNT] = {false};
+    for (;;) {
+        int best = -1;
+        for (int i = 0; i < DIAG_COUNT; i++)
+            if (!done[i] && g_diag[i].frames && (best < 0 || g_diag[i].first < g_diag[best].first)) best = i;
+        if (best < 0) break;
+        done[best] = true;
+        const DiagCounter *c = &g_diag[best];
+        fprintf(f, "%-9u %-9u %-9u %-14llu  %s (%s)\n", c->first, c->last, c->frames, (unsigned long long)c->count,
+                counter_names[best], scene_name((int)c->scene, name, sizeof name));
+    }
+    gpu3d_describe(cmds, sizeof cmds);
+    if (cmds[0]) fprintf(f, "\nCommandes 3D reçues : %s\n", cmds);
+
+    fprintf(f, "\n== Détails, par ordre d'apparition ==\n");
+    fprintf(f, "%-9s %-9s %-12s %-10s  %s\n", "1re img", "dern.", "nombre", "temps ms", "quoi");
+    static bool ndone[NAMED_SIZE];
+    memset(ndone, 0, sizeof ndone);
+    for (;;) {
+        int best = -1;
+        for (int i = 0; i < NAMED_SIZE; i++)
+            if (named[i].used && !ndone[i] && (best < 0 || named[i].first < named[best].first)) best = i;
+        if (best < 0) break;
+        ndone[best] = true;
+        const Named *n = &named[best];
+        fprintf(f, "%-9u %-9u %-12llu %-10.1f  %s : %s (%s)\n", n->first, n->last, (unsigned long long)n->count,
+                (double)n->ticks * 1000.0 / (double)g_host_tick_hz, named_kinds[n->kind], n->desc,
+                scene_name((int)n->scene, name, sizeof name));
+    }
+
+    fprintf(f, "\n== Vitesse par scène ==\n");
+    fprintf(f, "img/s : images DS par seconde réelle (59,8 = vitesse d'origine) ; affichées : celles dessinées.\n");
+    fprintf(f, "charge : temps de travail / temps d'une image DS (plus de 100 %% = trop lent).\n");
+    fprintf(f, "ms par image : jeu (code du jeu et le reste), 2D, 3D, affichage, interpréteur.\n");
+    fprintf(f, "DS occupée : part du temps où le processeur de la DS ne dort pas (100 %% : le jeu est à sa limite).\n");
+    for (int i = 0; i < scene_count; i++) {
+        const Scene *s = &scenes[i];
+        if (!s->frames) continue;
+        double secs_s = (double)s->ticks / (double)g_host_tick_hz;
+        u64 parts = s->prof[PROF_GPU2D] + s->prof[PROF_GPU3D] + s->prof[PROF_PRESENT] + s->prof[PROF_INTERP];
+        double ds = 100.0 - 100.0 * (double)s->halted / ((double)s->frames * CYCLES_PER_FRAME);
+        fprintf(f, "\nscène %d : %s\n", i, scene_name(i, name, sizeof name));
+        fprintf(f, "  %u images à partir de l'image %u ; %.1f img/s, %.1f affichées/s ; %u images en retard\n", s->frames,
+                s->first_frame, secs_s > 0 ? s->frames / secs_s : 0, secs_s > 0 ? (s->frames - s->skipped) / secs_s : 0,
+                s->late);
+        fprintf(f, "  charge %.0f %% (%.2f ms/image) : jeu %.2f, 2D %.2f, 3D %.2f, affichage %.2f, interpréteur %.2f ; "
+                   "DS occupée %.0f %%\n",
+                100.0 * ms(s->busy, s->frames) / (1000.0 / DS_FPS), ms(s->busy, s->frames),
+                ms(s->busy > parts ? s->busy - parts : 0, s->frames), ms(s->prof[PROF_GPU2D], s->frames),
+                ms(s->prof[PROF_GPU3D], s->frames), ms(s->prof[PROF_PRESENT], s->frames),
+                ms(s->prof[PROF_INTERP], s->frames), ds < 0 ? 0 : ds);
+        if (s->worst_fps < 1e8) fprintf(f, "  pire seconde : %.1f img/s (image %u)\n", s->worst_fps, s->worst_frame);
+        if (s->swaps)
+            fprintf(f, "  3D : %.1f images 3D par seconde de jeu DS, %.0f polygones par image 3D (max %u, sommets max %u)\n",
+                    s->swaps * DS_FPS / s->frames, (double)s->counts[DIAG_3D_POLY] / s->swaps, s->max_polygons,
+                    s->max_vertices);
+        bool any = false;
+        for (int c = 0; c < DIAG_COUNT; c++)
+            if (s->counts[c] && c != DIAG_3D_WORDS && c != DIAG_3D_POLY && c != DIAG_3D_SWAP) {
+                if (!any) fprintf(f, "  manques :");
+                fprintf(f, "%s %s %llu", any ? "," : "", counter_names[c], (unsigned long long)s->counts[c]);
+                any = true;
+            }
+        if (any) fprintf(f, "\n");
+    }
+
+    fprintf(f, "\n== Captures ==\n");
+    if (!capture_count) fprintf(f, "(aucune : sur la console, toucher l'écran du bas à droite de l'image ; F12 sur PC)\n");
+    for (int i = 0; i < capture_count; i++)
+        fprintf(f, "n° %d, image %u (%s) : %s.png, %s.bin\n", i + 1, captures[i].frame, captures[i].why,
+                captures[i].file, captures[i].file);
+    fprintf(f, "\nEmpreintes de la mémoire pour le rejeu : empreintes.txt ; vitesse seconde par seconde : vitesse.csv\n");
+    fclose(f);
+
+    char from[800], to[800];
+    snprintf(from, sizeof from, "%s/rapport.txt.tmp", dir);
+    snprintf(to, sizeof to, "%s/rapport.txt", dir);
+    remove(to);
+    rename(from, to);
+}
+
+static void flush_all(void) {
+    if (keys_file) fflush(keys_file);
+    if (speed_file) fflush(speed_file);
+    if (hash_file) fflush(hash_file);
+}
+
+/* FNV-1a over the words of main RAM: the same run gives the same values on every platform. */
+static u32 ram_hash(void) {
+    const u32 *p = (const u32 *)g_main_ram;
+    u32 h = 0x811C9DC5u;
+    for (u32 i = 0; i < MAIN_RAM_SIZE / 4; i++) h = (h ^ p[i]) * 0x01000193u;
+    return h;
+}
+
+void diag_frame(void) {
+    if (!active) return;
+    u64 now = host_ticks();
+    cur_scene = find_scene(g_overlay_mask);
+    Scene *s = &scenes[cur_scene];
+    if (last_tick) {
+        u64 elapsed = now - last_tick;
+        u64 busy = elapsed > wait_ticks ? elapsed - wait_ticks : 0;
+        bool drawn = !g_gpu2d_skip;
+        bool late = busy > (u64)((double)g_host_tick_hz / DS_FPS);
+        s->frames++;
+        s->ticks += elapsed;
+        s->busy += busy;
+        if (!drawn) s->skipped++;
+        if (late) s->late++;
+        sec.frames++;
+        sec.drawn += drawn;
+        sec.late += late;
+        sec.ticks += elapsed;
+        sec.busy += busy;
+        for (int i = 0; i < PROF_COUNT; i++) {
+            u64 d = g_prof_ticks[i] - prof_last[i];
+            prof_last[i] = g_prof_ticks[i];
+            s->prof[i] += d;
+            sec.prof[i] += d;
+        }
+        u64 h = g_halted_cycles - halted_last;
+        halted_last = g_halted_cycles;
+        s->halted += h;
+        sec.halted += h;
+    }
+    for (int c = 0; c < DIAG_COUNT; c++) {
+        u64 d = g_diag[c].count - count_last[c];
+        count_last[c] = g_diag[c].count;
+        s->counts[c] += d;
+        if (c == DIAG_3D_POLY) sec.polys += d;
+        if (c == DIAG_3D_SWAP) sec.swaps += (u32)d;
+    }
+    last_tick = now;
+    wait_ticks = 0;
+
+    if (sec.frames >= 60) {
+        speed_second();
+        memset(&sec, 0, sizeof sec);
+    }
+    if (g_frame % REPORT_EVERY == 0) {
+        if (hash_file) fprintf(hash_file, "%llu %08X\n", (unsigned long long)g_frame, ram_hash());
+        flush_all();
+        write_report(NULL);
+    }
+}
+
+/* ---------------------------------------------------------------------------------------------
+ * Inputs */
+
+static u32 in_buttons;
+static bool in_touch;
+static int in_x, in_y;
+
+void diag_input(u32 buttons, bool touching, int x, int y) {
+    if (!keys_file) return;
+    if (!touching) x = y = 0;
+    if (buttons == in_buttons && touching == in_touch && x == in_x && y == in_y) return;
+    in_buttons = buttons;
+    in_touch = touching;
+    in_x = x;
+    in_y = y;
+    static const char *const names[] = {"A", "B", "SELECT", "START", "RIGHT", "LEFT", "UP", "DOWN", "R", "L", "X", "Y"};
+    fprintf(keys_file, "%llu:", (unsigned long long)g_frame);
+    bool first = true;
+    for (int b = 0; b < 12; b++)
+        if (buttons >> b & 1) {
+            fprintf(keys_file, "%s%s", first ? "" : "+", names[b]);
+            first = false;
+        }
+    if (touching) fprintf(keys_file, "%sTOUCH@%d/%d", first ? "" : "+", x, y);
+    fputc('\n', keys_file);
+}
+
+/* ---------------------------------------------------------------------------------------------
+ * Captures */
+
+int diag_capture(const char *why) {
+    if (!active || capture_count >= (int)(sizeof captures / sizeof captures[0])) return 0;
+    Capture *c = &captures[capture_count];
+    c->frame = (u32)g_frame;
+    snprintf(c->why, sizeof c->why, "%s", why);
+    snprintf(c->file, sizeof c->file, "capture_%02d_%06llu", capture_count + 1, (unsigned long long)g_frame);
+    char path[800];
+    snprintf(path, sizeof path, "%s/%s.png", dir, c->file);
+    if (!png_write_screens(path)) return 0;
+    snprintf(path, sizeof path, "%s/%s.bin", dir, c->file);
+    FILE *f = fopen(path, "wb");
+    if (f) {   /* VRAM, palettes, OAM, then the registers 0x04000000-0x04001FFF */
+        fwrite(g_vram, 1, sizeof g_vram, f);
+        fwrite(g_palette, 1, 0x800, f);
+        fwrite(g_oam, 1, 0x800, f);
+        for (u32 off = 0; off < 0x2000; off += 2) {
+            u16 v = (u16)io_reg16(off);
+            fwrite(&v, 2, 1, f);
+        }
+        fclose(f);
+    }
+    capture_count++;
+    LOGI("diag", "capture %d à l'image %llu (%s)", capture_count, (unsigned long long)g_frame, why);
+    gpu2d_describe();
+    if (keys_file) fprintf(keys_file, "# capture %d image %llu\n", capture_count, (unsigned long long)g_frame);
+    flush_all();
+    log_flush();
+    write_report(NULL);
+    return capture_count;
+}
+
+/* ---------------------------------------------------------------------------------------------
+ * Session */
+
+static bool is_session_name(const char *n) {
+    /* 2026-12-20_14h03m22, maybe followed by _2 ... */
+    static const char pat[] = "dddd-dd-dd_ddhddmdd";
+    for (int i = 0; pat[i]; i++) {
+        if (!n[i]) return false;
+        if (pat[i] == 'd' ? (n[i] < '0' || n[i] > '9') : n[i] != pat[i]) return false;
+    }
+    return true;
+}
+
+static int cmp_str(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
+
+/* Deletes the oldest session folders, keeping KEEP_SESSIONS - 1 (the new one comes next). */
+static void prune_sessions(const char *base) {
+    DIR *d = opendir(base);
+    if (!d) return;
+    char *list[256];
+    int n = 0;
+    struct dirent *e;
+    while ((e = readdir(d)) && n < 256)
+        if (is_session_name(e->d_name)) list[n++] = strdup(e->d_name);
+    closedir(d);
+    qsort(list, (size_t)n, sizeof list[0], cmp_str);
+    for (int i = 0; i < n; i++) {
+        if (i < n - (KEEP_SESSIONS - 1)) {
+            char path[700], file[1000];
+            snprintf(path, sizeof path, "%s/%s", base, list[i]);
+            DIR *sd = opendir(path);
+            if (sd) {
+                while ((e = readdir(sd))) {
+                    if (e->d_name[0] == '.') continue;
+                    snprintf(file, sizeof file, "%s/%s", path, e->d_name);
+                    remove(file);
+                }
+                closedir(sd);
+            }
+            rmdir(path);
+        }
+        free(list[i]);
+    }
+}
+
+static void copy_file(const char *from, const char *to) {
+    FILE *in = fopen(from, "rb");
+    if (!in) return;
+    FILE *out = fopen(to, "wb");
+    if (out) {
+        static char buf[0x10000];
+        size_t n;
+        while ((n = fread(buf, 1, sizeof buf, in)) > 0) fwrite(buf, 1, n, out);
+        fclose(out);
+    }
+    fclose(in);
+}
+
+const char *diag_open(const DiagStart *st) {
+    char base[600];
+    snprintf(base, sizeof base, "%.590s/diag", st->base_dir);
+    MAKE_DIR(base);
+    prune_sessions(base);
+
+    int y, mo, d, h, mi, s, wd;
+    diag_civil(st->clock, &y, &mo, &d, &h, &mi, &s, &wd);
+    snprintf(session_name, sizeof session_name, "%04d-%02d-%02d_%02dh%02dm%02d", y, mo, d, h, mi, s);
+    snprintf(dir, sizeof dir, "%s/%s", base, session_name);
+    for (int k = 2; MAKE_DIR(dir) != 0 && k < 100; k++) {
+        snprintf(session_name + 19, sizeof session_name - 19, "_%d", k);
+        snprintf(dir, sizeof dir, "%s/%s", base, session_name);
+    }
+    snprintf(platform_name, sizeof platform_name, "%s", st->platform);
+
+    FILE *f = open_in_dir("session.txt", "w");
+    if (!f) {
+        LOGW("diag", "impossible de créer le dossier de diagnostic %s", dir);
+        return NULL;
+    }
+    fprintf(f, "# dqix3ds : début de la session, pour la rejouer sur PC (python dqix3ds.py replay <ce dossier>)\n");
+    fprintf(f, "plateforme=%s\n", st->platform);
+    fprintf(f, "horloge=%04d-%02d-%02d %02d:%02d:%02d\n", y, mo, d, h, mi, s);
+    fprintf(f, "langue=%d\n", st->language);
+    fprintf(f, "nom=");
+    for (int i = 0; i < 10 && st->user_name && st->user_name[i]; i++) fprintf(f, "%04X", st->user_name[i]);
+    fprintf(f, "\n");
+    FILE *sv = st->save_path ? fopen(st->save_path, "rb") : NULL;
+    if (sv) {
+        fclose(sv);
+        char to[800];
+        snprintf(to, sizeof to, "%s/sauvegarde_debut.sav", dir);
+        copy_file(st->save_path, to);
+        fprintf(f, "sauvegarde=sauvegarde_debut.sav\n");
+    } else {
+        fprintf(f, "sauvegarde=\n");
+    }
+    fclose(f);
+
+    keys_file = open_in_dir("touches.txt", "w");
+    hash_file = open_in_dir("empreintes.txt", "w");
+    speed_file = open_in_dir("vitesse.csv", "w");
+    if (speed_file)
+        fprintf(speed_file, "image,scène,img/s,affichées/s,charge %%,ms travail,ms jeu,ms 2D,ms 3D,ms affichage,"
+                            "ms interpréteur,DS occupée %%,images en retard,images 3D,polygones par image 3D\n");
+    active = true;
+    LOGI("diag", "session %s", dir);
+    return dir;
+}
+
+void diag_close(const char *why) {
+    if (!active) return;
+    speed_second();
+    write_report(why);
+    active = false;
+    if (keys_file) fclose(keys_file);
+    if (speed_file) fclose(speed_file);
+    if (hash_file) fclose(hash_file);
+    keys_file = speed_file = hash_file = NULL;
+}
