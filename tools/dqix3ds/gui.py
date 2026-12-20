@@ -23,6 +23,7 @@ import sys
 import threading
 import time
 import tkinter as tk
+import webbrowser
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from tkinter.scrolledtext import ScrolledText
@@ -32,6 +33,7 @@ from .qr import qr_matrix
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SETTINGS = REPO_ROOT / "build" / "gui.json"
+KOFI_URL = "https://ko-fi.com/dhmetha"   # opened in the browser only on a click
 
 # Progress of the build: where each step starts (percent); the compilation goes by Ninja's [n/m].
 STEPS = [("Vérification de la ROM", 0), ("Extraction", 2), ("Traduction", 5), ("Icône", 14), ("Compilation", 15),
@@ -122,6 +124,11 @@ class App:
         self._make_sd_panel()
         self._make_net_panel()
         self.show_sd_panel()
+
+        support = ttk.Label(root, text="Soutenir le développement de dqix3ds sur Ko-fi", foreground="#0050a0",
+                            cursor="hand2", font=("TkDefaultFont", 9, "underline"))
+        support.pack(side="bottom", anchor="e", padx=10, pady=(0, 6))
+        support.bind("<Button-1>", lambda e: webbrowser.open(KOFI_URL))
 
         self.check_rom()
         self.root.after(100, self.poll)

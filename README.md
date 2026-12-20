@@ -234,6 +234,12 @@ Variables d'environnement pour les essais :
 | `build/` | Tout ce qui est produit depuis ta ROM, jamais versionné (`build/usa/`, `build/jpn/` : les autres versions) |
 | `roms/` | Tes ROMs et sauvegardes, jamais versionnées |
 
+## Soutenir le projet
+
+dqix3ds est gratuit et le restera. Si tu veux aider à couvrir les coûts de développement, tu
+peux soutenir le projet sur Ko-fi : [ko-fi.com/dhmetha](https://ko-fi.com/dhmetha). Un don ne
+donne accès à rien de plus : tout est déjà dans ce dépôt, pour tout le monde.
+
 ## Licence et avertissement
 
 Le code de ce dépôt est sous licence **MIT** (fichier [LICENSE](LICENSE)) : chacun peut
