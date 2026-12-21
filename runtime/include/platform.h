@@ -41,8 +41,12 @@ bool reports_send(const char *diag_dir, const char *current, void (*refresh)(voi
 enum { PILOT_NONE, PILOT_CAPTURE, PILOT_RESTART, PILOT_QUIT };
 bool pilot_input(u32 *buttons, bool *touch, int *tx, int *ty, int *stick);
 int pilot_take_action(void);
-/* The 2D thread (gpu2d.c, New 3DS) has drawn a frame: its pictures go to the screens' back
- * buffers from that thread, the VBlank then only adds the text. */
+/* The 2D thread (gpu2d.c, New 3DS) draws a frame for the screens: platform_pictures_begin before
+ * its first line, platform_lines as its lines are drawn (the pictures are enlarged as they come),
+ * platform_pictures once it is drawn. Its pictures go to the screens' back buffers from that
+ * thread or the scaler's; the VBlank then only adds the text. */
+void platform_pictures_begin(int top_engine);
+void platform_lines(int done);
 void platform_pictures(int top_engine);
 /* 3DS: how evenly the pictures reached the screens over the session (the "1 % low"), for the
  * report. */

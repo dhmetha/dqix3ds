@@ -1,5 +1,8 @@
 # dqix3ds
 
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Support me on Ko-fi](https://img.shields.io/badge/Ko--fi-support%20me-ff5e5b?logo=ko-fi&logoColor=white)](https://ko-fi.com/dhmetha)
+
 Dragon Quest IX as a native 3DS application: the DS game's code is translated for the 3DS
 processor instead of running in the console's DS mode. Designed for the console itself, all
 models: 3DS, 3DS XL, 2DS, New 3DS, New 3DS XL, New 2DS XL.
@@ -59,8 +62,9 @@ credits, title screen, menus and character creation are displayed and respond to
 the opening video plays. 3D has been drawn since 2026-12-20 (characters, scenery, battles: the
 DS geometry engine; on the console, polygons drawn by the 3DS graphics chip, software rendering
 as a fallback and on PC). On New 3DS, 2D is drawn on the third core while the game keeps
-running. **No sound yet.** On the console, the speed is shown above the image; touching the
-bottom screen outside the DS image shows the log (and the cache). See
+running. **No sound yet.** On New 3DS, both DS pictures are enlarged to the height of the
+screens (320×240: the whole bottom screen, the middle of the top one). In the debug build, the
+frames per second are shown over the top of the picture, and L+R+Y shows the log. See
 [docs/ROADMAP.md](docs/ROADMAP.md) for the milestones and
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the design.
 
@@ -122,7 +126,7 @@ console's clock) instead of the day.
 By default the application is the game alone: no file on the card but the save, no network,
 nothing on the screens but the game. `--debug` (the "Mode debug" box in the window, unticked by
 default) builds the version for testing and development instead: the frames per second and the
-load above the picture, the log on the bottom screen, the captures and the reports on the SD
+load on the top screen, the log on the bottom screen, the captures and the reports on the SD
 card, the live link with the PC and its remote control, the sampling profiler (see "Reporting a
 problem"). It is built in its own folder (`build/3ds-debug/`, `build/usa/3ds-debug/`...), so
 going from one to the other recompiles nothing; both install as the same application, with the
@@ -156,6 +160,13 @@ x3, x4 (New 3DS, or a Circle Pad Pro; the speed shows at the top right while it 
 game goes as fast as the console allows: a step the console cannot reach gives its top speed.
 L+R+START+SELECT quits.
 
+On New 3DS, the DS pictures (256×192) are enlarged by 1.25 to the height of the screens: they
+fill the bottom screen (320×240), and the middle of the top one, with a black band on each side
+(the DS's 4:3, not stretched to the full width). Each group of 4 pixels gives 5: the pixels
+themselves stay sharp, and the ones in between mix their two neighbours, so the text stays
+legible without uneven columns. A thread on the second core does this as the 2D lines are
+drawn. On the other models, the pictures stay at their DS size, in the middle of the screens.
+
 ### Reporting a problem
 
 This needs the debug version (`--debug`, or the "Mode debug" box in the window). Each of its
@@ -170,8 +181,9 @@ kept). It contains:
 | `touches.txt`, `session.txt`, `sauvegarde_debut.sav` | everything needed to replay the session exactly on PC: buttons, stylus and circle pad frame by frame, clock, console language and name, save at the start |
 | `capture_NN_<image>.png` / `.bin` | the captures: both screens, and the state of the video memory |
 
-When something looks wrong (broken image, slowness, freeze), **touch the bottom screen to the
-right of the DS image**: a capture is saved ("Capture 1 enregistrée" (Capture 1 saved) is
+When something looks wrong (broken image, slowness, freeze), **press L+R+X** (on the
+other models, where the picture keeps its DS size, touch the bottom screen to the right of it;
+L+R+Y, or a touch outside the picture, shows the log): a capture is saved ("Capture 1 enregistrée" (Capture 1 saved) is
 displayed) and noted in the report, to the exact frame. On PC,
 `python dqix3ds.py replay <folder>` replays the session: same keys on the same frames, from the
 same save, hence the same screens; it tells whether the two runs stayed identical (memory

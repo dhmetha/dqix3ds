@@ -254,8 +254,12 @@ of its time is spent in the interpreter (see the lead in phase 2).
 ## Phase 7: improvements
 
 - [ ] Top screen at 400×240
+- [x] Pictures enlarged to the height of the screens on New 3DS (2026-12-21): 320×240, ×1.25
+      with a sharp filter, by a thread on the second core that follows the 2D line by line;
+      touches mapped back to the DS picture
+- [ ] 3D drawn at 320×240 by the PICA200, combined with the enlarged 2D
 - [ ] 60 fps mode
-- [ ] Display options (sharp pixels, scaled up)
+- [ ] Display options (sharp 1:1 pixels, enlarged)
 - [ ] Stereoscopic 3D (to be assessed)
 
 ## Diagnostics
@@ -263,8 +267,8 @@ of its time is spent in the interpreter (see the lead in phase 2).
 Each launch, on PC as on the console, writes a session folder
 (`diag/<date>_<time>/`, `runtime/src/diag.c`): a report of the hardware functions that the
 game uses and that are missing, scene by scene (a scene = the overlays in memory), speed per
-scene and second by second, screenshots on demand (bottom screen, to the right of the image;
-F12 on PC), and the recording of the inputs. The run depends only on the starting save, the
+scene and second by second, screenshots on demand (L+R+X on New 3DS; bottom screen, to the
+right of the image, on the other models; F12 on PC), and the recording of the inputs. The run depends only on the starting save, the
 starting clock (the DS clock then follows game time) and the inputs:
 `python dqix3ds.py replay <session>` replays a console session on PC, frame by frame, and
 compares memory hashes (verified identical from one run to the next on PC; still to be

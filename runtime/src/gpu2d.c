@@ -950,12 +950,17 @@ static void worker_main(void *arg) {
             continue;
         }
         const FrameRegs *fr = &frames[handed];
+        const int top = (fr->lines[191].powcnt & 0x8000) ? 0 : 1;   /* (the registers are all taken) */
         g_core2_2d = C2_2D_LINES;
         u64 t0 = svcGetSystemTick();
-        draw_frame(fr);
+        if (!fr->skip) platform_pictures_begin(top);
+        for (int line = 0; line < 192; line++) {
+            draw_line(fr, line);
+            if ((line & 7) == 7 && !fr->skip) platform_lines(line + 1);
+        }
         if (!fr->skip) {
             g_core2_2d = C2_2D_PICTURES;
-            platform_pictures((fr->lines[191].powcnt & 0x8000) ? 0 : 1);
+            platform_pictures(top);
         }
         worker_ticks += svcGetSystemTick() - t0;
         __atomic_store_n(&frames_done, done + 1, __ATOMIC_RELEASE);

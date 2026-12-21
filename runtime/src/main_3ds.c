@@ -118,10 +118,14 @@ static void to_ascii(const char *in, char *out, size_t size) {
 }
 
 /* ---------------------------------------------------------------------------------------------
- * Screens. Both are RGB565, double buffered; the DS pictures sit in the middle (256x192 in
- * 400x240 on top, in 320x240 below). The band above the top picture shows the speed. A touch
- * on the bottom screen outside the DS picture switches it between the game and the log, except
- * in the band right of the picture, which takes a capture for the developers (diag.c).
+ * Screens. Both are RGB565, double buffered. On the New 3DS the DS pictures are enlarged to the
+ * screens' height (scale_picture(): 320x240, the whole bottom screen, the middle of the top one);
+ * on the other models they sit in the middle at their size (256x192 in 400x240 on top, in
+ * 320x240 below). The speed, when it is not x1, shows at the top right. Debug build: the frames
+ * per second and the load go over the top of the top picture; a touch on the bottom screen
+ * outside the DS picture switches it between the game and the log, except in the band right of
+ * the picture, which takes a capture for the developers (diag.c); with the pictures enlarged,
+ * L+R+Y and L+R+X do the same.
  * Text uses the 8x8 font of libctru's console (one byte per row, bit 7 on the left). */
 
 #define TOP_X 72
@@ -210,14 +214,231 @@ static void clear_rows(u16 *fb, int width, int y0, int y1) {
     for (int x = 0; x < width; x++) memset(fb + x * 240 + (240 - y1), 0, (size_t)(y1 - y0) * 2);
 }
 
-/* From the 2D thread, once it has drawn a frame (gpu2d.c): the game's thread is then waiting
- * at the VBlank, and changes none of this before present(). */
-static bool pictures_ready;
+/* ---------------------------------------------------------------------------------------------
+ * The pictures enlarged (New 3DS): 256x192 to 320x240, x1.25, the height of the screens: the
+ * bottom one whole, the top one with a band of 40 columns on each side (the DS's 4:3, not
+ * stretched). Every 4 pixels give 5, in both directions: the first and last of the 5 are the
+ * pixels themselves, the three others mix two neighbours as a picture first doubled then
+ * smoothed would ("sharp bilinear": crisp, without the uneven columns of a plain enlargement).
+ * Done on the second core (the system's, which the game leaves free otherwise), following the
+ * 2D thread line by line (platform_lines); present() waits for it at the VBlank. Without that
+ * thread, where the pictures are drawn (the 2D thread, or present()). */
+
+#define SCALED_W 320
+#define TOP_SX 40                 /* the enlarged top picture's first column */
+#define LANES 0x07E0F81Fu         /* RGB565 with the green moved up: two weighted sums never overlap */
+
+static const u8 phase_row[5] = {0, 0, 1, 2, 3};      /* of the 4 source pixels, the first one mixed */
+static const u8 phase_weight[5] = {32, 3, 16, 29, 32};   /* its weight in 32nds, the next one's the rest */
+
+static inline u32 lanes(u16 ds) {
+    u32 c = rgb565(ds);
+    return (c | c << 16) & LANES;
+}
+static inline u32 mix(u32 a, u32 b, u32 wa) { return ((a * wa + b * (32 - wa)) >> 5) & LANES; }
+static inline u16 unlanes(u32 x) { return (u16)(x | x >> 16); }
+
+/* The source rows in lanes, the last three converted (each is needed by two output rows). */
+typedef struct {
+    const u16 *pic;
+    int id[3];
+    u32 rows[3][256];
+} LaneRows;
+
+static const u32 *lane_row(LaneRows *lr, int r) {
+    int k = r % 3;
+    if (lr->id[k] != r) {
+        const u16 *src = lr->pic + r * 256;
+        for (int x = 0; x < 256; x++) lr->rows[k][x] = lanes(src[x]);
+        lr->id[k] = r;
+    }
+    return lr->rows[k];
+}
+
+/* Output row v (0-239) of the enlarged picture: 320 RGB565 pixels. */
+static void scaled_row(LaneRows *lr, int v, u16 *out) {
+    u32 mixed[256];
+    const u32 *m;
+    int a = (v / 5) * 4 + phase_row[v % 5];
+    u32 w = phase_weight[v % 5];
+    if (w == 32) {
+        m = lane_row(lr, a);
+    } else {
+        const u32 *ra = lane_row(lr, a), *rb = lane_row(lr, a + 1);
+        for (int x = 0; x < 256; x++) mixed[x] = mix(ra[x], rb[x], w);
+        m = mixed;
+    }
+    for (int g = 0; g < 64; g++, m += 4, out += 5) {
+        out[0] = unlanes(m[0]);
+        out[1] = unlanes(mix(m[0], m[1], 3));
+        out[2] = unlanes(mix(m[1], m[2], 16));
+        out[3] = unlanes(mix(m[2], m[3], 29));
+        out[4] = unlanes(m[3]);
+    }
+}
+
+/* A DS picture enlarged into a framebuffer from column x0, two rows at a time (one 32-bit write
+ * for both, as in draw_picture). */
+static void scale_picture(u16 *fb, int x0, const u16 *pic) {
+    LaneRows lr = {.pic = pic, .id = {-1, -1, -1}};
+    u16 r0[SCALED_W], r1[SCALED_W];
+    for (int v = 0; v < 240; v += 2) {
+        scaled_row(&lr, v, r0);
+        scaled_row(&lr, v + 1, r1);
+        u16 *col = fb + x0 * 240 + 238 - v;
+        for (int u = 0; u < SCALED_W; u++, col += 240) *(u32 *)(void *)col = r1[u] | (u32)r0[u] << 16;
+    }
+}
+
+static void scale_top(u16 *fb, const u16 *pic) {
+    memset(fb, 0, TOP_SX * 240 * 2);   /* the bands (and what text was drawn on them) */
+    memset(fb + (TOP_SX + SCALED_W) * 240, 0, (400 - TOP_SX - SCALED_W) * 240 * 2);
+    scale_picture(fb, TOP_SX, pic);
+}
+
+static bool scaled_view;               /* the pictures are shown enlarged (New 3DS) */
+static bool pictures_ready;            /* this frame's pictures are in the framebuffers */
+
+/* The scaler, a thread on the second core. It follows the 2D thread line by line: the pictures
+ * are ready soon after the last line. The back buffers go from one to the other:
+ * IDLE: nobody writes them; WORKING: the scaler does (frame begun by the 2D thread);
+ * DONE: they hold the pictures of a frame, not shown yet; SHOWING: present() adds its text and
+ * swaps them. */
+enum { SC_IDLE, SC_WORKING, SC_DONE, SC_SHOWING };
+static Thread scale_thread;
+static LightEvent scale_go, scale_more;
+static LightLock scale_lock;
+static CondVar scale_cv;
+static int scale_state;                /* (with scale_lock) */
+static int scale_engine;               /* the top engine of the frame being enlarged */
+static volatile int lines_done;        /* lines of that frame drawn by the 2D thread */
+static bool frame_scaled;              /* (2D thread) this frame goes to the scaler */
+static u64 scale_ticks;                /* for the log (debug build) */
+static u32 scale_count, scale_late;
+
+static inline s64 ticks_to_ns(u64 t) { return (s64)(t * 1000000 / (u64)(TICKS_PER_SECOND / 1000)); }
+
+/* Waits, scale_lock held, while the state is `busy`, until `until` (ticks): the state then. */
+static int scale_wait_locked(int busy, int busy2, u64 until) {
+    while (scale_state == busy || scale_state == busy2) {
+        u64 now = svcGetSystemTick();
+        if (now >= until) break;
+        CondVar_WaitTimeout(&scale_cv, &scale_lock, ticks_to_ns(until - now));
+    }
+    return scale_state;
+}
+
+static void scale_set(int state) {
+    LightLock_Lock(&scale_lock);
+    scale_state = state;
+    CondVar_Broadcast(&scale_cv);
+    LightLock_Unlock(&scale_lock);
+}
+
+/* Until `need` lines are drawn: false if the 2D thread stopped giving any (50 ms). */
+static bool lines_wait(int need) {
+    while (__atomic_load_n(&lines_done, __ATOMIC_ACQUIRE) < need) {
+        int before = lines_done;
+        LightEvent_WaitTimeout(&scale_more, 50000000);
+        if (__atomic_load_n(&lines_done, __ATOMIC_ACQUIRE) == before && before < need) return false;
+    }
+    return true;
+}
+
+static void scale_main(void *arg) {
+    (void)arg;
+    u16 r0[SCALED_W], r1[SCALED_W];
+    for (;;) {
+        LightEvent_Wait(&scale_go);
+        LightLock_Lock(&scale_lock);
+        bool work = scale_state == SC_WORKING;
+        int top = scale_engine;
+        LightLock_Unlock(&scale_lock);
+        if (!work) continue;
+        u64 t0 = svcGetSystemTick(), waited = 0;
+        u16 w, h;
+        u16 *fb[2] = {(u16 *)gfxGetFramebuffer(GFX_TOP, GFX_LEFT, &w, &h),
+                      (u16 *)gfxGetFramebuffer(GFX_BOTTOM, GFX_LEFT, &w, &h)};
+        memset(fb[0], 0, TOP_SX * 240 * 2);   /* the bands of the top screen */
+        memset(fb[0] + (TOP_SX + SCALED_W) * 240, 0, (400 - TOP_SX - SCALED_W) * 240 * 2);
+        LaneRows lr[2] = {{.pic = g_screen[top], .id = {-1, -1, -1}}, {.pic = g_screen[top ^ 1], .id = {-1, -1, -1}}};
+        bool whole = true;
+        for (int v = 0; v < 240 && whole; v += 2) {
+            /* the source rows output rows v and v+1 read */
+            int need = ((v + 1) / 5) * 4 + phase_row[(v + 1) % 5] + (phase_weight[(v + 1) % 5] < 32 ? 2 : 1);
+            if (lines_done < need) {
+                u64 w0 = svcGetSystemTick();
+                whole = lines_wait(need);
+                waited += svcGetSystemTick() - w0;
+            }
+            for (int s = 0; s < 2 && whole; s++) {
+                scaled_row(&lr[s], v, r0);
+                scaled_row(&lr[s], v + 1, r1);
+                u16 *col = fb[s] + (s ? 0 : TOP_SX) * 240 + 238 - v;
+                for (int u = 0; u < SCALED_W; u++, col += 240) *(u32 *)(void *)col = r1[u] | (u32)r0[u] << 16;
+            }
+        }
+        scale_ticks += svcGetSystemTick() - t0 - waited;
+        scale_count++;
+        scale_set(whole ? SC_DONE : SC_IDLE);
+    }
+}
+
+static void scale_start(void) {
+    scaled_view = true;   /* (without the thread, the pictures are enlarged where they were drawn) */
+    u32 limit = 0;
+    if ((R_FAILED(APT_GetAppCpuTimeLimit(&limit)) || limit < 40) && R_FAILED(APT_SetAppCpuTimeLimit(40))) return;
+    LightEvent_Init(&scale_go, RESET_ONESHOT);
+    LightEvent_Init(&scale_more, RESET_ONESHOT);
+    LightLock_Init(&scale_lock);
+    CondVar_Init(&scale_cv);
+    s32 prio = 0x30;
+    svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
+    scale_thread = threadCreate(scale_main, NULL, 0x4000, prio - 1, 1, true);
+}
+
+/* From the 2D thread (gpu2d.c), before the first line of a frame for the screens: the frame
+ * before was shown (or replaced: it was late). */
+void platform_pictures_begin(int top_engine) {
+    frame_scaled = false;
+    if (!scale_thread || show_log || !video_on || full_clears > 0) return;
+    LightLock_Lock(&scale_lock);
+    int state = scale_wait_locked(SC_WORKING, SC_SHOWING, svcGetSystemTick() + (u64)(TICKS_PER_SECOND / 20));
+    if (state == SC_IDLE || state == SC_DONE) {
+        scale_state = SC_WORKING;
+        scale_engine = top_engine;
+        __atomic_store_n(&lines_done, 0, __ATOMIC_RELEASE);
+        frame_scaled = true;
+    }
+    LightLock_Unlock(&scale_lock);
+    if (frame_scaled) LightEvent_Signal(&scale_go);
+}
+
+/* ... as its lines are drawn: `done` of them. */
+void platform_lines(int done) {
+    if (!frame_scaled) return;
+    __atomic_store_n(&lines_done, done, __ATOMIC_RELEASE);
+    LightEvent_Signal(&scale_more);
+}
+
+/* ... once it has drawn the frame. The game's thread is then waiting at the VBlank, and changes
+ * none of this before present(). */
 void platform_pictures(int top_engine) {
+    if (scale_thread) {
+        platform_lines(192);
+        return;
+    }
     if (show_log || !video_on || full_clears > 0) return;
     u16 w, h;
-    draw_picture((u16 *)gfxGetFramebuffer(GFX_TOP, GFX_LEFT, &w, &h), TOP_X, g_screen[top_engine]);
-    draw_picture((u16 *)gfxGetFramebuffer(GFX_BOTTOM, GFX_LEFT, &w, &h), BOTTOM_X, g_screen[top_engine ^ 1]);
+    u16 *top_fb = (u16 *)gfxGetFramebuffer(GFX_TOP, GFX_LEFT, &w, &h);
+    u16 *bot_fb = (u16 *)gfxGetFramebuffer(GFX_BOTTOM, GFX_LEFT, &w, &h);
+    if (scaled_view) {
+        scale_top(top_fb, g_screen[top_engine]);
+        scale_picture(bot_fb, 0, g_screen[top_engine ^ 1]);
+    } else {
+        draw_picture(top_fb, TOP_X, g_screen[top_engine]);
+        draw_picture(bot_fb, BOTTOM_X, g_screen[top_engine ^ 1]);
+    }
     pictures_ready = true;
 }
 
@@ -325,23 +546,55 @@ static void jolt_check(u64 now) {
 }
 #endif
 
-static void present(void) {
+/* Puts the pictures on the screens, with the text: false if there was nothing new to show (the
+ * scaler late: present_owed, it is done at the next VBlank). */
+static bool present_owed;
+static bool pending_new_3d;   /* the pictures to show bring a new 3D picture */
+static bool present(void) {
+    bool full = full_clears > 0 || show_log || !video_on;
+    bool ready;
+    if (scale_thread) {
+        /* the scaler: until the time the screens need (platform_frame_slack_ns), 1 ms at least */
+        LightLock_Lock(&scale_lock);
+        u64 until = svcGetSystemTick() + (u64)(TICKS_PER_SECOND / 1000)
+                    + (u64)(platform_frame_slack_ns() * (long long)(TICKS_PER_SECOND / 1000) / 1000000);
+        int state = scale_wait_locked(SC_WORKING, SC_WORKING, until);
+        if (state == SC_WORKING) {
+            LightLock_Unlock(&scale_lock);
+            if (!present_owed) scale_late++;
+            present_owed = true;
+            return false;
+        }
+        present_owed = false;
+        ready = state == SC_DONE && !full;
+        /* nothing new, the screens keep the last pictures (the back buffers hold older ones) */
+        if (!full && !ready && gpu2d_async()) {
+            LightLock_Unlock(&scale_lock);
+            return false;
+        }
+        scale_state = SC_SHOWING;
+        LightLock_Unlock(&scale_lock);
+    } else {
+        ready = pictures_ready && !full;   /* drawn by the 2D thread */
+        pictures_ready = false;
+    }
     u16 w, h;
     u16 *top_fb = (u16 *)gfxGetFramebuffer(GFX_TOP, GFX_LEFT, &w, &h);
     u16 *bot_fb = (u16 *)gfxGetFramebuffer(GFX_BOTTOM, GFX_LEFT, &w, &h);
+    int top = gpu2d_top_engine();
     /* the pictures cover their area; only the text bands change otherwise */
-    if (full_clears > 0 || show_log || !video_on) {
+    if (full) {
         memset(top_fb, 0, 400 * 240 * 2);
         memset(bot_fb, 0, 320 * 240 * 2);
         if (full_clears > 0) full_clears--;
-    } else {
+    } else if (!scaled_view) {
         clear_rows(top_fb, 400, 0, PIC_Y);
         clear_rows(top_fb, 400, PIC_Y + 192, 240);
     }
-    int top = gpu2d_top_engine();
-    bool ready = pictures_ready;   /* drawn by the 2D thread */
-    pictures_ready = false;
-    if (video_on && !ready) draw_picture(top_fb, TOP_X, g_screen[top]);
+    if (video_on && !ready) {
+        if (scaled_view) scale_top(top_fb, g_screen[top]);
+        else draw_picture(top_fb, TOP_X, g_screen[top]);
+    }
     if (speed) draw_text(top_fb, 400 - 8 * (int)strlen(speed_names[speed]), 0, speed_names[speed], YELLOW);
 #ifdef DQIX_DEBUG
     draw_text(top_fb, 0, 0, title_line, GREY);
@@ -367,14 +620,20 @@ static void present(void) {
             draw_text(bot_fb, 0, 8 * i, log_rows[row], log_color[row]);
         }
     } else if (video_on) {
-        if (!ready) draw_picture(bot_fb, BOTTOM_X, g_screen[top ^ 1]);
+        if (!ready) {
+            if (scaled_view) scale_picture(bot_fb, 0, g_screen[top ^ 1]);
+            else draw_picture(bot_fb, BOTTOM_X, g_screen[top ^ 1]);
+        }
 #ifdef DQIX_DEBUG
-        draw_text(bot_fb, 4, 224, "Toucher hors de l'image : journal", GREY);
-        draw_text(bot_fb, 4, 232, "A droite de l'image : capture", GREY);
+        if (!scaled_view) {
+            draw_text(bot_fb, 4, 224, "Toucher hors de l'image : journal", GREY);
+            draw_text(bot_fb, 4, 232, "A droite de l'image : capture", GREY);
+        }
 #endif
     }
     gfxFlushBuffers();
     gfxSwapBuffers();
+    if (scale_thread) scale_set(SC_IDLE);
     u64 t = svcGetSystemTick();
     /* (a pause longer than 2 s: the HOME menu or the end screen, not the game) */
     if (last_present && video_on && !show_log && t - last_present < (u64)(2 * TICKS_PER_SECOND)) {
@@ -382,13 +641,14 @@ static void present(void) {
         smooth_add(&sm_session, t - last_present);
     }
     last_present = t;
-    if (gpu2d_shown_new_3d()) {
+    if (pending_new_3d) {
         if (last_present_3d && video_on && !show_log && t - last_present_3d < (u64)(2 * TICKS_PER_SECOND)) {
             smooth_add(&sm3d_window, t - last_present_3d);
             smooth_add(&sm3d_session, t - last_present_3d);
         }
         last_present_3d = t;
     }
+    return true;
 }
 
 static void refresh_screens(void) {
@@ -447,6 +707,11 @@ void platform_exit(int code) {
 #else
     if (!closing && code) end_screen(true);
 #endif
+    if (scale_thread) {   /* (it writes to the framebuffers) */
+        LightLock_Lock(&scale_lock);
+        scale_wait_locked(SC_WORKING, SC_WORKING, svcGetSystemTick() + (u64)(TICKS_PER_SECOND / 20));
+        LightLock_Unlock(&scale_lock);
+    }
     romfsExit();
     gfxExit();
     exit(code);
@@ -485,16 +750,26 @@ void platform_vblank(void) {
     touchPosition touch;
     hidTouchRead(&touch);
     int tx = touch.px - BOTTOM_X, ty = touch.py - PIC_Y;
+    if (scaled_view) {   /* the enlarged picture fills the bottom screen */
+        tx = touch.px * 4 / 5;
+        ty = touch.py * 4 / 5;
+    }
     bool inside = tx >= 0 && tx < 256 && ty >= 0 && ty < 192;
 #ifdef DQIX_DEBUG
-    if ((down & KEY_TOUCH) && !show_log && touch.px >= BOTTOM_X + 256) {
+    /* (enlarged, no room around the picture: L+R+X for a capture, L+R+Y for the log) */
+    const bool lr_held = (held & (KEY_L | KEY_R)) == (KEY_L | KEY_R);
+    const bool capture = scaled_view ? lr_held && (down & KEY_X) && !show_log
+                                     : (down & KEY_TOUCH) && !show_log && touch.px >= BOTTOM_X + 256;
+    const bool switch_log = scaled_view ? (lr_held && (down & KEY_Y)) || ((down & KEY_TOUCH) && show_log)
+                                        : (down & KEY_TOUCH) && (!inside || show_log);
+    if (capture) {
         /* right of the picture: a capture for the developers */
         int n = diag_capture("touche");
         if (n) snprintf(notice_text, sizeof notice_text, "Capture %d enregistree (image %llu)", n, (unsigned long long)g_frame);
         else snprintf(notice_text, sizeof notice_text, "Capture impossible");
         notice_frame = g_frame + 120;
         full_clears = 2;
-    } else if ((down & KEY_TOUCH) && (!inside || show_log)) {   /* any touch leaves the log */
+    } else if (switch_log) {   /* any touch leaves the log */
         show_log = !show_log;
         full_clears = 2;
     }
@@ -575,6 +850,12 @@ void platform_vblank(void) {
                 smooth_text(&sm3d_window, text, sizeof text);
                 LOGI("fluidité", "3D : %s", text);
             }
+            if (scale_count) {
+                LOGI("fluidité", "images agrandies par le deuxième cœur : %.2f ms par trame, %lu montrées une VBlank plus tard",
+                     ticks_ms(scale_ticks) / scale_count, (unsigned long)scale_late);
+                scale_ticks = 0;
+                scale_count = scale_late = 0;
+            }
             memset(&sm_window, 0, sizeof sm_window);
             memset(&sm3d_window, 0, sizeof sm3d_window);
         }
@@ -586,19 +867,25 @@ void platform_vblank(void) {
     }
 
     bool drawn = gpu2d_shown_drawn();
-    if (drawn) {
-        if (!video_on) full_clears = 2;
-        video_on = true;
+    if (drawn || present_owed) {   /* (owed: the pictures of a frame before, late) */
+        if (drawn) {
+            if (!video_on) full_clears = 2;
+            video_on = true;
+            pending_new_3d |= gpu2d_shown_new_3d();
+        }
         u64 before = svcGetSystemTick();
-        present();
+        bool shown = present();
         u64 spent = svcGetSystemTick() - before;
         stat_busy += spent;   /* drawing the screens counts in the load */
         g_prof_ticks[PROF_PRESENT] += spent;
 #ifdef DQIX_DEBUG
         jolt_present += spent;
 #endif
-        stat_shown++;
-        if (gpu2d_shown_new_3d()) stat_shown_3d++;
+        if (shown) {
+            stat_shown++;
+            if (pending_new_3d) stat_shown_3d++;
+            pending_new_3d = false;
+        }
     }
     gpu2d_after_present();
 
@@ -638,6 +925,7 @@ int main(void) {
     APT_CheckNew3DS(&new3ds);
 
     data_paths_init();
+    if (new3ds) scale_start();   /* (before the writer thread of diag.c, on the same core) */
     mkdir("sdmc:/3ds", 0777);
     mkdir(data_dir, 0777);
 

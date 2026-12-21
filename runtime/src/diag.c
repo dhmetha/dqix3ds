@@ -156,7 +156,9 @@ static void session_io_start(void) {
     LightEvent_Init(&io_event, RESET_ONESHOT);
     s32 prio = 0x30;
     svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
-    if (R_SUCCEEDED(APT_SetAppCpuTimeLimit(20)) && (io_thread = threadCreate(io_main, NULL, 0x4000, prio, 1, false)))
+    u32 limit = 0;   /* (main_3ds.c may have set more, for its scaler) */
+    bool core1 = (R_SUCCEEDED(APT_GetAppCpuTimeLimit(&limit)) && limit >= 20) || R_SUCCEEDED(APT_SetAppCpuTimeLimit(20));
+    if (core1 && (io_thread = threadCreate(io_main, NULL, 0x4000, prio, 1, false)))
         io_core = 1;
     else if ((io_thread = threadCreate(io_main, NULL, 0x4000, prio < 0x3F ? prio + 1 : prio, -2, false)))
         io_core = 0;

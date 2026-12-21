@@ -130,6 +130,14 @@ changes nothing lets time advance to the next interrupt.
   using depth and stencil; toon shading, transparency and shadow polygons follow the DS. As on
   a DS, only pixels on the edge of their polygon can be outlined: the stencil's top bit marks
   them, and a polygon with transparent texels is drawn as an edge ring and an inside.
+- Screens (`main_3ds.c`): on New 3DS, each 256×192 DS picture is enlarged to 320×240, the height
+  of the 3DS screens (the whole bottom screen; on top, a band of 40 columns on each side keeps
+  the 4:3). Every 4 pixels give 5, in both directions: the first and last are the pixels
+  themselves, the three others mix two neighbours (weights 3/32, 16/32, 29/32), as a picture
+  doubled and then smoothed would. A thread on the second core does it, following the 2D thread
+  line by line; at VBlank the game waits for it only within the time left in the frame,
+  otherwise the pictures go to the screens at the next VBlank. On the other models, the
+  pictures are copied at their size.
 
 **Sound.** The ARM7 is recompiled like the ARM9. Its 16 sound channels are mixed by the runtime
 and then played by the 3DS DSP. All of this runs on a core separate from the game.
@@ -169,7 +177,9 @@ Once the game is faithful to the original:
 - top screen at 400×240 (widened 3D camera, repositioned interface);
 - 60 fps as an option: the game's speed depends on the number of frames, so the game logic has
   to be modified, as DQ9Recompiled did;
-- choice of rendering: sharp 1:1 pixels or scaled up;
+- 3D drawn at the resolution of the enlarged pictures (the DS's 2D, text and menus only exist at
+  256×192; the 3D could be drawn by the PICA200 at 320×240 and combined with them);
+- choice of rendering: sharp 1:1 pixels or enlarged;
 - possibly stereoscopic 3D.
 
 ## License
