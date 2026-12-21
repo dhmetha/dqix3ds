@@ -29,11 +29,11 @@ KEY_PATH = REPO_ROOT / "build" / "pilotage.key"
 PILOT_DIR = REPO_ROOT / "build" / "pilotage"
 QUEUE_DIR = PILOT_DIR / "file"
 STATE_PATH = PILOT_DIR / "etat.txt"
-DEFAULT_CIA = REPO_ROOT / "build" / "3ds" / "dqix3ds.cia"
+DEFAULT_CIA = REPO_ROOT / "build" / "3ds-debug" / "dqix3ds.cia"
 
 KEYS = ("A", "B", "X", "Y", "L", "R", "START", "SELECT", "UP", "DOWN", "LEFT", "RIGHT")
-STEP_RE = re.compile(r"(_|(?:(?:%s|T\d{1,3},\d{1,3})(?:\+(?:%s|T\d{1,3},\d{1,3}))*)):(\d{1,4})"
-                     % ("|".join(KEYS), "|".join(KEYS)))
+_TOKEN = r"(?:%s|T\d{1,3},\d{1,3}|S\d{1,3})" % "|".join(KEYS)   # S<0-255>: circle pad direction (stick.c)
+STEP_RE = re.compile(r"(_|%s(?:\+%s)*):(\d{1,4})" % (_TOKEN, _TOKEN))
 NONCE_RE = re.compile(rb"DQIX3DS-DIRECT 2 ([0-9a-f]{32})\n")
 
 
@@ -84,7 +84,7 @@ def command_record(key: bytes, nonce: str, counter: int, command: str) -> bytes:
 
 
 def check_keys(spec: str) -> str:
-    """'A:5 _:30 DOWN+B:4 T128,96:3' checked as the console reads it; returns it tidied."""
+    """'A:5 _:30 DOWN+B:4 T128,96:3 S64:30' checked as the console reads it; returns it tidied."""
     steps = spec.split()
     if not steps or len(steps) > 64:
         raise PilotError("de 1 à 64 étapes : touches:images (ex. A:5 _:30 DOWN+B:4 T128,96:3)")
@@ -92,10 +92,13 @@ def check_keys(spec: str) -> str:
         m = STEP_RE.fullmatch(s)
         if not m or not 1 <= int(m.group(2)) <= 6000:
             raise PilotError(f"étape illisible : {s!r} (touches {'/'.join(KEYS)}, _ aucune, "
-                             "Tx,y toucher l'écran du bas ; 1 à 6000 images)")
+                             "Tx,y toucher l'écran du bas, Sd stick dans la direction d de 0 à 255 ; "
+                             "1 à 6000 images)")
         for t in re.findall(r"T(\d+),(\d+)", m.group(1)):
             if int(t[0]) > 255 or int(t[1]) > 191:
                 raise PilotError(f"point hors de l'écran du bas (256x192) : {s!r}")
+        if any(int(d) > 255 for d in re.findall(r"(?:^|\+)S(\d+)", m.group(1))):
+            raise PilotError(f"direction du stick hors de 0-255 : {s!r}")
     return " ".join(steps)
 
 
@@ -243,20 +246,34 @@ def _journal_lines(session: Path | None) -> list[str]:
         return []
 
 
+def _built_normal(session: Path | None) -> bool:
+    """The latest build of the linked console's version is the normal one (no live link)."""
+    from . import versions
+    from .build import last_build_is_debug
+    try:
+        return last_build_is_debug(versions.lookup(_session_code(session))) is False
+    except versions.VersionError:
+        return False
+
+
+def _session_code(session: Path | None) -> str:
+    from . import versions
+    try:
+        for line in (session / "session.txt").read_text(encoding="utf-8").splitlines():
+            if line.startswith("jeu="):
+                return line[4:].strip()
+    except (OSError, TypeError):
+        pass
+    return versions.DEFAULT_CODE
+
+
 def cia_for_session(session: Path | None) -> Path:
     """The .cia of the version the linked console runs (session.txt: jeu=<code>): installing
     another version's would leave the console restarting its old one. The European one if the
     session does not say."""
     from . import netinstall, versions
-    code = versions.DEFAULT_CODE
     try:
-        for line in (session / "session.txt").read_text(encoding="utf-8").splitlines():
-            if line.startswith("jeu="):
-                code = line[4:].strip()
-    except (OSError, TypeError):
-        pass
-    try:
-        return netinstall.cia_for(versions.lookup(code))
+        return netinstall.cia_for(versions.lookup(_session_code(session)))
     except versions.VersionError:
         return DEFAULT_CIA
 
@@ -279,13 +296,17 @@ def cmd_console(args) -> int:
         elif action == "installer":
             cia = Path(args.valeur[0]) if args.valeur else cia_for_session(latest_session())
             if not cia.is_file():
-                raise PilotError(f"{cia} introuvable : fabrique d'abord la version 3DS (python dqix3ds.py build ...)")
+                raise PilotError(f"{cia} introuvable : fabrique d'abord la version 3DS (python dqix3ds.py build --debug ...)")
+            if not args.valeur and _built_normal(latest_session()):
+                raise PilotError("la dernière version fabriquée est la version normale : une fois installée, la console "
+                                 "n'aurait plus la liaison avec le PC. Fabrique la version debug (python dqix3ds.py "
+                                 "build --debug ..., ou la case « Mode debug » de la fenêtre), ou donne le .cia voulu")
             command = f"installer {cia.resolve()}"
         else:
             command = action
         if load_key() is None:
-            raise PilotError("pas de clé de pilotage : fabrique la version 3DS (python dqix3ds.py build ...) "
-                             "et installe-la une fois à la main")
+            raise PilotError("pas de clé de pilotage : fabrique la version 3DS debug (python dqix3ds.py build --debug "
+                             "...) et installe-la une fois à la main")
     except PilotError as e:
         print(f"Erreur : {e}")
         return 1

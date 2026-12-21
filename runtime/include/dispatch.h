@@ -15,6 +15,10 @@ typedef struct GameVersion {
     u32 cp_save_context;     /* save / reload a thread's divider and square root registers */
     u32 cp_restore_context;
     u32 loader_thread;       /* BackgroundLoaderThreadFunction */
+    u32 touch_input;         /* the circle pad (stick.c): the game's stylus state */
+    u32 camera_holder;       /* +0x3B0: the camera */
+    u32 field_manager;       /* +4: the field manager (ov017) */
+    u32 hero_walk, hero_set_state, hero_set_heading;   /* the hero's movement */
 } GameVersion;
 
 extern const GameVersion g_version;

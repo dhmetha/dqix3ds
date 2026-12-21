@@ -70,6 +70,7 @@ typedef struct {
     u64 hash;         /* render3d_texture_changed() */
     u32 last;         /* frame it was last used in */
     bool used;
+    bool opaque;      /* every texel fully opaque: no holes (no need to draw in two parts) */
     C3D_Tex tex;
 } GTex;
 
@@ -128,7 +129,7 @@ static void tex_trim(void) {
         if (gtex[i].used && gtex[i].last + 1 < frames) tex_free(&gtex[i]);
 }
 
-static C3D_Tex *texture(const GxList *l, u32 tex, u32 pal, u32 w, u32 h) {
+static GTex *texture(const GxList *l, u32 tex, u32 pal, u32 w, u32 h) {
     u32 fmt = (tex >> 26) & 7;
     u32 key = tex & 0x3FF0FFFFu;   /* address, size, format, colour 0 */
     if (fmt == 7) pal = 0;
@@ -171,11 +172,14 @@ static C3D_Tex *texture(const GxList *l, u32 tex, u32 pal, u32 w, u32 h) {
             if (!scratch) return NULL;
         }
         render3d_decode_texture(l, scratch, tex, pal, w, h);
+        u32 all = 0xFFFFFFFFu;
+        for (u32 i = 0; i < w * h; i++) all &= scratch[i];
+        slot->opaque = (all >> 24) == 31;
         tex_store(&slot->tex, scratch, w, h, slot->tex.fmt == GPU_RGBA8);
         uploads++;
         upload_bytes += slot->tex.size;
     }
-    return &slot->tex;
+    return slot;
 }
 
 /* ---------------------------------------------------------------------------------------------
@@ -195,35 +199,63 @@ typedef struct {
 
 static u32 alpha_ref8;   /* alpha test: kept above this */
 
+/* What the GPU was last given: citro3d sends again whatever it is handed, even unchanged, so a
+ * setting is only handed over when it changes (forgotten at each frame: sent_valid). */
+static bool sent_valid;
+static C3D_Tex *sent_tex;
+static u32 sent_wrap, sent_depth, sent_alpha, sent_stencil;
+static u8 sent_env;
+
 static void apply(const State *s, int pass) {
-    if (s->tex) {
-        s->tex->param = (s->tex->param & ~(GPU_TEXTURE_WRAP_S(3) | GPU_TEXTURE_WRAP_T(3))) | s->wrap;
-        C3D_TexBind(0, s->tex);
-    } else {
-        C3D_TexBind(0, NULL);
+    if (!sent_valid || s->tex != sent_tex || (s->tex && s->wrap != sent_wrap)) {
+        if (s->tex) {
+            s->tex->param = (s->tex->param & ~(GPU_TEXTURE_WRAP_S(3) | GPU_TEXTURE_WRAP_T(3))) | s->wrap;
+            C3D_TexBind(0, s->tex);
+        } else {
+            C3D_TexBind(0, NULL);
+        }
+        sent_tex = s->tex;
+        sent_wrap = s->wrap;
     }
-    C3D_SetTexEnv(0, s->env == ENV_TEX ? &env_tex : s->env == ENV_DECAL ? &env_decal : &env_color);
-    GPU_TESTFUNC depth = s->equal ? GPU_EQUAL : GPU_LESS;
-    if (pass == PASS_TRANS) {
-        C3D_DepthTest(true, depth, s->depth_write ? GPU_WRITE_ALL : GPU_WRITE_COLOR);
-        C3D_AlphaTest(true, GPU_GREATER, (int)alpha_ref8);
-        if (s->ref & 0x40) {   /* fog kept as it is */
+    if (!sent_valid || s->env != sent_env) {
+        C3D_SetTexEnv(0, s->env == ENV_TEX ? &env_tex : s->env == ENV_DECAL ? &env_decal : &env_color);
+        sent_env = s->env;
+    }
+    GPU_TESTFUNC func = s->equal ? GPU_EQUAL : GPU_LESS;
+    bool trans = pass == PASS_TRANS;
+    GPU_WRITEMASK write = !trans || s->depth_write ? GPU_WRITE_ALL : GPU_WRITE_COLOR;
+    u32 depth = (u32)func | (u32)write << 8;
+    u32 alpha = trans || pass != PASS_SOLID ? alpha_ref8 : 254;
+    /* stencil: 1 = left alone (fog kept), 2 = fog bit cleared, else 0x100 | the reference */
+    u32 stencil = !trans ? 0x100u | s->ref : (s->ref & 0x40) ? 1u : 2u;
+    if (!sent_valid || depth != sent_depth) {
+        C3D_DepthTest(true, func, write);
+        sent_depth = depth;
+    }
+    if (!sent_valid || alpha != sent_alpha) {
+        C3D_AlphaTest(true, GPU_GREATER, (int)alpha);
+        sent_alpha = alpha;
+    }
+    if (!sent_valid || stencil != sent_stencil) {
+        if (stencil == 1) {          /* fog kept as it is */
             C3D_StencilTest(false, GPU_ALWAYS, 0, 0, 0);
-        } else {               /* no fog where it is drawn */
+        } else if (stencil == 2) {   /* no fog where it is drawn */
             C3D_StencilTest(true, GPU_ALWAYS, 0, 0xFF, 0x40);
             C3D_StencilOp(GPU_STENCIL_KEEP, GPU_STENCIL_KEEP, GPU_STENCIL_ZERO);
+        } else {
+            C3D_StencilTest(true, GPU_ALWAYS, (int)(stencil & 0xFF), 0xFF, 0xFF);
+            C3D_StencilOp(GPU_STENCIL_KEEP, GPU_STENCIL_KEEP, GPU_STENCIL_REPLACE);
         }
-    } else {
-        C3D_DepthTest(true, depth, GPU_WRITE_ALL);
-        C3D_AlphaTest(true, GPU_GREATER, pass == PASS_SOLID ? 254 : (int)alpha_ref8);
-        C3D_StencilTest(true, GPU_ALWAYS, s->ref, 0xFF, 0xFF);
-        C3D_StencilOp(GPU_STENCIL_KEEP, GPU_STENCIL_KEEP, GPU_STENCIL_REPLACE);
+        sent_stencil = stencil;
     }
+    sent_valid = true;
 }
 
 static State batch;
 static u32 batch_first;
 static bool batch_open;
+static u32 frame_batches, frame_splits;   /* this frame's, for GpuPicture */
+static u64 frame_draw_ticks, frame_split_ticks;
 
 static void draw(const State *s, int pass, u32 first, u32 count) {
     apply(s, pass);
@@ -236,6 +268,8 @@ static void batch_flush(void) {
     u32 count = ni - batch_first;
     if (!count) return;
     batches++;
+    frame_batches++;
+    u64 t0 = svcGetSystemTick();
     if (batch.pass == PASS_BOTH) {
         /* the opaque pixels of translucent polygons, as opaque ones, then the others */
         draw(&batch, PASS_SOLID, batch_first, count);
@@ -243,6 +277,7 @@ static void batch_flush(void) {
     } else {
         draw(&batch, batch.pass, batch_first, count);
     }
+    frame_draw_ticks += svcGetSystemTick() - t0;
 }
 
 /* The polygons that follow are drawn with state s. */
@@ -302,11 +337,16 @@ static void polygon(const GxList *l, const GxPolygon *p) {
     State s;
     memset(&s, 0, sizeof s);
     u32 fmt = (p->tex >> 26) & 7, tw = 1, th = 1;
+    bool opaque_tex = false;
     if ((l->disp3dcnt & 1) && fmt) {
         tw = 8u << ((p->tex >> 20) & 7);
         th = 8u << ((p->tex >> 23) & 7);
-        s.tex = texture(l, p->tex, p->pal, tw, th);
-        if (s.tex) s.wrap = GPU_TEXTURE_WRAP_S(wrap_mode(p->tex, 0)) | GPU_TEXTURE_WRAP_T(wrap_mode(p->tex, 1));
+        GTex *t = texture(l, p->tex, p->pal, tw, th);
+        if (t) {
+            s.tex = &t->tex;
+            s.wrap = GPU_TEXTURE_WRAP_S(wrap_mode(p->tex, 0)) | GPU_TEXTURE_WRAP_T(wrap_mode(p->tex, 1));
+            opaque_tex = t->opaque;
+        }
     }
     s.env = !s.tex ? ENV_COLOR : mode == 1 ? ENV_DECAL : ENV_TEX;
     s.ref = (u8)(0x80 | ((attr >> 15) & 1) << 6 | ((attr >> 24) & 0x3F));
@@ -319,7 +359,8 @@ static void polygon(const GxList *l, const GxPolygon *p) {
     }
     /* a polygon with holes: the ring of its edge pixels, which may get an outline, then its inside
      * (stencil without 0x80), which may not (render3d_inset) */
-    bool split = render3d_has_holes(l, p) && nv + 5u * p->count <= MAX_VERTS &&
+    /* (a texture whose format allows holes but that has none is drawn whole: same outlines) */
+    bool split = !opaque_tex && render3d_has_holes(l, p) && nv + 5u * p->count <= MAX_VERTS &&
                  ni + 9u * p->count <= MAX_INDICES;
     GxSV sv[10], in[10];
     if (!split) use_state(&s);
@@ -388,10 +429,12 @@ static void polygon(const GxList *l, const GxPolygon *p) {
         }
     }
     if (split) {
+        u64 t_split = svcGetSystemTick();
         int n = (int)p->count;
         nv = base;   /* (drawn from sv[] instead) */
         if (render3d_inset(sv, n, in) == n) {
             edge_splits++;
+            frame_splits++;
             State inside = s;
             inside.ref &= (u8)~0x80;
             /* every other polygon starts with its inside: consecutive ones share their batches */
@@ -413,6 +456,7 @@ static void polygon(const GxList *l, const GxPolygon *p) {
             emit_screen(sv, n, va, (float)tw, (float)th);
         }
         polys_drawn++;
+        frame_split_ticks += svcGetSystemTick() - t_split;   /* (with the batches it flushed) */
         return;
     }
     for (u32 k = 1; k + 1 < p->count; k++) {
@@ -437,7 +481,7 @@ static bool begin(void) {
 }
 
 /* Sends what was recorded, with the read-backs after it, and waits for the GPU to finish. */
-static bool finish(bool depth) {
+static u64 finish(bool depth) {
     GSPGPU_FlushDataCache(vbuf, nv * sizeof(Vtx) + 32);
     GSPGPU_FlushDataCache(ibuf, ni * sizeof(u16) + 32);
     float usage = C3D_GetCmdBufUsage();
@@ -465,7 +509,7 @@ static bool finish(bool depth) {
     if (spent > wait_max) wait_max = spent;
     GSPGPU_InvalidateDataCache(rb_color, W * H * 4);
     if (depth) GSPGPU_InvalidateDataCache(rb_depth, W * H * 4);
-    return true;
+    return spent;
 }
 
 static void set_blend(bool blend) {
@@ -492,6 +536,7 @@ static bool draw_test_quad(C3D_Tex *t) {
     s.env = ENV_TEX;
     s.ref = 0x85;
     alpha_ref8 = 0;
+    sent_valid = false;
     static const float corner[4][4] = {   /* DS x, y from the bottom, s and t in texels */
         {0, 192, 0, 0}, {128, 192, 8, 0}, {128, 96, 8, 8}, {0, 96, 0, 8}};
     nv = ni = 0;
@@ -639,7 +684,11 @@ bool pica3d_draw(const GxList *l, bool depth, GpuPicture *out) {
     if (gstate == G_OFF) init();
     if (gstate != G_READY) return false;
     if (!begin()) return false;
+    u64 t0 = svcGetSystemTick();
     frames++;
+    frame_batches = frame_splits = 0;
+    frame_draw_ticks = frame_split_ticks = 0;
+    sent_valid = false;
     tex_trim();
 
     /* the rear plane */
@@ -665,11 +714,17 @@ bool pica3d_draw(const GxList *l, bool depth, GpuPicture *out) {
     u32 nt = render3d_translucent_order(l, order);
     for (u32 k = 0; k < nt; k++) polygon(l, order[k]);
     batch_flush();
-    finish(depth);
+    u64 wait = finish(depth);
     out->color = rb_color;
     out->depth = depth ? rb_depth : NULL;
     out->rows_flip = rows_flip;
     out->stencil_low = stencil_low;
+    out->gpu_ticks = wait;
+    out->prep_ticks = svcGetSystemTick() - t0 - wait;
+    out->batches = frame_batches;
+    out->splits = frame_splits;
+    out->draw_ticks = frame_draw_ticks;
+    out->split_ticks = frame_split_ticks;
     return true;
 }
 

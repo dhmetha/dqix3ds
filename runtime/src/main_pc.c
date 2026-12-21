@@ -58,13 +58,14 @@ void platform_exit(int code) {
 
 /* Scripted input for test runs, from DQIX_KEYS: "frame:BUTTON+BUTTON,frame:,..." holds the
  * buttons from that frame on (an empty list releases them). A button may also be TOUCH@x/y,
- * a stylus press on that pixel of the bottom screen. Entries are separated by commas or line
- * breaks; a line starting with # is a comment. DQIX_KEYS=@file reads them from that file. */
+ * a stylus press on that pixel of the bottom screen, or STICK@d, the circle pad pushed in
+ * direction d (0-255, stick.c). Entries are separated by commas or line breaks; a line
+ * starting with # is a comment. DQIX_KEYS=@file reads them from that file. */
 typedef struct {
     u64 frame;
     u32 mask;
     bool touch;
-    int x, y;
+    int x, y, stick;
 } KeyEvent;
 static KeyEvent *key_events;
 static size_t key_count, key_next;
@@ -101,10 +102,12 @@ static void scripted_load(void) {
         unsigned long long frame = strtoull(p, &end, 10);
         if (end == p || *end != ':') fatal("DQIX_KEYS mal formé près de \"%.20s\"", p);
         p = end + 1;
-        KeyEvent ev = {frame, 0, false, 0, 0};
+        KeyEvent ev = {frame, 0, false, 0, 0, -1};
         while (*p && *p != ',' && *p != '\n' && *p != '\r') {
             size_t n = strcspn(p, "+,\r\n");
             if (n > 6 && strncmp(p, "TOUCH@", 6) == 0) ev.touch = sscanf(p + 6, "%d/%d", &ev.x, &ev.y) == 2;
+            if (n > 6 && strncmp(p, "STICK@", 6) == 0 && (sscanf(p + 6, "%d", &ev.stick) != 1 || ev.stick < 0 || ev.stick > 255))
+                fatal("DQIX_KEYS : direction du stick hors de 0-255 près de \"%.20s\"", p);
             for (int b = 0; b < 12; b++)
                 if (strlen(names[b]) == n && strncmp(p, names[b], n) == 0) ev.mask |= 1u << b;
             p += n;
@@ -126,7 +129,7 @@ static bool scripted_input(void) {
     while (key_next < key_count && key_events[key_next].frame <= g_frame) {
         const KeyEvent *ev = &key_events[key_next++];
         if (ev->frame != g_frame) continue;   /* frames already gone by */
-        input_set(ev->mask, ev->touch, ev->x, ev->y);
+        input_set(ev->mask, ev->touch, ev->x, ev->y, ev->stick);
         if (ev->touch) LOGD("touches", "boutons %03X, stylet en %d,%d", ev->mask, ev->x, ev->y);
         else LOGD("touches", "boutons %03X", ev->mask);
     }
@@ -208,7 +211,7 @@ static void window_input(void) {
     float mx, my, lx = -1, ly = -1;
     bool pressed = SDL_GetMouseState(&mx, &my) & SDL_BUTTON_LMASK;
     if (pressed) SDL_RenderCoordinatesFromWindow(renderer, mx, my, &lx, &ly);
-    input_set(buttons, pressed && ly >= 192, (int)lx, (int)ly - 192);
+    input_set(buttons, pressed && ly >= 192, (int)lx, (int)ly - 192, -1);
 }
 
 static void window_present(void) {

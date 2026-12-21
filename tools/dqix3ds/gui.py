@@ -54,6 +54,12 @@ def sd_files(version: versions.Version) -> list[tuple[str, str]]:
     ]
 
 
+def _mode_text(version: versions.Version) -> str:
+    """", mode debug" if the version's latest build is the debug one (build --debug)."""
+    from .build import last_build_is_debug
+    return ", mode debug" if last_build_is_debug(version) else ""
+
+
 def _python_for_children() -> str:
     """python.exe rather than pythonw.exe on Windows: a console program, so that the compilers it
     starts share its hidden console instead of opening windows."""
@@ -113,6 +119,15 @@ class App:
         self.progress.pack(side="left", fill="x", expand=True, padx=8)
         self.step_label = ttk.Label(row, text="", width=28)
         self.step_label.pack(side="left")
+        # The debug build (build --debug): unticked at each start, the application is the game alone
+        self.debug_var = tk.BooleanVar(value=False)
+        row = ttk.Frame(f2)
+        row.pack(fill="x", padx=8, pady=(0, 6))
+        self.debug_box = ttk.Checkbutton(row, text="Mode debug", variable=self.debug_var)
+        self.debug_box.pack(side="left")
+        ttk.Label(row, foreground="gray", text=(
+            "rapports et journal sur la carte SD, captures, liaison Wi-Fi avec le PC, images par seconde "
+            "à l'écran (pour la mise au point ; décoché : le jeu seul)")).pack(side="left", padx=(6, 0))
         self.log = ScrolledText(f2, height=9, font="TkFixedFont", state="disabled", wrap="none")
         self.log.pack(fill="both", expand=True, padx=8, pady=(0, 8))
         self.log.tag_configure("error", foreground="#c00000")
@@ -197,9 +212,9 @@ class App:
         self.transfer_label = ttk.Label(side, text="", foreground="#006000")
         self.transfer_label.pack(anchor="w", pady=(8, 0))
         ttk.Label(side, wraplength=420, justify="left", text=(
-            "Rapports : tant que ce mode est ouvert, le jeu lancé sur la console recopie ici en direct son "
-            "dossier de diagnostic. Les sessions plus anciennes : A sur l'écran de fin de partie "
-            "(L+R+START+SELECT).")).pack(anchor="w", pady=(10, 0))
+            "Rapports (version fabriquée en mode debug) : tant que ce mode est ouvert, le jeu lancé sur la "
+            "console recopie ici en direct son dossier de diagnostic. Les sessions plus anciennes : A sur "
+            "l'écran de fin de partie (L+R+START+SELECT).")).pack(anchor="w", pady=(10, 0))
         self.reports_label = ttk.Label(side, text="", foreground="#006000", wraplength=420, justify="left")
         self.reports_label.pack(anchor="w")
         self.net_note = ttk.Label(p, wraplength=690, justify="left", foreground="gray")
@@ -290,6 +305,9 @@ class App:
         if self.server:
             self.server.paused = True
         cmd = [_python_for_children(), "-u", str(REPO_ROOT / "dqix3ds.py"), "build", self.rom_var.get().strip()]
+        if self.debug_var.get():
+            cmd.append("--debug")
+        self.debug_box.configure(state="disabled")
         env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1")
         kwargs = {}
         if os.name == "nt":
@@ -341,6 +359,7 @@ class App:
     def on_build_exit(self, code: int) -> None:
         self.proc = None
         self.build_button.configure(text="Fabriquer")
+        self.debug_box.configure(state="normal")
         seconds = time.monotonic() - self.build_start
         took = f"{seconds:.0f} s" if seconds < 90 else f"{seconds / 60:.0f} min"
         if self.server:
@@ -417,7 +436,8 @@ class App:
             if path.is_file():
                 st = path.stat()
                 stamp = time.strftime("%d/%m/%Y %H:%M", time.localtime(st.st_mtime))
-                label.configure(text=f"build/sd/{rel}\n{stamp}, {st.st_size / 2**20:.0f} Mio", foreground="")
+                mode = _mode_text(self.shown_version()) if rel.endswith(".cia") else ""
+                label.configure(text=f"build/sd/{rel}\n{stamp}, {st.st_size / 2**20:.0f} Mio{mode}", foreground="")
             else:
                 label.configure(text=f"build/sd/{rel}\npas encore fabriqué", foreground="gray")
 
@@ -449,7 +469,7 @@ class App:
             self.url_label.configure(text=url)
             stamp = time.strftime("%d/%m/%Y %H:%M", time.localtime(cia.stat().st_mtime))
             self.cia_label.configure(text=f"Application du {stamp} ({cia.stat().st_size / 2**20:.0f} Mio), "
-                                          f"version {version.name}")
+                                          f"version {version.name}{_mode_text(version)}")
             self.send_button.state(["!disabled"])
         else:
             msg = "Fabrication en cours…" if building else "Fabrique d'abord\nl'application"

@@ -40,7 +40,7 @@ static void sampler_main(void *arg) {
         svcSleepThread(500000);   /* 0.5 ms: each look also costs the third core a thread switch */
         /* the 3D's thread, when it computes, is the one running (higher priority) */
         u8 d3 = g_core2_3d, d2 = g_core2_2d;
-        u8 a = (d3 == C2_3D_POLYGONS || d3 == C2_3D_AFTER) ? d3 : d2 != C2_IDLE ? d2 : d3;
+        u8 a = g_core2_geo ? C2_3D_GEOMETRY : (d3 == C2_3D_POLYGONS || d3 == C2_3D_AFTER) ? d3 : d2 != C2_IDLE ? d2 : d3;
         if (a < C2_COUNT) core2[a]++;
         u32 k = (u32)(uintptr_t)g_prof_fn;
         u32 rp = ring_pos;
@@ -66,13 +66,13 @@ static void sampler_main(void *arg) {
 void sampler_console_start(void) {
     s32 prio = 0x30;
     svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
-    /* above the 2D and 3D threads of the same core: it only wakes to look */
+    /* above the 2D, 3D and geometry threads of the same core: it only wakes to look */
     thread = threadCreate(sampler_main, NULL, 0x1000, prio - 2, 2, true);
     if (thread) LOGI("profil", "échantillonneur sur le troisième cœur : le rapport dira où va le temps");
 }
 
 static const char *const phase_names[PH_COUNT] = {
-    [0] = "code du jeu (fonctions non notées : DQIX3DS_PROFILE_FUNCTIONS)",
+    [0] = "code du jeu (fonction pas encore notée)",
     [PH_GPU3D] = "géométrie 3D (commandes du jeu, gpu3d.c)",
     [PH_GPU2D] = "2D : registres des lignes (gpu2d_line)",
     [PH_WAIT_2D] = "attente de la 2D du troisième cœur",
@@ -80,6 +80,7 @@ static const char *const phase_names[PH_COUNT] = {
     [PH_WAIT_VBLANK] = "attente de la VBlank (temps libre)",
     [PH_INTERP] = "interpréteur",
     [PH_EVENTS] = "événements du DS (lignes, timers, DMA)",
+    [PH_WAIT_GEO] = "attente de la géométrie 3D du troisième cœur",
 };
 
 #define TOP 60
@@ -200,6 +201,7 @@ void sampler_report(FILE *f) {
         [C2_3D_POLYGONS] = "3D : polygones et textures pour la puce graphique",
         [C2_3D_GPU] = "3D : attente de la puce graphique (libre)",
         [C2_3D_AFTER] = "3D : image relue, contours, brouillard, conversion",
+        [C2_3D_GEOMETRY] = "3D : géométrie (commandes du jeu, gpu3d.c)",
     };
     fprintf(f, "Le troisième cœur :\n");
     for (int a = 0; a < C2_COUNT; a++)

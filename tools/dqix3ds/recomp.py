@@ -49,7 +49,7 @@ CALL_SAVE = "@save "
 CALL_LOAD = "@load "
 # Calls that let any code run, with any register: the registers must all be in `cpu`.
 OPAQUE = re.compile(r"\b(rt_call|rt_swi|rt_msr|rt_mcr|rt_mrc|rt_exception_return|rt_bad_jump|rt_unimplemented)\(")
-DIRECT_CALL = re.compile(r"\b(F_\w+)\(\);")
+DIRECT_CALL = re.compile(r"\b(F_\w+)\(\);|\brt_lr_call\((F_\w+)\);")
 
 
 def cname(fn: Function) -> str:
@@ -155,15 +155,21 @@ class FunctionGen:
     # -- control flow -----------------------------------------------------------------------
 
     def leave_to(self, t: Target) -> list[str]:
-        """Jump to another function: the callee returns straight to our caller (or to lr, if
-        the code changed it before jumping)."""
+        """Jump to another function: the callee returns straight to our caller. If the code
+        changed lr before jumping, the callee returns to lr or to our caller (rt_tail_fn)."""
         self.uses_lr_in = True
-        return ["S();", t.call(), "TAILRET(r14);", "return;"]
+        if t.func is not None:
+            other = f"rt_tail_fn({cname(t.func)}, r14, lr_in);"
+        else:
+            other = f"rt_tail_addr({hex32(t.addr | int(t.thumb))}, r14, lr_in);"
+        return ["S();", f"if (UNLIKELY((r14 ^ lr_in) & ~1u)) {{ {other} return; }}", t.call(), "return;"]
 
     def dynamic_jump(self, value: str) -> list[str]:
         """Jump to an address known only at run time. Going back to our caller is a return."""
         self.uses_lr_in = True
-        return [f"u32 t = {value};", "S();", "if ((t ^ lr_in) & ~1u) { rt_call(t); TAILRET(r14); }", "return;"]
+        return [f"u32 t = {value};", "S();",
+                "if ((t ^ lr_in) & ~1u) { if (UNLIKELY((r14 ^ lr_in) & ~1u)) rt_tail_addr(t, r14, lr_in); else rt_call(t); }",
+                "return;"]
 
     def ret(self, value: str | None) -> list[str]:
         """Return to the caller. `value` is the address the code jumps to, checked in debug builds."""
@@ -303,18 +309,36 @@ class FunctionGen:
         n = bin(i.regs).count("1")
         return [f"r{i.rn} = a {'+' if i.up else '-'} {4 * n};"]
 
+    @staticmethod
+    def block_page(slots: list[tuple[int, str]], table: str) -> list[str]:
+        """ldm/stm of several words: one look in the page table when all of them are in the same
+        page (lo_: the lowest word, p_: its page; the words go up from there). Otherwise
+        mem_read_words/mem_write_words, a word at a time as before, in the same order."""
+        return [f"u32 lo_ = ({slots[0][1]}) & ~3u;", f"u8 *p_ = {table}[lo_ >> PAGE_SHIFT];"]
+
+    @staticmethod
+    def block_fits(n: int) -> str:
+        return f"LIKELY(p_ != NULL && (lo_ & PAGE_MASK) <= PAGE_MASK + 1 - {4 * n}u)"
+
     def gen_ldm(self, i: Insn) -> list[str]:
         setup, slots = self.multiple(i)
         out = list(setup)
         pc_val = None
         if i.user and not (i.regs & (1 << PC)):
             raise GenError("ldm des registres utilisateur")
-        for r, a in slots:
+        n = len(slots)
+        if n >= 2:
+            out += self.block_page(slots, "g_rpage")
+            out += [f"u32 v_[{n}];", "const u32 *q_ = v_;",
+                    f"if ({self.block_fits(n)}) q_ = (const u32 *)(p_ + (lo_ & PAGE_MASK));",
+                    f"else mem_read_words(lo_, v_, {n});"]
+        for k, (r, a) in enumerate(slots):
+            value = f"q_[{k}]" if n >= 2 else f"RD32A({a})"
             if r == PC:
-                out.append(f"u32 v = RD32A({a});")
+                out.append(f"u32 v = {value};")
                 pc_val = "v"
             else:
-                out.append(f"r{r} = RD32A({a});")
+                out.append(f"r{r} = {value};")
         out += self.writeback_multiple(i)
         if pc_val is None:
             return out
@@ -329,6 +353,18 @@ class FunctionGen:
             raise GenError("stm des registres utilisateur")
         setup, slots = self.multiple(i)
         out = list(setup)
+        n = len(slots)
+        if n >= 2:
+            values = [self.reg(r, i, 4) for r, _ in slots]
+            out += self.block_page(slots, "g_wpage")
+            out.append(f"if ({self.block_fits(n)}) {{")
+            out.append("    u32 *q_ = (u32 *)(p_ + (lo_ & PAGE_MASK));")
+            out += [f"    q_[{k}] = {v};" for k, v in enumerate(values)]
+            out.append("} else {")
+            out.append(f"    const u32 v_[{n}] = {{{', '.join(values)}}};")
+            out.append(f"    mem_write_words(lo_, v_, {n});")
+            out.append("}")
+            return out + self.writeback_multiple(i)
         for r, a in slots:
             out.append(f"WR32A({a}, {self.reg(r, i, 4)});")
         return out + self.writeback_multiple(i)
@@ -378,9 +414,36 @@ class FunctionGen:
             out.append(f"TICK({max(1, n)}, {hex32(i.addr)});")
         return out + [f"goto {self.label(t)};"]
 
+    def gen_lr_call(self, i: Insn) -> list[str] | None:
+        """A jump after which the code had set lr itself (`add lr, pc, #k`): a call, then on
+        where lr points (analysis.py)."""
+        ret = self.fi.lr_calls[i.addr]
+        if i.flow == Flow.BRANCH:
+            t = self.target(i.target, i.target_thumb)
+            if t.func is not None:
+                name = cname(t.func)
+                call = [f"{CALL_SAVE}{name}", f"rt_lr_call({name});", f"{CALL_LOAD}{name}"]
+            else:
+                call = ["S();", t.call(), "L();"]
+        else:
+            if i.op == "bx":
+                pre, value = [], f"r{i.rm}"
+            elif i.op in ("ldm", "ldr"):
+                return None
+            else:
+                pre, value = self.dp_value(i), "v"
+            call = pre + [f"u32 t = {value};", "S();", "rt_call(t);", "L();"]
+        if ret in self.fi.insns:
+            return call + [f"goto {self.label(ret)};"]
+        return call + self.leave_to(self.target(ret, False))   # it returns into another function
+
     def gen_insn(self, i: Insn) -> list[str]:
         op = i.op
         flow = i.flow
+        if i.addr in self.fi.lr_calls:
+            out = self.gen_lr_call(i)
+            if out is not None:
+                return out
         if flow == Flow.BRANCH:
             return self.gen_branch(i)
         if flow == Flow.CALL:
@@ -591,7 +654,7 @@ def _call_registers(funcs: dict[str, tuple[list[str], list[int] | None]]) -> dic
             used[name] = None
         else:
             used[name] = frozenset(regs)
-        callees[name] = {c for c in DIRECT_CALL.findall(text) if c != name}
+        callees[name] = {c for pair in DIRECT_CALL.findall(text) for c in pair if c and c != name}
         callees[name] |= {line.strip()[len(CALL_SAVE):] for line in lines if line.strip().startswith(CALL_SAVE)}
     out = dict(used)
     changed = True

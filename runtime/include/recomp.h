@@ -44,7 +44,7 @@ extern s32 g_budget;
 /* The generated function running on the game's thread (set by L(), at its start and after each
  * call), or a phase of the runtime (PROF_PHASE): read by the console's sampling profiler. */
 extern void (*volatile g_prof_fn)(void);
-#ifdef DQIX_PROF_FN   /* (3DS build, option DQIX3DS_PROFILE_FUNCTIONS) */
+#ifdef DQIX_PROF_FN   /* (3DS debug build, option DQIX3DS_DEBUG) */
 #define PROF_FN(f) (g_prof_fn = (f))
 #else
 #define PROF_FN(f) ((void)0)
@@ -66,6 +66,9 @@ u32 mem_slow_read8(u32 addr);
 void mem_slow_write32(u32 addr, u32 value);
 void mem_slow_write16(u32 addr, u32 value);
 void mem_slow_write8(u32 addr, u32 value);
+/* ldm/stm whose words are not all in one plain page: a word at a time, going up. */
+void mem_read_words(u32 addr, u32 *out, u32 n);
+void mem_write_words(u32 addr, const u32 *in, u32 n);
 
 static inline u32 ror32(u32 v, u32 s) {
     s &= 31;
@@ -186,6 +189,11 @@ static inline u32 qadd_flag(u32 a, u32 b) {
 
 void rt_call(u32 target);                         /* call the code at a DS address (bit 0: Thumb) */
 void rt_return_elsewhere(u32 target, u32 ret);    /* go on at `target`, then return to `ret` */
+/* A jump to another function (a C function, or a DS address) while lr (`lr`) is not the
+ * caller's return (`expect`, the jumping function's lr_in): see dispatch.c. */
+void rt_tail_fn(void (*fn)(void), u32 lr, u32 expect);
+void rt_tail_addr(u32 target, u32 lr, u32 expect);
+void rt_lr_call(void (*fn)(void));                 /* a call made by setting lr: dispatch.c */
 void rt_swi(u32 number);
 void rt_msr(int spsr, u32 mask, u32 value);
 void rt_mcr(int cp, int opc1, int crn, int crm, int opc2, u32 value);

@@ -16,9 +16,14 @@ typedef struct {
  * return: the platform gets control back through platform_vblank, once per frame. */
 _Noreturn void runtime_run(const BootOptions *opt);
 
-/* Buttons in NitroSDK order (bit 0 A, B, Select, Start, Right, Left, Up, Down, R, L, X, bit 11 Y)
- * and the pen, as a pixel of the DS bottom screen (256x192). */
-void input_set(u32 buttons, bool touching, int x, int y);
+/* Buttons in NitroSDK order (bit 0 A, B, Select, Start, Right, Left, Up, Down, R, L, X, bit 11 Y),
+ * the pen, as a pixel of the DS bottom screen (256x192), and the direction of the 3DS circle
+ * pad, one of 256 (stick.c; -1 at rest). */
+void input_set(u32 buttons, bool touching, int x, int y, int stick);
+/* stick.c: the circle pad's direction for input_set, from where it points (right and down
+ * positive), kept at `previous` near a boundary. */
+int stick_direction(float right, float down, int previous);
+void stick_set(int dir);
 
 /* 3DS, link with the PC over Wi-Fi (net_3ds.c). net_init starts the network and listens for
  * the PC; live_frame, once per frame, keeps the live copy of the session going; live_flush
@@ -34,7 +39,7 @@ bool reports_send(const char *diag_dir, const char *current, void (*refresh)(voi
 /* Remote control by the PC over the live link (net_3ds.c): pilot_input adds the keys the PC
  * sent for this frame (true if it did); pilot_take_action gives what the PC asked for. */
 enum { PILOT_NONE, PILOT_CAPTURE, PILOT_RESTART, PILOT_QUIT };
-bool pilot_input(u32 *buttons, bool *touch, int *tx, int *ty);
+bool pilot_input(u32 *buttons, bool *touch, int *tx, int *ty, int *stick);
 int pilot_take_action(void);
 /* The 2D thread (gpu2d.c, New 3DS) has drawn a frame: its pictures go to the screens' back
  * buffers from that thread, the VBlank then only adds the text. */

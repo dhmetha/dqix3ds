@@ -74,9 +74,12 @@ hook_IrqThreadSwitch = { YDQP = "itcm:01FF8068", YDQE = "itcm:01FF8068", YDQJ = 
 # The background loader's thread (BackgroundLoaderThreadFunction): it polls while it waits for
 # the main thread; the runtime lets the time go on to the next interrupt instead.
 hook_BackgroundLoaderThread = { YDQP = "main:0202F754", YDQE = "main:0202F744", YDQJ = "main:0202F2B4" }
+# The hero's controls in the field (D-pad in eight directions, or a stylus drag at any angle):
+# the 3DS circle pad steers at any angle too (runtime/src/stick.c).
+hook_HeroControl = { YDQP = "main:02038148", YDQE = "main:02038138", YDQJ = "main:02037B90" }
 
-# Addresses the runtime reads or calls itself (runtime/src/threads.c). The recompiler writes
-# them into the generated code (build/gen/version.c, struct GameVersion in dispatch.h).
+# Addresses the runtime reads or calls itself (runtime/src/threads.c, stick.c). The recompiler
+# writes them into the generated code (build/gen/version.c, struct GameVersion in dispatch.h).
 [addresses]
 # NitroSDK's thread state: +0 reschedule flag (u16), +4 current thread, +8 first thread,
 # +0xC switch callback.
@@ -88,3 +91,12 @@ cp_save_context = { YDQP = 0x020CD5A4, YDQE = 0x020CD594, YDQJ = 0x020CF060 }
 cp_restore_context = { YDQP = 0x020CD5E4, YDQE = 0x020CD5D4, YDQJ = 0x020CF0A0 }
 # BackgroundLoaderThreadFunction (hook_BackgroundLoaderThread): its loop's return address.
 loader_thread = { YDQP = 0x0202F754, YDQE = 0x0202F744, YDQJ = 0x0202F2B4 }
+# The circle pad (stick.c): the stylus state (TouchInput), the game object holding the camera
+# (+0x3B0), the field manager of ov017 (+4), and the hero's walk start, movement state and
+# heading setters.
+touch_input = { YDQP = 0x02114E54, YDQE = 0x02114E54, YDQJ = 0x02114AF4 }
+camera_holder = { YDQP = 0x020F33D8, YDQE = 0x020F33D8, YDQJ = 0x020F33D8 }
+field_manager = { YDQP = 0x021D82E0, YDQE = 0x021D82E0, YDQJ = 0x021D8BA0 }
+hero_walk = { YDQP = 0x02033B78, YDQE = 0x02033B68, YDQJ = 0x020336A0 }
+hero_set_state = { YDQP = 0x02033B68, YDQE = 0x02033B58, YDQJ = 0x02033690 }
+hero_set_heading = { YDQP = 0x02033844, YDQE = 0x02033834, YDQJ = 0x0203336C }

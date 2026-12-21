@@ -2,6 +2,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "platform.h"
 
@@ -13,6 +14,8 @@ static const char *level_names[] = {"ERREUR", "attention", "info", "debug", "tra
 void log_open(const char *path) {
     log_file = fopen(path, "w");
     if (!log_file) platform_log(LOG_WARN, "journal", "impossible d'ouvrir le fichier du journal");
+    const char *base = strrchr(path, '/');
+    session_track(log_file, base ? base + 1 : path, 0);   /* (journal.log on the console: its live copy) */
 }
 
 static void vlog(int level, const char *cat, const char *fmt, va_list ap) {

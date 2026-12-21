@@ -42,12 +42,20 @@ set(RUNTIME_SOURCES
     runtime/src/png.c
     runtime/src/render3d.c
     runtime/src/selftest.c
+    runtime/src/stick.c
     runtime/src/threads.c
     runtime/src/time.c
 )
 if(NINTENDO_3DS)
-    list(APPEND RUNTIME_SOURCES runtime/src/coro_ctr.c runtime/src/main_3ds.c runtime/src/net_3ds.c
-         runtime/src/pica3d.c runtime/src/sampler_3ds.c runtime/src/sha256.c)
+    list(APPEND RUNTIME_SOURCES runtime/src/coro_ctr.c runtime/src/main_3ds.c runtime/src/pica3d.c)
+    # The debug build (`python dqix3ds.py build --debug`) adds the developers' tools: the reports
+    # and the log on the SD card, the captures, the live link with the PC over Wi-Fi and its
+    # remote control (net_3ds.c), the sampling profiler (sampler_3ds.c), the speed and the load
+    # on the screen. Without it (the default), the application is the game alone (main_3ds.c).
+    option(DQIX3DS_DEBUG "Debug build: reports, captures, live link with the PC, profiler" OFF)
+    if(DQIX3DS_DEBUG)
+        list(APPEND RUNTIME_SOURCES runtime/src/net_3ds.c runtime/src/sampler_3ds.c runtime/src/sha256.c)
+    endif()
     # The 3D on the GPU (pica3d.c): its vertex shader, assembled by devkitPro's picasso and
     # compiled in as an array.
     find_program(PICASSO picasso HINTS "${DEVKITPRO}/tools/bin" REQUIRED)
@@ -59,9 +67,9 @@ if(NINTENDO_3DS)
         DEPENDS "${GX_SHADER}" "${CMAKE_SOURCE_DIR}/cmake/bin2h.cmake")
     list(APPEND RUNTIME_SOURCES "${CMAKE_BINARY_DIR}/gx_shbin.h")
     # The key that signs the PC's commands to the console (net_3ds.c, remote control): made by
-    # `python dqix3ds.py build` in build/pilotage.key, never in the repository. Without it, the
-    # console refuses every command.
-    if(DQIX3DS_PILOT_KEY_FILE AND EXISTS "${DQIX3DS_PILOT_KEY_FILE}")
+    # `python dqix3ds.py build --debug` in build/pilotage.key, never in the repository. Without
+    # it, the console refuses every command.
+    if(DQIX3DS_DEBUG AND DQIX3DS_PILOT_KEY_FILE AND EXISTS "${DQIX3DS_PILOT_KEY_FILE}")
         file(READ "${DQIX3DS_PILOT_KEY_FILE}" DQIX3DS_PILOT_KEY)
         string(STRIP "${DQIX3DS_PILOT_KEY}" DQIX3DS_PILOT_KEY)
         if(DQIX3DS_PILOT_KEY MATCHES "^[0-9a-f]+$")
@@ -92,10 +100,10 @@ endif()
 if(NINTENDO_3DS)
     # -O2 for now; speed against code size (the caches are small) is to be measured on the console.
     target_compile_options(game_code PRIVATE -O2)
-    # The generated functions note which one is running, for the console's profiler
-    # (sampler_3ds.c): a store per call.
-    option(DQIX3DS_PROFILE_FUNCTIONS "Note the running function for the console's profiler" ON)
-    if(DQIX3DS_PROFILE_FUNCTIONS)
+    if(DQIX3DS_DEBUG)
+        target_compile_definitions(dqix3ds PRIVATE DQIX_DEBUG)
+        # The generated functions note which one is running, for the console's profiler
+        # (sampler_3ds.c): a store per call.
         target_compile_definitions(game_code PRIVATE DQIX_PROF_FN)
     endif()
     # u32 is unsigned long here and unsigned int on PC: the PC build checks the formats.

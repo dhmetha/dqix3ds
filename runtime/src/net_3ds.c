@@ -157,6 +157,10 @@ typedef struct Chunk {
     size_t file_size;   /* a file's record: its contents, read from the SD card by the network
                          * thread when it sends it (data[] holds the record's line, then the path) */
     bool file;
+    bool sync;          /* a file the session appends to: what waits in memory goes to the card
+                         * before it is read (session_sync) */
+    bool folder;        /* the rest of the session folder, listed and read by the network thread
+                         * (data[] holds the folder, then the session's name) */
     u8 data[];
 } Chunk;
 
@@ -226,7 +230,7 @@ static void queue_record(char op, const char *name, const void *data, size_t siz
         return;
     }
     memcpy(c->data, head, (size_t)hn);
-    c->file = false;
+    c->file = c->sync = c->folder = false;
     c->file_size = 0;
     if (from) {
         size_t got = fread(c->data + hn, 1, size, from);
@@ -242,16 +246,14 @@ static void queue_record(char op, const char *name, const void *data, size_t siz
  * it (a link's start sends the whole session folder: read here, it held the game up 150 to
  * 300 ms). The files only grow, or are rewritten and sent again: the first `size` bytes it reads
  * are the ones the size was taken for. */
-static void queue_file(const char *name) {
+static void queue_file_sized(const char *name, size_t size, bool sync) {
     const char *dir = diag_session_dir();
     const char *session = diag_session_name();
     if (!dir || !session || q_overflow) return;
     char path[800];
     snprintf(path, sizeof path, "%s/%s", dir, name);
-    struct stat st;
-    if (stat(path, &st) != 0 || st.st_size < 0) return;
     char head[128];
-    int hn = snprintf(head, sizeof head, "F %s/%s %u\n", session, name, (unsigned)st.st_size);
+    int hn = snprintf(head, sizeof head, "F %s/%s %u\n", session, name, (unsigned)size);
     if (hn <= 0 || hn >= (int)sizeof head) return;
     size_t pn = strlen(path) + 1;
     if (q_bytes + (size_t)hn > QUEUE_MAX) {
@@ -267,8 +269,20 @@ static void queue_file(const char *name) {
     memcpy(c->data + hn, path, pn);
     c->size = (size_t)hn;
     c->file = true;
-    c->file_size = (size_t)st.st_size;
+    c->sync = sync;
+    c->folder = false;
+    c->file_size = size;
     queue_push(c);
+}
+
+static void queue_file(const char *name) {
+    const char *dir = diag_session_dir();
+    if (!dir) return;
+    char path[800];
+    snprintf(path, sizeof path, "%s/%s", dir, name);
+    struct stat st;
+    if (stat(path, &st) != 0 || st.st_size < 0) return;
+    queue_file_sized(name, (size_t)st.st_size, false);
 }
 
 void live_append(const char *name, const void *data, size_t size) {
@@ -283,20 +297,31 @@ void live_whole(const char *name, const void *data, size_t size) {
     if (live_state == LIVE_CONNECTED) queue_record('F', name, data, size, NULL);
 }
 
-/* The whole session folder, when the link starts. */
+/* The whole session folder, when the link starts, without the card: done by the game's thread
+ * (flushing what waited, listing the folder, the size of each file), it held the game 160 to
+ * 370 ms at each new link. The files the session appends to go with the size the game wrote so
+ * far (the additions after it follow as "A" records); the network thread lists and reads the
+ * others itself (written once: the save, the captures, the report). */
 static void queue_snapshot(void) {
     const char *dir = diag_session_dir();
-    if (!dir) return;
-    log_flush();
-    diag_flush();
-    DIR *d = opendir(dir);
-    if (!d) return;
-    struct dirent *e;
-    while ((e = readdir(d))) {
-        if (e->d_name[0] == '.' || strcmp(e->d_name, SENT_MARK) == 0 || strlen(e->d_name) > 64) continue;
-        queue_file(e->d_name);
+    const char *session = diag_session_name();
+    if (!dir || !session) return;
+    const char *name;
+    size_t size;
+    for (int i = 0; session_tracked(i, &name, &size); i++) queue_file_sized(name, size, true);
+    size_t dn = strlen(dir) + 1, sn = strlen(session) + 1;
+    Chunk *c = malloc(sizeof *c + dn + sn);
+    if (!c) {
+        q_overflow = true;
+        return;
     }
-    closedir(d);
+    memcpy(c->data, dir, dn);
+    memcpy(c->data + dn, session, sn);
+    c->size = 0;
+    c->file = c->folder = true;
+    c->sync = false;
+    c->file_size = 0;
+    queue_push(c);
 }
 
 /* ---------------------------------------------------------------------------------------------
@@ -304,13 +329,11 @@ static void queue_snapshot(void) {
 
 static u8 out_buf[32 << 10];
 
-/* A file's record: its line, then its contents from the SD card (zeros past its end, to keep the
- * size announced). */
-static bool send_chunk_file(int s, const Chunk *c) {
-    if (!send_all(s, c->data, c->size)) return false;
-    FILE *f = fopen((const char *)c->data + c->size, "rb");
+/* `size` bytes of a file from the SD card (zeros past its end, to keep the size announced). */
+static bool send_contents(int s, const char *path, size_t size) {
+    FILE *f = fopen(path, "rb");
     bool ok = true;
-    for (size_t left = c->file_size; left && ok;) {
+    for (size_t left = size; left && ok;) {
         size_t take = left < sizeof out_buf ? left : sizeof out_buf;
         size_t got = f ? fread(out_buf, 1, take, f) : 0;
         if (got < take) memset(out_buf + got, 0, take - got);
@@ -319,6 +342,39 @@ static bool send_chunk_file(int s, const Chunk *c) {
     }
     if (f) fclose(f);
     return ok;
+}
+
+/* The session folder's files that the session does not append to, each as a record. */
+static bool send_folder(int s, const Chunk *c) {
+    const char *dir = (const char *)c->data, *session = dir + strlen(dir) + 1;
+    DIR *d = opendir(dir);
+    if (!d) return true;
+    bool ok = true;
+    struct dirent *e;
+    while (ok && (e = readdir(d))) {
+        const char *n = e->d_name;
+        size_t len = strlen(n);
+        if (n[0] == '.' || strcmp(n, SENT_MARK) == 0 || len > 64 || (len > 4 && strcmp(n + len - 4, ".tmp") == 0) ||
+            session_is_tracked(n))
+            continue;
+        char path[800], head[160];
+        snprintf(path, sizeof path, "%s/%s", dir, n);
+        struct stat st;
+        if (stat(path, &st) != 0 || st.st_size < 0 || S_ISDIR(st.st_mode)) continue;
+        int hn = snprintf(head, sizeof head, "F %s/%s %u\n", session, n, (unsigned)st.st_size);
+        if (hn <= 0 || hn >= (int)sizeof head) continue;
+        ok = send_all(s, head, (size_t)hn) && send_contents(s, path, (size_t)st.st_size);
+    }
+    closedir(d);
+    return ok;
+}
+
+/* A file's record: its line, then its contents. */
+static bool send_chunk_file(int s, const Chunk *c) {
+    if (c->folder) return send_folder(s, c);
+    if (c->sync) session_sync();
+    if (!send_all(s, c->data, c->size)) return false;
+    return send_contents(s, (const char *)c->data + c->size, c->file_size);
 }
 
 /* Sends what waits in the queue; false when the link broke. With `idle_wait`, sleeps a little
@@ -397,7 +453,7 @@ static char nonce_hex[33];            /* of the current link: written before LIV
 
 typedef struct {
     u16 keys, frames;
-    s16 tx, ty;
+    s16 tx, ty, stick;   /* stick: circle pad direction 0-255, -1 at rest */
     bool touch;
 } Step;
 #define STEPS_MAX 512
@@ -497,9 +553,10 @@ static const struct { const char *name; u16 bit; } key_names[] = {
     {"LEFT", KEY_DLEFT}, {"UP", KEY_DUP}, {"DOWN", KEY_DDOWN}, {"R", KEY_R}, {"L", KEY_L}, {"X", KEY_X}, {"Y", KEY_Y},
 };
 
-/* "A+B:5" -> one step; false if it does not read. */
+/* "A+B:5" or "S64+T128,96:3" -> one step; false if it does not read. */
 static bool parse_step(char *tok, Step *st) {
     memset(st, 0, sizeof *st);
+    st->stick = -1;
     char *colon = strrchr(tok, ':');
     if (!colon) return false;
     *colon = 0;
@@ -513,6 +570,10 @@ static bool parse_step(char *tok, Step *st) {
             st->touch = true;
             st->tx = (s16)x;
             st->ty = (s16)y;
+            continue;
+        }
+        if (k[0] == 'S' && k[1] >= '0' && k[1] <= '9' && sscanf(k + 1, "%d", &x) == 1 && x >= 0 && x < 256) {
+            st->stick = (s16)x;
             continue;
         }
         bool found = false;
@@ -703,7 +764,7 @@ static bool pilot_poll(int s) {
     }
 }
 
-bool pilot_input(u32 *buttons, bool *touch, int *tx, int *ty) {
+bool pilot_input(u32 *buttons, bool *touch, int *tx, int *ty, int *stick) {
     if (!live_thread) return false;
     bool driven = false;
     LightLock_Lock(&p_lock);
@@ -715,6 +776,7 @@ bool pilot_input(u32 *buttons, bool *touch, int *tx, int *ty) {
             *tx = st->tx;
             *ty = st->ty;
         }
+        if (st->stick >= 0) *stick = st->stick;
         driven = true;
         if (++step_done >= st->frames) {
             steps_pos++;
@@ -848,6 +910,8 @@ void live_frame(void) {
         if (c) {
             memcpy(c->data, hello, (size_t)hn);
             c->size = (size_t)hn;
+            c->file = c->sync = c->folder = false;
+            c->file_size = 0;
             queue_push(c);
         }
         fails_at_link = fail_count;

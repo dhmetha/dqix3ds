@@ -29,6 +29,7 @@ import re
 import socket
 import socketserver
 import threading
+import time
 from pathlib import Path
 from typing import Callable
 
@@ -50,6 +51,9 @@ MAX_FILES = 2000
 
 class ProtocolError(Exception):
     pass
+
+
+ADDRESS_CHECK = 10.0   # seconds between two looks at the PC's addresses
 
 
 def announce_message(port: int) -> bytes:
@@ -281,13 +285,32 @@ class ReportReceiver:
     def _announce(self) -> None:
         msg = announce_message(self.port)
         socks = announce_sockets(self.addresses)
+        checked = time.monotonic()
         try:
             while not self._stop.is_set():
                 announce(socks, self.targets, msg)
                 self._stop.wait(1.0)
+                if time.monotonic() - checked >= ADDRESS_CHECK:
+                    checked = time.monotonic()
+                    socks = self._follow_addresses(socks)
         finally:
             for s in socks:
                 s.close()
+
+    def _follow_addresses(self, socks: list[socket.socket]) -> list[socket.socket]:
+        """The PC's addresses change while the mode stays open (cable plugged in, Wi-Fi back):
+        announcing from an address that is gone, or not from a new one, left the console trying
+        a cable that reached nothing."""
+        from .netinstall import local_addresses
+        addresses = local_addresses()
+        if sorted(addresses) == sorted(self.addresses):
+            return socks
+        consoles = [t for t in self.targets if t not in broadcast_targets(self.addresses)]
+        for s in socks:
+            s.close()
+        self.addresses = list(addresses)
+        self.targets = broadcast_targets(addresses) + [t for t in consoles if t not in broadcast_targets(addresses)]
+        return announce_sockets(addresses)
 
     def close(self) -> None:
         self._stop.set()

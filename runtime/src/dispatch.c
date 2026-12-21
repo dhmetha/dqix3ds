@@ -128,7 +128,61 @@ void rt_call(u32 target) {
     call_depth--;
 }
 
+/* A jump to another function made while lr no longer holds our caller's return (hand-written
+ * code uses lr as a scratch register: the Mobiclip decoder). The code jumped to may return to
+ * lr, or to our caller, through a return address it pops: the latter is a plain return of the
+ * function that jumped (`tail_expect`), which rt_return_elsewhere recognizes at that depth
+ * instead of running the caller's code a level deeper each time. A function entered this way
+ * that jumps on the same way passes the expectation along (its lr_in is not a return). */
+static u32 tail_expect, tail_lr;
+static int tail_depth = -1;
+static bool tail_hit;
+
+static void tail_run(void (*fn)(void), u32 target, u32 lr, u32 expect) {
+    bool inherit = call_depth == tail_depth && ((expect ^ tail_lr) & ~1u) == 0;
+    if (inherit) expect = tail_expect;
+    u32 saved_expect = tail_expect, saved_lr = tail_lr;
+    int saved_depth = tail_depth;
+    if (UNLIKELY(++call_depth > 4000)) fatal("pile d'appels trop profonde en sautant vers %s", dispatch_describe(target));
+    tail_expect = expect;
+    tail_lr = lr;
+    tail_depth = call_depth;
+    tail_hit = false;
+    if (fn) fn();
+    else interp_run(target);
+    call_depth--;
+    bool hit = tail_hit;
+    tail_hit = false;
+    tail_expect = saved_expect;
+    tail_lr = saved_lr;
+    tail_depth = saved_depth;
+    if (!hit) rt_return_elsewhere(lr, expect);   /* it returned to lr: the code goes on there */
+    /* the code is now back at `expect`: for an inherited one, the jump of the function that
+     * called us returned too */
+    if (inherit) tail_hit = true;
+}
+
+void rt_tail_fn(void (*fn)(void), u32 lr, u32 expect) { tail_run(fn, 0, lr, expect); }
+
+/* A call made by setting lr (analysis.py): one level deeper, like rt_call, so that the jumps
+ * of the function called are not taken for those of the caller (tail_run). */
+void rt_lr_call(void (*fn)(void)) {
+    if (UNLIKELY(++call_depth > 4000)) fatal("pile d'appels trop profonde");
+    fn();
+    call_depth--;
+}
+
+void rt_tail_addr(u32 target, u32 lr, u32 expect) {
+    const GuestFunc *f = dispatch_lookup(target & ~1u, NULL);
+    if (!f && !mem_ptr(target & ~1u)) fatal("saut vers une adresse hors mémoire : %08X", target);
+    tail_run(f ? f->fn : NULL, target, lr, expect);
+}
+
 void rt_return_elsewhere(u32 target, u32 ret) {
+    if (call_depth == tail_depth && ((target ^ tail_expect) & ~1u) == 0) {
+        tail_hit = true;   /* the function that jumped returns to its caller (tail_run) */
+        return;
+    }
     LOGT("flot", "retour vers %s au lieu de %s", dispatch_describe(target), dispatch_describe(ret));
     cpu.r[14] = ret;
     rt_call(target);

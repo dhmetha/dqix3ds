@@ -159,33 +159,48 @@ static void unmapped(const char *what, u32 addr, u32 value) {
 static bool is_io(u32 addr) { return (addr >> 24) == 0x04; }
 static bool is_gba_slot(u32 addr) { return addr >= 0x08000000 && addr < 0x0B000000; }
 
+u32 g_slow_accesses;
+
 u32 mem_slow_read32(u32 addr) {
+    g_slow_accesses++;
     if (is_io(addr)) return io_read32(addr);
     if (is_gba_slot(addr)) return 0xFFFFFFFFu;
     unmapped("lecture 32 bits", addr, 0);
     return 0;
 }
 u32 mem_slow_read16(u32 addr) {
+    g_slow_accesses++;
     if (is_io(addr)) return io_read16(addr);
     if (is_gba_slot(addr)) return 0xFFFF;
     unmapped("lecture 16 bits", addr, 0);
     return 0;
 }
 u32 mem_slow_read8(u32 addr) {
+    g_slow_accesses++;
     if (is_io(addr)) return io_read8(addr);
     if (is_gba_slot(addr)) return 0xFF;
     unmapped("lecture 8 bits", addr, 0);
     return 0;
 }
 void mem_slow_write32(u32 addr, u32 value) {
+    g_slow_accesses++;
     if (is_io(addr)) io_write32(addr, value);
     else unmapped("écriture 32 bits", addr, value);
 }
 void mem_slow_write16(u32 addr, u32 value) {
+    g_slow_accesses++;
     if (is_io(addr)) io_write16(addr, value);
     else unmapped("écriture 16 bits", addr, value);
 }
+void mem_read_words(u32 addr, u32 *out, u32 n) {
+    for (u32 k = 0; k < n; k++) out[k] = RD32A(addr + 4 * k);
+}
+void mem_write_words(u32 addr, const u32 *in, u32 n) {
+    for (u32 k = 0; k < n; k++) WR32A(addr + 4 * k, in[k]);
+}
+
 void mem_slow_write8(u32 addr, u32 value) {
+    g_slow_accesses++;
     if (is_io(addr)) io_write8(addr, value);
     else unmapped("écriture 8 bits", addr, value);
 }

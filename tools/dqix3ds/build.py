@@ -30,11 +30,28 @@ BUILD = REPO_ROOT / "build"
 SD_ROM_NAME = "dqix.nds"
 
 
-def program_path(version: versions.Version, target: str) -> Path:
+def build_subdir(target: str, debug: bool = False) -> str:
+    """The folder of a build, in the version's: the 3DS debug build has its own, so that going
+    from one to the other recompiles nothing."""
+    return "3ds-debug" if target == "3ds" and debug else target
+
+
+def program_path(version: versions.Version, target: str, debug: bool = False) -> Path:
     """The program a build makes: the PC one, or the 3DS ELF that goes into the .cia."""
     if target == "3ds":
-        return version.build_dir / "3ds" / "dqix3ds.elf"
+        return version.build_dir / build_subdir(target, debug) / "dqix3ds.elf"
     return version.build_dir / "pc" / ("dqix3ds.exe" if os.name == "nt" else "dqix3ds")
+
+
+def last_build_is_debug(version: versions.Version) -> bool | None:
+    """Whether the version's latest 3DS build (the .cia in build/sd) is the debug one; None if
+    neither was made."""
+    times = {}
+    for debug in (False, True):
+        cia = version.build_dir / build_subdir("3ds", debug) / "dqix3ds.cia"
+        if cia.is_file():
+            times[debug] = cia.stat().st_mtime
+    return max(times, key=times.get) if times else None
 
 
 class BuildError(Exception):
@@ -120,7 +137,10 @@ def _run(cmd: list[str], env: dict[str, str]) -> None:
 
 
 def build(rom_path: Path, target: str = "3ds", jobs: int | None = None, copy_rom: bool = True,
-          banner: str = "jour") -> Path:
+          banner: str = "jour", debug: bool = False) -> Path:
+    """`debug`: the 3DS application with the developers' tools (reports, captures, live link
+    with the PC, remote control, profiler); without it, the game alone. The PC build always has
+    its tools (replay, profiler): it is for development."""
     all_config = versions.load_config()
     tools = check_tools(target)
 
@@ -162,7 +182,7 @@ def build(rom_path: Path, target: str = "3ds", jobs: int | None = None, copy_rom
     print(f"   {stats['functions']} fonctions, {stats['instructions']} instructions, {stats['files']} fichiers")
     _done(t)
 
-    out_dir = root / target
+    out_dir = root / build_subdir(target, debug)
     out_dir.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ)
     cmake_args = [tools["cmake"], "-S", str(REPO_ROOT), "-B", str(out_dir), "-G", "Ninja",
@@ -177,18 +197,25 @@ def build(rom_path: Path, target: str = "3ds", jobs: int | None = None, copy_rom
             smdh_path.write_bytes(smdh)
         _done(t)
         env["DEVKITPRO"] = tools["devkitpro"]
-        cmake_args += [f"-DCMAKE_TOOLCHAIN_FILE={REPO_ROOT / 'cmake' / '3ds.cmake'}"]
-        # The key the console checks the PC's commands with (pilot.py): made once, kept in build/.
-        from .pilot import KEY_PATH, ensure_key
-        ensure_key()
-        cmake_args += [f"-DDQIX3DS_PILOT_KEY_FILE={KEY_PATH.as_posix()}"]
+        cmake_args += [f"-DCMAKE_TOOLCHAIN_FILE={REPO_ROOT / 'cmake' / '3ds.cmake'}",
+                       f"-DDQIX3DS_DEBUG={'ON' if debug else 'OFF'}"]
+        if debug:
+            # The key the console checks the PC's commands with (pilot.py): made once, kept in build/.
+            from .pilot import KEY_PATH, ensure_key
+            ensure_key()
+            cmake_args += [f"-DDQIX3DS_PILOT_KEY_FILE={KEY_PATH.as_posix()}"]
+        else:
+            cmake_args += ["-DDQIX3DS_PILOT_KEY_FILE="]
     else:
         cmake_args += ["-DCMAKE_BUILD_TYPE=Release"]
         env["PATH"] = str(Path(tools["gcc"]).parent) + os.pathsep + env.get("PATH", "")
     # Tools found outside PATH (MSYS2) need their own folder on it for their DLLs.
     env["PATH"] = str(Path(tools["cmake"]).parent) + os.pathsep + env.get("PATH", "")
 
-    t = _step(f"Compilation ({'3DS' if target == '3ds' else 'PC'})")
+    if target == "3ds":
+        print("   version debug : rapports, captures, liaison Wi-Fi avec le PC, profileur" if debug else
+              "   version normale : le jeu seul (--debug pour les outils de mise au point)")
+    t = _step(f"Compilation ({'3DS, version debug' if target == '3ds' and debug else '3DS' if target == '3ds' else 'PC'})")
     _run(cmake_args, env)
     build_cmd = [tools["cmake"], "--build", str(out_dir)]
     if jobs:
@@ -205,7 +232,7 @@ def build(rom_path: Path, target: str = "3ds", jobs: int | None = None, copy_rom
     from .cia import make_cia
     try:
         with NdsRom(rom_path) as rom:
-            cia, langs = make_cia(rom, program_path(version, "3ds"), smdh_path, REPO_ROOT / "config" / "dqix3ds.rsf",
+            cia, langs = make_cia(rom, program_path(version, "3ds", debug), smdh_path, REPO_ROOT / "config" / "dqix3ds.rsf",
                                   out_dir, tools["makerom"], tools["bannertool"], banner, version.unique_id)
     except (RuntimeError, ValueError, KeyError) as e:
         raise BuildError(str(e)) from e
@@ -235,15 +262,17 @@ def build(rom_path: Path, target: str = "3ds", jobs: int | None = None, copy_rom
     _done(t)
 
     width = max(len(sd_cia.as_posix()), len(f"{sd_dir.as_posix()}/{SD_ROM_NAME}")) + 3
+    saves = ("La sauvegarde (dqix.sav) s'écrit dans le dossier du jeu, le journal et le rapport de chaque\n"
+             "lancement dans son sous-dossier diag/ (voir « Signaler un problème » dans le README)."
+             if debug else "La sauvegarde (dqix.sav) s'écrit dans le dossier du jeu.")
     print(f"""
-Prêt, {version.label}. Copie le contenu de {sd} à la racine de la carte SD de la console :
+Prêt, {version.label}{', version debug' if debug else ''}. Copie le contenu de {sd} à la racine de la carte SD de la console :
   {sd_cia.as_posix():{width}}l'application à installer sur le menu HOME
   {f"{sd_dir.as_posix()}/{SD_ROM_NAME}":{width}}ta ROM (le jeu lit ses données dedans){'' if copy_rom else ' : à copier toi-même'}
 Puis installe {sd_cia.as_posix()} avec FBI (SD > cias > {sd_cia.name} > Install CIA), ou par le Wi-Fi
 (python dqix3ds.py serve) : le jeu a alors son icône sur le menu HOME. Une fois installé, le .cia
 peut être effacé de la carte ; la ROM, elle, doit rester dans le dossier du jeu.
-La sauvegarde (dqix.sav) s'écrit dans le dossier du jeu, le journal et le rapport de chaque
-lancement dans son sous-dossier diag/ (voir « Signaler un problème » dans le README).
+{saves}
 Ces fichiers contiennent le jeu : ils sont pour ta console, ne les partage pas.""")
     return cia
 
@@ -251,7 +280,7 @@ Ces fichiers contiennent le jeu : ils sont pour ta console, ne les partage pas."
 def cmd_build(args) -> int:
     try:
         build(Path(args.rom), target=args.target, jobs=args.jobs, copy_rom=not args.no_rom,
-              banner=args.banner)
+              banner=args.banner, debug=args.debug)
     except BuildError as e:
         print(f"\nErreur : {e}", file=sys.stderr)
         return 1

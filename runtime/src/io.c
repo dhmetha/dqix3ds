@@ -91,8 +91,22 @@ static void dma_run(int ch) {
     u32 s = d->cur_src, t = d->cur_dst;
     LOGT("dma", "DMA%d %08X -> %08X, %u x %d octets, mode %d", ch, s, t, count, unit, dma_mode(ch));
     if (word && dinc == 0 && (t & ~0x3Fu) == 0x04000400u) {
-        /* to the geometry FIFO, the usual way of sending a 3D model: straight to the engine */
-        for (u32 i = 0; i < count; i++, s += (u32)sinc) gpu3d_fifo_write(RD32A(s));
+        /* to the geometry FIFO, the usual way of sending a 3D model: straight to the engine, a
+         * page of plain memory at a time when the source goes up (the engine never writes the
+         * game's memory: the words are the same as read one by one) */
+        u32 i = 0;
+        if (sinc == 4) {
+            while (i < count) {
+                const u8 *sp = g_rpage[(s & ~3u) >> PAGE_SHIFT];
+                if (!sp) break;
+                u32 room = (PAGE_MASK + 1 - (s & PAGE_MASK & ~3u)) / 4, n = count - i;
+                if (n > room) n = room;
+                gpu3d_fifo_write_words((const u32 *)(sp + (s & PAGE_MASK & ~3u)), n);
+                i += n;
+                s += n * 4;
+            }
+        }
+        for (; i < count; i++, s += (u32)sinc) gpu3d_fifo_write(RD32A(s));
     } else {
         u32 i = 0;
         if (sinc == unit && dinc == unit) {
@@ -543,6 +557,7 @@ u32 io_read16(u32 addr) {
 u32 io_read32(u32 addr) {
     if (addr == 0x04100000) return fifo_recv();
     if (addr == 0x04100010) return card_read_data();
+    if (addr == 0x040001A4) return romctrl;   /* polled for each word of a card read */
     if (IO_OFF(addr) >= 0x620 && IO_OFF(addr) < 0x6A4) return gpu3d_read(IO_OFF(addr) & ~3u);
     return io_read16(addr) | (io_read16(addr + 2) << 16);
 }
@@ -705,6 +720,25 @@ void io_init(void) {
 }
 
 void io_set_keys(u16 keys) { keyinput = keys; }
+
+/* The divider's and square root's parameters and modes, as the SDK saves and reloads them for
+ * each thread (CP_SaveContext, CP_RestoreContext; threads.c does it here, at each switch): the
+ * results are not needed for that, and writing the parameters sets the computation going again,
+ * as a write of the game's does. */
+void io_math_save(u32 params[6], u16 *divcnt_mode, u16 *sqrtcnt_mode) {
+    memcpy(params, &regs[0x290], 16);       /* DIV_NUMER, DIV_DENOM */
+    memcpy(params + 4, &regs[0x2B8], 8);    /* SQRT_PARAM */
+    *divcnt_mode = REG16(0x280) & 3;
+    *sqrtcnt_mode = REG16(0x2B0) & 1;
+}
+
+void io_math_restore(const u32 params[6], u16 divcnt, u16 sqrtcnt) {
+    memcpy(&regs[0x290], params, 16);
+    REG16(0x280) = divcnt;
+    REG16(0x2B0) = sqrtcnt;
+    memcpy(&regs[0x2B8], params + 4, 8);
+    div_dirty = sqrt_dirty = true;
+}
 
 u32 io_reg16(u32 off) {
     if (off >= sizeof regs) return 0;

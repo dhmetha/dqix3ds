@@ -79,7 +79,14 @@ void render3d_wait_drawn(u32 seq, long long max_ns);   /* 2D thread: until list 
 const u16 *render3d_line(int line, const u8 **alpha);
 void render3d_describe(char *out, size_t size);   /* for the report */
 /* Time spent drawing, frames drawn and the longest one since the last call (any thread). */
-void render3d_take_stats(u64 *ticks, u32 *frames, u64 *max);
+/* Drawing time since the last call (host ticks), for the reports; prep/gpu/after split it when
+ * the GPU draws (after: read-back pass with the outlines and the fog). */
+typedef struct {
+    u64 ticks, max, prep, gpu, after, draw, split;
+    u64 batches, splits;
+    u32 frames, gpu_frames;
+} R3dStats;
+void render3d_take_stats(R3dStats *s);
 /* A texture decoded as render3d.c keeps them: red, green, blue 0-63 in bytes 0-2, alpha 0-31 in
  * byte 3, rows from the top. */
 void render3d_decode_texture(const GxList *l, u32 *out, u32 tex, u32 pal, u32 w, u32 h);
@@ -107,6 +114,12 @@ typedef struct {
                          * outline, 0x40 fog, 0-0x3F polygon ID) words; NULL if not read back */
     bool rows_flip;     /* the bottom row comes first */
     bool stencil_low;   /* depth << 8 | stencil, else stencil << 24 | depth */
+    u64 prep_ticks;     /* host ticks: polygons and textures made ready for the GPU */
+    u64 gpu_ticks;      /* waiting for the GPU (drawing, then the read-back) */
+    u64 draw_ticks;     /* of prep_ticks: handing the batches to citro3d */
+    u64 split_ticks;    /* of prep_ticks: the polygons with holes */
+    u32 batches;        /* draw calls */
+    u32 splits;         /* polygons with holes drawn as two parts */
 } GpuPicture;
 
 /* pica3d.c (3DS): the same drawing on the 3DS's GPU, read back into *out (with the depth when

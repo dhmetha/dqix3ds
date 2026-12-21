@@ -95,6 +95,12 @@ static int io_core = -1;
 static u64 io_rounds, io_ticks, io_worst;
 
 static void write_report_file(const char *data, size_t len);
+static void write_report(const char *end);
+
+/* The report of every 10 seconds is built by the writer thread too: put together on the game's
+ * thread (formatting, the profiler's names), it held a picture on the screens some 50 ms. */
+static volatile bool report_wanted;
+static LightLock report_lock;         /* one report built at a time */
 
 /* Writes out what waits (io_lock held). */
 static void io_write_out(void) {
@@ -135,6 +141,10 @@ static void io_main(void *arg) {
         LightLock_Lock(&io_lock);
         io_write_out();
         LightLock_Unlock(&io_lock);
+        if (report_wanted) {   /* built in memory, handed back to this thread (pend_report) */
+            report_wanted = false;
+            write_report(NULL);
+        }
     }
 }
 
@@ -142,6 +152,7 @@ static void session_io_start(void) {
     if (io_ready) return;
     LightLock_Init(&pend_lock);
     LightLock_Init(&io_lock);
+    LightLock_Init(&report_lock);
     LightEvent_Init(&io_event, RESET_ONESHOT);
     s32 prio = 0x30;
     svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
@@ -156,14 +167,61 @@ static void session_io_start(void) {
 }
 #endif
 
+#ifdef __3DS__
+static void tracked_flush(void);
+#endif
+
 /* Everything waiting goes to the card now, from the calling thread. */
 void session_sync(void) {
 #ifdef __3DS__
     if (!io_ready) return;
     LightLock_Lock(&io_lock);
     io_write_out();
+    tracked_flush();   /* (all of it readable from another FILE: the live copy reads them) */
     LightLock_Unlock(&io_lock);
 #endif
+}
+
+/* The files appended to, and how much the game's thread wrote to each (session_write). */
+#define TRACKED_FILES 8
+static struct {
+    FILE *f;
+    char name[24];
+    volatile size_t size;
+} tracked[TRACKED_FILES];
+static int tracked_count;
+
+void session_track(FILE *f, const char *name, size_t already) {
+    if (!f || tracked_count == TRACKED_FILES) return;
+    tracked[tracked_count].f = f;
+    snprintf(tracked[tracked_count].name, sizeof tracked[0].name, "%s", name);
+    tracked[tracked_count].size = already;
+    __atomic_store_n(&tracked_count, tracked_count + 1, __ATOMIC_RELEASE);
+}
+
+int session_tracked(int i, const char **name, size_t *size) {
+    if (i < 0 || i >= __atomic_load_n(&tracked_count, __ATOMIC_ACQUIRE)) return 0;
+    *name = tracked[i].name;
+    *size = tracked[i].size;
+    return 1;
+}
+
+bool session_is_tracked(const char *name) {
+    for (int i = 0; i < __atomic_load_n(&tracked_count, __ATOMIC_ACQUIRE); i++)
+        if (strcmp(tracked[i].name, name) == 0) return true;
+    return false;
+}
+
+#ifdef __3DS__
+static void tracked_flush(void) {
+    for (int i = 0; i < tracked_count; i++)
+        if (tracked[i].f) fflush(tracked[i].f);
+}
+#endif
+
+static void tracked_add(FILE *f, size_t n) {
+    for (int i = 0; i < tracked_count; i++)
+        if (tracked[i].f == f) tracked[i].size += n;
 }
 
 void session_write(FILE *f, const void *data, size_t n) {
@@ -171,6 +229,7 @@ void session_write(FILE *f, const void *data, size_t n) {
 #ifdef __3DS__
     if (io_ready) {
         LightLock_Lock(&pend_lock);
+        tracked_add(f, n);
         Pend *p = NULL;
         for (int i = 0; i < PEND_FILES && !p; i++)
             if (pend[i].f == f) p = &pend[i];
@@ -198,9 +257,14 @@ void session_write(FILE *f, const void *data, size_t n) {
             if (full) session_sync();
             return;
         }
-        session_sync();   /* (no room: in order, at once) */
+        LightLock_Lock(&io_lock);   /* (no room: in order, at once) */
+        io_write_out();
+        fwrite(data, 1, n, f);
+        LightLock_Unlock(&io_lock);
+        return;
     }
 #endif
+    tracked_add(f, n);
     fwrite(data, 1, n, f);
 }
 
@@ -221,8 +285,12 @@ void session_forget(FILE *f) {
     if (!f) return;
     session_sync();
 #ifdef __3DS__
+    if (io_ready) LightLock_Lock(&io_lock);   /* (the live copy flushes the tracked files) */
+#endif
+    for (int i = 0; i < tracked_count; i++)
+        if (tracked[i].f == f) tracked[i].f = NULL;
+#ifdef __3DS__
     if (!io_ready) return;
-    LightLock_Lock(&io_lock);
     LightLock_Lock(&pend_lock);
     for (int i = 0; i < PEND_FILES; i++)
         if (pend[i].f == f) {
@@ -297,6 +365,7 @@ typedef struct {
     u32 swaps, max_polygons, max_vertices;
     u64 r3d_ticks, r3d_max;   /* drawing the 3D (render3d.c), on whichever core */
     u32 r3d_frames;
+    R3dStats r3d;             /* its parts, when the GPU draws */
     double worst_fps;
     u32 worst_frame;
 } Scene;
@@ -422,6 +491,7 @@ static struct {
     u32 swaps;
     u64 r3d_ticks, r3d_max;
     u32 r3d_frames;
+    R3dStats r3d;
 } sec;
 
 void diag_wait(u64 ticks) { wait_ticks += ticks; }
@@ -444,12 +514,23 @@ static double ms(u64 ticks, u32 frames) {
 }
 
 static void speed_second(void) {
-    render3d_take_stats(&sec.r3d_ticks, &sec.r3d_frames, &sec.r3d_max);
+    render3d_take_stats(&sec.r3d);
+    sec.r3d_ticks = sec.r3d.ticks;
+    sec.r3d_frames = sec.r3d.frames;
+    sec.r3d_max = sec.r3d.max;
     if (cur_scene >= 0) {
         Scene *s = &scenes[cur_scene];
         s->r3d_ticks += sec.r3d_ticks;
         s->r3d_frames += sec.r3d_frames;
         if (sec.r3d_max > s->r3d_max) s->r3d_max = sec.r3d_max;
+        s->r3d.gpu_frames += sec.r3d.gpu_frames;
+        s->r3d.prep += sec.r3d.prep;
+        s->r3d.gpu += sec.r3d.gpu;
+        s->r3d.after += sec.r3d.after;
+        s->r3d.batches += sec.r3d.batches;
+        s->r3d.splits += sec.r3d.splits;
+        s->r3d.draw += sec.r3d.draw;
+        s->r3d.split += sec.r3d.split;
     }
     if (!speed_file || !sec.frames) return;
     double secs = (double)sec.ticks / (double)g_host_tick_hz;
@@ -495,7 +576,45 @@ static void write_report_file(const char *data, size_t len) {
 }
 #endif
 
+static void build_report(const char *end);
+
+/* The report, on the writer thread every 10 seconds (report_soon), at once otherwise. The last
+ * one (`end`) replaces any one still waiting to be written, so that it stays the last. */
 static void write_report(const char *end) {
+#ifdef __3DS__
+    if (io_ready) {
+        LightLock_Lock(&report_lock);
+        if (end) {
+            LightLock_Lock(&io_lock);
+            LightLock_Lock(&pend_lock);
+            free(pend_report);
+            pend_report = NULL;
+            LightLock_Unlock(&pend_lock);
+            report_wanted = false;
+            build_report(end);
+            LightLock_Unlock(&io_lock);
+        } else {
+            build_report(NULL);
+        }
+        LightLock_Unlock(&report_lock);
+        return;
+    }
+#endif
+    build_report(end);
+}
+
+static void report_soon(void) {
+#ifdef __3DS__
+    if (io_ready) {
+        report_wanted = true;
+        LightEvent_Signal(&io_event);
+        return;
+    }
+#endif
+    write_report(NULL);
+}
+
+static void build_report(const char *end) {
     if (!active) return;
 #ifdef __3DS__
     /* written in memory: the card is the writer thread's business, and the PC gets it from here */
@@ -604,6 +723,14 @@ static void write_report(const char *end) {
         if (s->r3d_frames)
             fprintf(f, "  dessin 3D : %u images, %.2f ms par image (pire %.2f ms)\n", s->r3d_frames,
                     ms(s->r3d_ticks, s->r3d_frames), ms(s->r3d_max, 1));
+        if (s->r3d.gpu_frames) {
+            u32 n = s->r3d.gpu_frames;
+            fprintf(f, "    par la puce graphique : préparation %.2f ms (dont lots envoyés %.2f ms, polygones à trous "
+                       "%.2f ms), attente de la puce %.2f ms, relecture (contours, brouillard, conversion) %.2f ms ; "
+                       "%.0f lots et %.0f polygones à trous par image\n",
+                    ms(s->r3d.prep, n), ms(s->r3d.draw, n), ms(s->r3d.split, n), ms(s->r3d.gpu, n),
+                    ms(s->r3d.after, n), (double)s->r3d.batches / n, (double)s->r3d.splits / n);
+        }
         bool any = false;
         for (int c = 0; c < DIAG_COUNT; c++)
             if (s->counts[c] && !is_stat(c)) {
@@ -648,11 +775,19 @@ static void flush_all(void) {
     session_flush(hash_file);
 }
 
-/* FNV-1a over the words of main RAM: the same run gives the same values on every platform. */
-static u32 ram_hash(void) {
+/* FNV-1a over the words of main RAM: the same run gives the same values on every platform.
+ * Since 2026-12-20, a sixteenth of it at each of the 16 frames from a multiple of 600 on (the
+ * line keeps that multiple): read at once, the 4 MiB held a picture on the console's screens.
+ * Sessions recorded before (no "empreintes=morceaux" in session.txt) are replayed with
+ * DQIX_HASH_WHOLE, the whole RAM at the multiple of 600. */
+#define HASH_PIECES 16
+static bool hash_whole;
+static u32 hash_acc;
+
+static u32 ram_hash_part(u32 h, u32 piece, u32 pieces) {
     const u32 *p = (const u32 *)g_main_ram;
-    u32 h = 0x811C9DC5u;
-    for (u32 i = 0; i < MAIN_RAM_SIZE / 4; i++) h = (h ^ p[i]) * 0x01000193u;
+    u32 words = MAIN_RAM_SIZE / 4 / pieces;
+    for (u32 i = piece * words, e = i + words; i < e; i++) h = (h ^ p[i]) * 0x01000193u;
     return h;
 }
 
@@ -701,10 +836,19 @@ void diag_frame(void) {
         speed_second();
         memset(&sec, 0, sizeof sec);
     }
-    if (g_frame % REPORT_EVERY == 0) {
-        out(hash_file, "empreintes.txt", "%llu %08X\n", (unsigned long long)g_frame, ram_hash());
+    u32 phase = (u32)(g_frame % REPORT_EVERY);
+    if (hash_whole) {
+        if (phase == 0)
+            out(hash_file, "empreintes.txt", "%llu %08X\n", (unsigned long long)g_frame,
+                ram_hash_part(0x811C9DC5u, 0, 1));
+    } else if (phase < HASH_PIECES && g_frame >= REPORT_EVERY) {
+        hash_acc = ram_hash_part(phase ? hash_acc : 0x811C9DC5u, phase, HASH_PIECES);
+        if (phase == HASH_PIECES - 1)
+            out(hash_file, "empreintes.txt", "%llu %08X\n", (unsigned long long)(g_frame - phase), hash_acc);
+    }
+    if (phase == 0) {
         flush_all();
-        write_report(NULL);
+        report_soon();
     }
 }
 
@@ -713,16 +857,18 @@ void diag_frame(void) {
 
 static u32 in_buttons;
 static bool in_touch;
-static int in_x, in_y;
+static int in_x, in_y, in_stick = -1;
 
-void diag_input(u32 buttons, bool touching, int x, int y) {
+void diag_input(u32 buttons, bool touching, int x, int y, int stick) {
     if (!keys_file) return;
     if (!touching) x = y = 0;
-    if (buttons == in_buttons && touching == in_touch && x == in_x && y == in_y) return;
+    if (stick < 0) stick = -1;
+    if (buttons == in_buttons && touching == in_touch && x == in_x && y == in_y && stick == in_stick) return;
     in_buttons = buttons;
     in_touch = touching;
     in_x = x;
     in_y = y;
+    in_stick = stick;
     static const char *const names[] = {"A", "B", "SELECT", "START", "RIGHT", "LEFT", "UP", "DOWN", "R", "L", "X", "Y"};
     char line[160];
     int n = snprintf(line, sizeof line, "%llu:", (unsigned long long)g_frame);
@@ -732,7 +878,11 @@ void diag_input(u32 buttons, bool touching, int x, int y) {
             n += snprintf(line + n, sizeof line - (size_t)n, "%s%s", first ? "" : "+", names[b]);
             first = false;
         }
-    if (touching) n += snprintf(line + n, sizeof line - (size_t)n, "%sTOUCH@%d/%d", first ? "" : "+", x, y);
+    if (touching) {
+        n += snprintf(line + n, sizeof line - (size_t)n, "%sTOUCH@%d/%d", first ? "" : "+", x, y);
+        first = false;
+    }
+    if (stick >= 0) n += snprintf(line + n, sizeof line - (size_t)n, "%sSTICK@%d", first ? "" : "+", stick);
     out(keys_file, "touches.txt", "%s\n", line);
 }
 
@@ -771,7 +921,7 @@ int diag_capture(const char *why) {
     out(keys_file, "touches.txt", "# capture %d image %llu\n", capture_count, (unsigned long long)g_frame);
     flush_all();
     log_flush();
-    write_report(NULL);
+    report_soon();
     return capture_count;
 }
 
@@ -860,6 +1010,8 @@ const char *diag_open(const DiagStart *st) {
     fprintf(f, "horloge=%04d-%02d-%02d %02d:%02d:%02d\n", y, mo, d, h, mi, s);
     fprintf(f, "langue=%d\n", st->language);
     fprintf(f, "son=durees\n");   /* the sequences play out their length (an older session: at once) */
+    hash_whole = getenv("DQIX_HASH_WHOLE") != NULL;   /* (replay of an older session) */
+    if (!hash_whole) fprintf(f, "empreintes=morceaux\n");   /* RAM hashed in 16 pieces (ram_hash_part) */
     fprintf(f, "nom=");
     for (int i = 0; i < 10 && st->user_name && st->user_name[i]; i++) fprintf(f, "%04X", st->user_name[i]);
     fprintf(f, "\n");
@@ -878,10 +1030,12 @@ const char *diag_open(const DiagStart *st) {
     keys_file = open_in_dir("touches.txt", "w");
     hash_file = open_in_dir("empreintes.txt", "w");
     speed_file = open_in_dir("vitesse.csv", "w");
-    if (speed_file)
-        fprintf(speed_file, "image,scène,img/s,affichées/s,charge %%,ms travail,ms jeu,ms 2D,ms 3D,ms affichage,"
-                            "ms interpréteur,DS occupée %%,images en retard,images 3D,polygones par image 3D,"
-                            "images 3D dessinées,ms par dessin 3D,pire dessin 3D ms\n");
+    int head = speed_file ? fprintf(speed_file, "image,scène,img/s,affichées/s,charge %%,ms travail,ms jeu,ms 2D,ms 3D,ms affichage,"
+                                    "ms interpréteur,DS occupée %%,images en retard,images 3D,polygones par image 3D,"
+                                    "images 3D dessinées,ms par dessin 3D,pire dessin 3D ms\n") : 0;
+    session_track(keys_file, "touches.txt", 0);
+    session_track(hash_file, "empreintes.txt", 0);
+    session_track(speed_file, "vitesse.csv", head > 0 ? (size_t)head : 0);
     active = true;
     LOGI("diag", "session %s", dir);
 #ifdef __3DS__

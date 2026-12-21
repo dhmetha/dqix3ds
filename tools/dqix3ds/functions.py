@@ -25,6 +25,9 @@ class Function:
     thumb: bool
     size: int
     name: str
+    # An entry inside another function's code, reached only through computed jumps or calls
+    # (see analysis.py): it gets its own C function, the code around it stays whole.
+    inner: bool = False
 
     @property
     def end(self) -> int:

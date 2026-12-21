@@ -245,6 +245,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--target", choices=["3ds", "pc"], default="3ds", help="3ds (par défaut) ou pc (mise au point)")
     p.add_argument("--jobs", "-j", type=int, help="compilations en parallèle")
     p.add_argument("--no-rom", action="store_true", help="ne pas copier la ROM dans le dossier pour la carte SD")
+    p.add_argument("--debug", action="store_true",
+                   help="version de mise au point : rapports et journal sur la carte SD, captures, liaison Wi-Fi avec "
+                        "le PC et pilotage, profileur, images par seconde et charge à l'écran (sans : le jeu seul)")
     p.add_argument("--banner", choices=["jour", "soir", "nuit"], default="jour",
                    help="ciel de la bannière du menu HOME, tirée de l'écran titre (défaut : jour)")
     p.set_defaults(func=_cmd_build)
@@ -262,8 +265,8 @@ def main(argv: list[str] | None = None) -> int:
 
     p = sub.add_parser("console", help="pilote la console reliée en direct (touches, capture, relance, installation)")
     p.add_argument("action", choices=["touches", "capture", "relancer", "quitter", "installer", "etat"],
-                   help="touches \"A:5 _:30 DOWN+B:4 T128,96:3\" (touches:images) ; capture ; relancer ; quitter ; "
-                        "installer [.cia] (défaut : celui de la version qui tourne sur la console, puis relance) ; etat")
+                   help="touches \"A:5 _:30 DOWN+B:4 T128,96:3 S64:30\" (touches:images, Sd = stick) ; capture ; "
+                        "relancer ; quitter ; installer [.cia] (défaut : celui de la version qui tourne sur la console, puis relance) ; etat")
     p.add_argument("valeur", nargs="*", help="les touches, ou le .cia à installer")
     p.add_argument("--attendre", type=float, default=0, metavar="S",
                    help="suit le journal de la console pendant S secondes")

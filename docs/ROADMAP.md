@@ -177,7 +177,7 @@ of its time is spent in the interpreter (see the lead in phase 2).
         smaller, memory bit-identical on two replayed sessions;
       - the report gives the time per game thread, and on New 3DS a sampling profiler
         (`runtime/src/sampler_3ds.c`, third core) lists the game functions where the time
-        goes (CMake option `DQIX3DS_PROFILE_FUNCTIONS`), and what the third core is used
+        goes (debug build only: CMake option `DQIX3DS_DEBUG`), and what the third core is used
         for;
       - the ROM is read from the SD card in 64 KiB chunks kept in memory (`cart.c`): the game
         requests it in 512-byte blocks, and each read from the card cost a system call (548

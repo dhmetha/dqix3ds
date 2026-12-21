@@ -106,9 +106,20 @@ void coro_destroy(Coro *c) {
     free(c);
 }
 
+/* Every 10 seconds (boot.c): the game's thread must not read whole stacks for it (1 MiB for the
+ * game's, it showed as a jolt). The warning only needs the words around the 3/4 mark; how deep
+ * each stack went is measured only when the debug lines are written. */
 void coro_report(void) {
     for (const Coro *c = all; c; c = c->next_all) {
         u32 words = (u32)(c->size / 4), unused = 0;
+        if (g_log_level < LOG_DEBUG) {
+            u32 mark = words / 4;   /* below it, the deepest quarter of the stack */
+            bool touched = false;
+            for (u32 i = mark > 32 ? mark - 32 : GUARD_WORDS; i < mark + 32 && i < words; i++)
+                if (c->stack[i] != PAINT) touched = true;
+            if (touched) LOGW("pile", "pile presque pleine : plus de 3/4 de %u Kio utilisés", (unsigned)(c->size >> 10));
+            continue;
+        }
         for (u32 i = GUARD_WORDS; i < words && c->stack[i] == PAINT; i++) unused++;
         u32 used = (words - GUARD_WORDS - unused) * 4;
         LOGD("pile", "coroutine : %u Kio utilisés sur %u", used >> 10, (unsigned)(c->size >> 10));

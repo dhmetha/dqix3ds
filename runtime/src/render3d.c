@@ -864,15 +864,15 @@ static void fog_densities(const GxList *l, u8 density_of[0x8000 >> 5]) {
     }
 }
 
-/* A colour (rgb6()) fogged by `density` (1-128) towards fc. */
+/* A colour (rgb6()) fogged by `density` (1-128) towards fc: (c * (128 - density) + fc * density)
+ * >> 7 for each channel, two channels per multiplication (red and blue, then green and alpha:
+ * 6 bits each, so a product, below 8064, never reaches the other half of the word). */
 static inline u32 fogged(u32 c, u32 fc, u32 density, bool alpha_only) {
     u32 inv = 128 - density;
-    u32 a = ((c >> 24) * inv + (fc >> 24) * density) >> 7;
-    if (alpha_only) return (c & 0xFFFFFF) | a << 24;
-    u32 r = ((c & 0xFF) * inv + (fc & 0xFF) * density) >> 7;
-    u32 g = (((c >> 8) & 0xFF) * inv + ((fc >> 8) & 0xFF) * density) >> 7;
-    u32 b = (((c >> 16) & 0xFF) * inv + ((fc >> 16) & 0xFF) * density) >> 7;
-    return r | g << 8 | b << 16 | a << 24;
+    u32 hi = ((((c >> 8) & 0x00FF00FFu) * inv + ((fc >> 8) & 0x00FF00FFu) * density) << 1) & 0xFF00FF00u;
+    if (alpha_only) return (c & 0xFFFFFFu) | (hi & 0xFF000000u);
+    u32 lo = (((c & 0x00FF00FFu) * inv + (fc & 0x00FF00FFu) * density) >> 7) & 0x00FF00FFu;
+    return lo | hi;
 }
 
 /* Fog (DISP3DCNT bit 7): by depth, from the fog table, on the pixels whose polygon asks for it. */
@@ -894,6 +894,62 @@ static inline u16 color15(u32 c) {
                  (((c >> 16) & 0xFF) >> 1) << 10);
 }
 
+#define Z_OF(px) (low ? (px) >> 8 : (px) & 0xFFFFFFu)
+#define ST_OF(px) (low ? (px) & 0xFFu : (px) >> 24)
+#define ID_OF(px) (ST_OF(px) & 0x3F)   /* a neighbour's, for the outlines (the rear plane's: the clear ID) */
+
+/* The constants of a finish_rows() variant. */
+typedef struct {
+    u32 slow, clear_id, clear_z, fc;
+    bool alpha_only;
+    u32 colors[8];
+    const u8 *density_of;
+} FinishK;
+
+/* One pixel of finish_rows(). `border`: on the picture's edge (first or last row or column), where
+ * a missing neighbour stands for the rear plane; inside, the four neighbours are read at once and
+ * a pixel whose neighbours all have its polygon ID needs nothing more for the outlines. */
+static inline __attribute__((always_inline)) void finish_px(const FinishK *k, int x, const u32 *crow,
+                                                            const u32 *drow, const u32 *up, const u32 *down,
+                                                            u16 *oc, u8 *oa, const bool depth, const bool low,
+                                                            const bool do_edges, const bool do_fog,
+                                                            const bool border) {
+    u32 px = crow[x];
+    u32 d = depth ? drow[x] : 0, st = depth ? ST_OF(d) : 0;
+    if (!(st & k->slow)) {
+        u32 a5 = (px & 0xFF) >> 3;
+        oa[x] = (u8)a5;
+        oc[x] = (u16)((a5 ? 0x8000 : 0) | (px >> 27) | ((px >> 19) & 31) << 5 | ((px >> 11) & 31) << 10);
+        return;
+    }
+    u32 c = (px >> 26) | ((px >> 18) & 0x3F) << 8 | ((px >> 10) & 0x3F) << 16 | ((px & 0xFF) >> 3) << 24;
+    if (do_edges && (st & 0x80)) {
+        u32 id = st & 0x3F, z = Z_OF(d);
+        bool mark;
+        if (!border) {
+            u32 nl = drow[x - 1], nr = drow[x + 1], nu = up[x], nd = down[x];
+            if (!(((nl ^ d) | (nr ^ d) | (nu ^ d) | (nd ^ d)) & (low ? 0x3Fu : 0x3F000000u)))
+                mark = false;   /* same polygon all around */
+            else
+                mark = (ID_OF(nl) != id && z < Z_OF(nl)) || (ID_OF(nr) != id && z < Z_OF(nr)) ||
+                       (ID_OF(nu) != id && z < Z_OF(nu)) || (ID_OF(nd) != id && z < Z_OF(nd));
+        } else {
+            bool rear = k->clear_id != id && z < k->clear_z;   /* the rear plane, beyond the border */
+            mark = x == 0 ? rear : (ID_OF(drow[x - 1]) != id && z < Z_OF(drow[x - 1]));
+            if (!mark) mark = x == W - 1 ? rear : (ID_OF(drow[x + 1]) != id && z < Z_OF(drow[x + 1]));
+            if (!mark) mark = !up ? rear : (ID_OF(up[x]) != id && z < Z_OF(up[x]));
+            if (!mark) mark = !down ? rear : (ID_OF(down[x]) != id && z < Z_OF(down[x]));
+        }
+        if (mark) c = k->colors[id >> 3] | (c & 0xFF000000u);
+    }
+    if (do_fog && (st & 0x40)) {
+        u32 density = k->density_of[Z_OF(d) >> 14];
+        if (density) c = fogged(c, k->fc, density, k->alpha_only);
+    }
+    oa[x] = (u8)(c >> 24);
+    oc[x] = color15(c);
+}
+
 /* One variant of finish_gpu(): `low` (where the stencil sits in the depth word), with or without the
  * depth, outlines, fog; constants once inlined, so each variant has its own loop. A pixel that
  * neither outline nor fog touches goes straight from the GPU's word to the compositor's form. */
@@ -901,16 +957,16 @@ static inline __attribute__((always_inline)) void finish_rows(const GxList *l, c
                                                               const bool depth, const bool low,
                                                               const bool do_edges, const bool do_fog,
                                                               const u8 *density_of) {
-    const u32 clear_id = (l->clear_color >> 24) & 0x3F, clear_z = clear_depth24(l);
-    u32 colors[8];
-    for (int k = 0; k < 8; k++) colors[k] = rgb6(l->edge_color[k], 0);
-    const bool alpha_only = (l->disp3dcnt >> 6) & 1;
-    const u32 fc = rgb6(l->fog_color & 0x7FFF, (l->fog_color >> 16) & 31);
-    const u32 slow = (do_edges ? 0x80u : 0) | (do_fog ? 0x40u : 0);
-#define Z_OF(px) (low ? (px) >> 8 : (px) & 0xFFFFFFu)
-#define ST_OF(px) (low ? (px) & 0xFFu : (px) >> 24)
-#define ID_OF(px) (ST_OF(px) & 0x3F)   /* a neighbour's, for the outlines (the rear plane's: the clear ID) */
+    FinishK k;
+    k.clear_id = (l->clear_color >> 24) & 0x3F;
+    k.clear_z = clear_depth24(l);
+    for (int i = 0; i < 8; i++) k.colors[i] = rgb6(l->edge_color[i], 0);
+    k.alpha_only = (l->disp3dcnt >> 6) & 1;
+    k.fc = rgb6(l->fog_color & 0x7FFF, (l->fog_color >> 16) & 31);
+    k.slow = (do_edges ? 0x80u : 0) | (do_fog ? 0x40u : 0);
+    k.density_of = density_of;
 #define ROW(y) ((g->rows_flip ? H - 1 - (y) : (y)) * W)
+#define PX(x, border) finish_px(&k, (x), crow, drow, up, down, oc, oa, depth, low, do_edges, do_fog, (border))
     for (int y = 0; y < H; y++) {
         const u32 *crow = g->color + ROW(y);
         const u32 *drow = depth ? g->depth + ROW(y) : NULL;
@@ -918,43 +974,31 @@ static inline __attribute__((always_inline)) void finish_rows(const GxList *l, c
         const u32 *down = depth && y + 1 < H ? g->depth + ROW(y + 1) : NULL;
         u16 *oc = out->color + y * W;
         u8 *oa = out->alpha + y * W;
-        for (int x0 = 0; x0 < W; x0 += 8) {
-            /* the words come from memory the GPU wrote: asked for a few cache lines ahead */
-            __builtin_prefetch(crow + x0 + 32);
-            if (depth) __builtin_prefetch(drow + x0 + 32);
-            for (int x = x0; x < x0 + 8; x++) {
-                u32 px = crow[x];
-                u32 d = depth ? drow[x] : 0, st = depth ? ST_OF(d) : 0;
-                if (!(st & slow)) {
-                    u32 a5 = (px & 0xFF) >> 3;
-                    oa[x] = (u8)a5;
-                    oc[x] = (u16)((a5 ? 0x8000 : 0) | (px >> 27) | ((px >> 19) & 31) << 5 | ((px >> 11) & 31) << 10);
-                    continue;
-                }
-                u32 c = (px >> 26) | ((px >> 18) & 0x3F) << 8 | ((px >> 10) & 0x3F) << 16 | ((px & 0xFF) >> 3) << 24;
-                if (do_edges && (st & 0x80)) {
-                    u32 id = st & 0x3F, z = Z_OF(d);
-                    bool rear = clear_id != id && z < clear_z;   /* the rear plane, beyond the border */
-                    bool mark = x == 0 ? rear : (ID_OF(drow[x - 1]) != id && z < Z_OF(drow[x - 1]));
-                    if (!mark) mark = x == W - 1 ? rear : (ID_OF(drow[x + 1]) != id && z < Z_OF(drow[x + 1]));
-                    if (!mark) mark = !up ? rear : (ID_OF(up[x]) != id && z < Z_OF(up[x]));
-                    if (!mark) mark = !down ? rear : (ID_OF(down[x]) != id && z < Z_OF(down[x]));
-                    if (mark) c = colors[id >> 3] | (c & 0xFF000000u);
-                }
-                if (do_fog && (st & 0x40)) {
-                    u32 density = density_of[Z_OF(d) >> 14];
-                    if (density) c = fogged(c, fc, density, alpha_only);
-                }
-                oa[x] = (u8)(c >> 24);
-                oc[x] = color15(c);
+        if (!do_edges || y == 0 || y == H - 1) {   /* (without outlines, nothing reads a neighbour) */
+            for (int x0 = 0; x0 < W; x0 += 8) {
+                /* the words come from memory the GPU wrote: asked for a few cache lines ahead */
+                __builtin_prefetch(crow + x0 + 32);
+                if (depth) __builtin_prefetch(drow + x0 + 32);
+                for (int x = x0; x < x0 + 8; x++) PX(x, do_edges);
             }
+            continue;
         }
+        PX(0, true);
+        for (int x0 = 0; x0 < W; x0 += 8) {
+            __builtin_prefetch(crow + x0 + 32);
+            __builtin_prefetch(drow + x0 + 32);
+            __builtin_prefetch(down + x0 + 32);
+            int from = x0 ? x0 : 1, to = x0 + 8 < W ? x0 + 8 : W - 1;
+            for (int x = from; x < to; x++) PX(x, false);
+        }
+        PX(W - 1, true);
     }
+#undef PX
+#undef ROW
+}
 #undef Z_OF
 #undef ST_OF
 #undef ID_OF
-#undef ROW
-}
 
 /* A picture from the GPU to the compositor, with the outlines and the fog: what filling cbuf,
  * zbuf and abuf, then edges(), fog() and the conversion would give, in one pass over the GPU's
@@ -995,8 +1039,7 @@ u32 render3d_translucent_order(const GxList *l, const GxPolygon **order) {
 }
 
 /* Drawing time, for the reports: written by the thread that draws, read by the game's. */
-static volatile u64 stat_ticks, stat_max;
-static volatile u32 stat_frames;
+static R3dStats stat;   /* (under the lock) */
 static u64 frames_drawn, ticks_drawn, frames_gpu;
 volatile u8 g_core2_3d;
 
@@ -1040,7 +1083,7 @@ static void check_finish_gpu(const GxList *l, const Picture *want) {
                 u32 st = (a & 0x3F) | ((a & A_FOG) ? 0x40 : 0) | ((a & A_EDGE) ? 0x80 : 0), z = pre_depth[i] & 0xFFFFFF;
                 depth[o] = low ? z << 8 | st : st << 24 | z;
             }
-        GpuPicture g = {color, depth, flip, low};
+        GpuPicture g = {.color = color, .depth = depth, .rows_flip = flip, .stencil_low = low};
         finish_gpu(l, &g, &got);
         if (memcmp(got.color, want->color, sizeof got.color) || memcmp(got.alpha, want->alpha, sizeof got.alpha)) {
             if (bad_frames++ < 10) LOGW("3d", "finish_gpu (variante %d) diffère du rendu logiciel", variant);
@@ -1058,8 +1101,10 @@ static void render(const GxList *l, Picture *out) {
     bool gpu = false;
 #ifdef __3DS__
     GpuPicture g;
+    memset(&g, 0, sizeof g);
     gpu = pica3d_draw(l, (l->disp3dcnt & ((1 << 5) | (1 << 7))) != 0, &g);
     g_core2_3d = C2_3D_AFTER;
+    u64 t_after = host_ticks();
     if (gpu) {
         frames_gpu++;
         finish_gpu(l, &g, out);
@@ -1084,13 +1129,25 @@ static void render(const GxList *l, Picture *out) {
         check_finish_gpu(l, out);
 #endif
     }
-    u64 spent = host_ticks() - t0;
+    u64 t_end = host_ticks(), spent = t_end - t0;
     frames_drawn++;
     ticks_drawn += spent;
     LOCK();
-    stat_ticks += spent;
-    stat_frames++;
-    if (spent > stat_max) stat_max = spent;
+    stat.ticks += spent;
+    stat.frames++;
+    if (spent > stat.max) stat.max = spent;
+#ifdef __3DS__
+    if (gpu) {
+        stat.gpu_frames++;
+        stat.prep += g.prep_ticks;
+        stat.gpu += g.gpu_ticks;
+        stat.after += t_end - t_after;
+        stat.batches += g.batches;
+        stat.splits += g.splits;
+        stat.draw += g.draw_ticks;
+        stat.split += g.split_ticks;
+    }
+#endif
     UNLOCK();
 }
 
@@ -1202,7 +1259,7 @@ GxList *render3d_new_list(void) {
         }
     }
     UNLOCK();
-    if (!l && empty >= 0) {   /* only the game's thread makes lists: no one else fills this slot */
+    if (!l && empty >= 0) {   /* one thread makes lists (the game's, or the geometry's: gpu3d.c): no one else fills this slot */
         l = calloc(1, sizeof(GxList));
         if (!l) fatal("mémoire insuffisante pour la 3D");
         l->state = L_USED;
@@ -1325,8 +1382,9 @@ void render3d_vram_changing(int bank) {
     static const u32 bank_size[7] = {0x20000, 0x20000, 0x20000, 0x20000, 0x10000, 0x4000, 0x4000};
     if (bank < 0 || bank > 6) return;
     const u8 *lo = g_vram + bank_offset[bank], *hi = lo + bank_size[bank];
-    /* Only this thread makes lists (render3d_new_list): one the worker frees meanwhile is not
-     * reused before this returns, and copying into it is harmless. */
+    /* A list the worker frees meanwhile may be reused at once (render3d_new_list, on the
+     * geometry's thread in gpu3d.c): copying into it is harmless, as its slots are set again
+     * when it is handed over (gpu3d_frame, on this thread). */
     LOCK();
     GxList *a = queued, *b = drawing;
     UNLOCK();
@@ -1362,13 +1420,10 @@ const u16 *render3d_line(int line, const u8 **alpha) {
     return &pics[pic_shown].color[line * W];
 }
 
-void render3d_take_stats(u64 *ticks, u32 *frames, u64 *max) {
+void render3d_take_stats(R3dStats *s) {
     LOCK();
-    *ticks = stat_ticks;
-    *frames = stat_frames;
-    *max = stat_max;
-    stat_ticks = stat_max = 0;
-    stat_frames = 0;
+    *s = stat;
+    memset(&stat, 0, sizeof stat);
     UNLOCK();
 }
 

@@ -5,17 +5,25 @@
  * /3ds/dqix3ds-jpn/ for the others, so that each has its own ROM and save:
  *   dqix.nds     the user's own dump of the game, unless the application carries it (romfs)
  *   dqix.sav     the save, raw (the format of flashcarts and DS emulators)
+ * and, in the debug build only (DQIX_DEBUG, `python dqix3ds.py build --debug`):
  *   dqix_pilote.sav  the save while the PC drives the console (net_3ds.c), the player's
  *                own one left as it was
  *   diag/<date>_<time>/  one folder per launch: the log (journal.log), the report, the inputs
  *                to replay the session on PC, the captures (diag.c); the last 10 are kept.
  *                While the PC's Wi-Fi mode is open, it is copied there live (net_3ds.c)
  *
- * The game is shown on both screens, the speed above it.
- * It runs at the DS's pace, one frame per VBlank of the console; when the console runs late,
- * a frame in two at most is not drawn, so the game keeps its pace. The load shows how much of
- * each frame the console needs (over 100 %: too slow), the line below it where the time goes:
- * per frame, the 2D engines, the display on the screens, and how busy the DS's processor is. */
+ * The normal build is the game alone: its pictures on both screens, no file but the save, no
+ * network, nothing on the screens but the game (and the speed, when it is not x1), an error
+ * screen if the game stops. The debug build adds the developers' tools: the speed and the load
+ * above the picture, the log on the bottom screen, the captures, the reports, the live link
+ * with the PC and its remote control, the sampling profiler of the third core.
+ *
+ * The game runs at the DS's pace, one frame per VBlank of the console; when the console runs late,
+ * a frame in two at most is not drawn, so the game keeps its pace. ZR and ZL (the DS has
+ * neither: the game never sees them) make it run faster or slower again, by steps: x1, x1.5,
+ * x2, x3, x4, as far as the console keeps up. The load shows how much of each frame the console
+ * needs at that speed (over 100 %: too slow), the line below it where the time goes: per frame,
+ * the 2D engines, the display on the screens, and how busy the DS's processor is. */
 
 #include <3ds.h>
 #include <stdio.h>
@@ -27,6 +35,15 @@
 #include "dispatch.h"
 #include "platform.h"
 #include "sampler.h"
+
+#ifndef DQIX_DEBUG
+/* The normal build has no live link (net_3ds.c) and no sampler (sampler_3ds.c), and no session:
+ * what diag.c and log.c would hand them never comes. */
+void live_append(const char *name, const void *data, size_t size) { (void)name, (void)data, (void)size; }
+void live_file(const char *name) { (void)name; }
+void live_whole(const char *name, const void *data, size_t size) { (void)name, (void)data, (void)size; }
+void sampler_report(FILE *f) { (void)f; }
+#endif
 
 static char data_dir[64];       /* sdmc:/3ds/<sd_folder> */
 static char rom_path[96], save_path[96], pilot_save_path[96], diag_dir[96];
@@ -52,6 +69,28 @@ static u64 stat_start, stat_busy;
 static u32 stat_frames, stat_shown, stat_shown_3d;
 static u64 deadline;           /* when the current frame should end, VBlank of the console */
 #define FRAME_TICKS (TICKS_PER_SECOND / 59.8261)
+
+/* Speed (ZL, ZR): DS frames per VBlank of the console, counted in halves, so that x1.5 is three
+ * DS frames every two VBlanks. Between two VBlanks, the DS frames follow each other at once; only
+ * those the screens get are drawn. */
+static const u32 speed_halves[] = {2, 3, 4, 6, 8};
+static const char *const speed_names[] = {"x1", "x1,5", "x2", "x3", "x4"};
+#define SPEEDS (int)(sizeof speed_halves / sizeof speed_halves[0])
+static int speed;              /* index in speed_halves */
+static u32 speed_credit;       /* half frames run since the last VBlank, below speed_halves[speed] */
+static bool frame_waits = true;   /* the current DS frame ends at a VBlank of the console */
+
+/* Whether the DS frame `ahead` frames after the current one ends at a VBlank of the console. */
+static bool speed_waits(int ahead) {
+    u32 credit = speed_credit, halves = speed_halves[speed];
+    bool waits = false;
+    for (int i = 0; i < ahead; i++) {
+        credit += 2;
+        waits = credit >= halves;
+        if (waits) credit -= halves;
+    }
+    return waits;
+}
 
 static bool file_exists(const char *path) {
     FILE *f = fopen(path, "rb");
@@ -98,7 +137,9 @@ static int full_clears = 2;     /* screens to clear whole (both buffers), after 
 static char error_text[3][64];
 static bool error_red;          /* error_text[0] is an error (red) */
 static bool closing;            /* closed from the HOME menu: leave at once */
+#ifdef DQIX_DEBUG
 static bool pilot_save;         /* the PC drove the keys: the save goes to dqix_pilote.sav */
+#endif
 static char notice_text[64];    /* a short message under the top picture */
 static u64 notice_frame;        /* frame when it goes away */
 
@@ -113,6 +154,9 @@ static int log_head, log_count;
 #define GREEN 0x07E0
 
 void platform_log(int level, const char *cat, const char *msg) {
+#ifndef DQIX_DEBUG
+    if (level != LOG_ERROR) return;   /* (the error screen's) */
+#endif
     char text[512], line[600];
     to_ascii(msg, text, sizeof text);
     snprintf(line, sizeof line, "%s: %s", cat, text);
@@ -228,6 +272,8 @@ static void smooth_text(const Smooth *s, char *out, size_t size) {
 }
 
 long long platform_frame_slack_ns(void) {
+    /* faster than the DS, a frame that does not end at a VBlank goes on at once */
+    if (!frame_waits) return 0;
     /* the frame ends at deadline + FRAME_TICKS (platform_vblank); keep 1.5 ms for the screens */
     double end = (double)deadline + FRAME_TICKS - TICKS_PER_SECOND * 0.0015;
     double left = end - (double)svcGetSystemTick();
@@ -241,10 +287,11 @@ void platform_smoothness(char *out, size_t size) {
     snprintf(out, size, "%s ; images 3D nouvelles à l'écran : %s", a, b);
 }
 
+#ifdef DQIX_DEBUG
 /* A DS frame that took long (over 80 ms of the console's time) is logged with what took the
  * time during it; at most one a second. */
 static u64 jolt_last, jolt_prev[HT_COUNT], jolt_present, jolt_present_prev, jolt_logged;
-static u32 jolt_misses_prev;
+static u32 jolt_misses_prev, jolt_switches_prev, jolt_slow_prev;
 
 static void jolt_check(u64 now) {
     u64 frame = jolt_last ? now - jolt_last : 0;
@@ -258,6 +305,9 @@ static void jolt_check(u64 now) {
     jolt_present_prev = jolt_present;
     u32 misses = g_cart_misses - jolt_misses_prev;
     jolt_misses_prev = g_cart_misses;
+    u32 switches = g_thread_switches - jolt_switches_prev, slow = g_slow_accesses - jolt_slow_prev;
+    jolt_switches_prev = g_thread_switches;
+    jolt_slow_prev = g_slow_accesses;
     u32 seq = g_frame_seq;
     g_frame_seq = seq + 1;   /* the sampler's next samples go to the next frame */
     if (frame < (u64)(TICKS_PER_SECOND / 12.5) || frame > (u64)(2 * TICKS_PER_SECOND) || !video_on || show_log) return;
@@ -267,11 +317,13 @@ static void jolt_check(u64 now) {
     sampler_frame_top(seq, top, sizeof top);
     u64 known = d[HT_CART] + d[HT_WAIT_2D] + d[HT_INTERP] + present_d;
     LOGI("à-coup", "image %llu : %.0f ms (ROM lue sur la carte %.0f ms, %lu morceaux ; attente de la 2D %.0f ms ; "
-         "interpréteur %.0f ms ; affichage %.0f ms ; reste, le jeu et sa 3D : %.0f ms)%s%s",
+         "interpréteur %.0f ms ; affichage %.0f ms ; reste, le jeu et sa 3D : %.0f ms ; %lu changements de thread, "
+         "%lu accès aux registres)%s%s",
          (unsigned long long)g_frame, ticks_ms(frame), ticks_ms(d[HT_CART]), (unsigned long)misses,
          ticks_ms(d[HT_WAIT_2D]), ticks_ms(d[HT_INTERP]), ticks_ms(present_d), ticks_ms(frame > known ? frame - known : 0),
-         top[0] ? " ; échantillons : " : "", top);
+         (unsigned long)switches, (unsigned long)slow, top[0] ? " ; échantillons : " : "", top);
 }
+#endif
 
 static void present(void) {
     u16 w, h;
@@ -290,26 +342,36 @@ static void present(void) {
     bool ready = pictures_ready;   /* drawn by the 2D thread */
     pictures_ready = false;
     if (video_on && !ready) draw_picture(top_fb, TOP_X, g_screen[top]);
+    if (speed) draw_text(top_fb, 400 - 8 * (int)strlen(speed_names[speed]), 0, speed_names[speed], YELLOW);
+#ifdef DQIX_DEBUG
     draw_text(top_fb, 0, 0, title_line, GREY);
     draw_text(top_fb, 0, 8, status_text, WHITE);
     draw_text(top_fb, 0, 16, g_prof_summary, GREY);
+#endif
     for (int i = 0; i < 3; i++)
         if (error_text[i][0]) draw_text(top_fb, 0, 216 + 8 * i, error_text[i], i == 0 && error_red ? RED : WHITE);
     if (!error_text[0][0] && notice_text[0] && g_frame < notice_frame) draw_text(top_fb, 0, 224, notice_text, YELLOW);
+#ifdef DQIX_DEBUG
     if (!error_text[0][0]) {   /* the link with the PC (net_3ds.c) */
         int color;
         const char *net = net_status(&color);
         draw_text(top_fb, 0, 232, net, color == 1 ? GREEN : color == 2 ? RED : GREY);
     }
-    if (show_log || !video_on) {
+    const bool log_shown = show_log || !video_on;
+#else
+    const bool log_shown = show_log;   /* (the error screen) */
+#endif
+    if (log_shown) {
         for (int i = 0; i < log_count; i++) {
             int row = (log_head + i) % LOG_ROWS;
             draw_text(bot_fb, 0, 8 * i, log_rows[row], log_color[row]);
         }
-    } else {
+    } else if (video_on) {
         if (!ready) draw_picture(bot_fb, BOTTOM_X, g_screen[top ^ 1]);
+#ifdef DQIX_DEBUG
         draw_text(bot_fb, 4, 224, "Toucher hors de l'image : journal", GREY);
         draw_text(bot_fb, 4, 232, "A droite de l'image : capture", GREY);
+#endif
     }
     gfxFlushBuffers();
     gfxSwapBuffers();
@@ -335,11 +397,21 @@ static void refresh_screens(void) {
 }
 
 /* Last screen, after the quit buttons or an error: the reports can go to the PC over Wi-Fi
- * (reports_3ds.c) before leaving. */
+ * (net_3ds.c) before leaving. The normal build has it only after an error, with the error. */
 static void end_screen(bool error) {
     show_log = true;
     full_clears = 2;
     error_red = error;
+#ifndef DQIX_DEBUG
+    snprintf(error_text[0], sizeof error_text[0], "Erreur : le jeu s'est arrete.");
+    snprintf(error_text[1], sizeof error_text[1], "Detail sur l'ecran du bas.");
+    snprintf(error_text[2], sizeof error_text[2], "START : quitter");
+    while (aptMainLoop()) {
+        hidScanInput();
+        if (hidKeysDown() & KEY_START) break;
+        refresh_screens();
+    }
+#else
     snprintf(error_text[0], sizeof error_text[0], error ? "Erreur : le jeu s'est arrete." : "Partie terminee.");
     snprintf(error_text[1], sizeof error_text[1], error ? "Detail en bas, et dans %s/" : "", diag_dir + 5);
     snprintf(error_text[2], sizeof error_text[2], "A : envoyer les rapports au PC   START : quitter");
@@ -363,22 +435,32 @@ static void end_screen(bool error) {
         }
         refresh_screens();
     }
+#endif
 }
 
 void platform_exit(int code) {
     diag_close(code ? "arrêt sur erreur" : "fin normale");
+#ifdef DQIX_DEBUG
     if (!closing) end_screen(code != 0);
     else live_flush(60);   /* the end of the live copy, if the PC is there */
     net_exit();
+#else
+    if (!closing && code) end_screen(true);
+#endif
     romfsExit();
     gfxExit();
     exit(code);
 }
 
+/* The circle pad (about -156 to 156 on each axis) is at rest closer than this to its centre. */
+#define STICK_DEAD_ZONE 20
+
 void platform_vblank(void) {
     u64 now = svcGetSystemTick();
     stat_busy += now - run_start;
+#ifdef DQIX_DEBUG
     jolt_check(now);
+#endif
 
     if (!aptMainLoop()) {   /* closed from the HOME menu: no time for the end screen */
         closing = true;
@@ -387,16 +469,24 @@ void platform_vblank(void) {
     hidScanInput();
     u32 held = hidKeysHeld(), down = hidKeysDown();
     /* The 3DS buttons have the DS layout (A B Select Start Right Left Up Down R L X Y); the
-     * circle pad also works as the D-pad. */
+     * circle pad also works as the D-pad (menus), and steers the hero at its own angle in the
+     * field (stick.c). */
     u32 buttons = held & 0xFFF;
     if (held & KEY_CPAD_RIGHT) buttons |= KEY_DRIGHT;
     if (held & KEY_CPAD_LEFT) buttons |= KEY_DLEFT;
     if (held & KEY_CPAD_UP) buttons |= KEY_DUP;
     if (held & KEY_CPAD_DOWN) buttons |= KEY_DDOWN;
+    static int stick = -1;
+    circlePosition pad;
+    hidCircleRead(&pad);
+    bool pushed = pad.dx * pad.dx + pad.dy * pad.dy >= STICK_DEAD_ZONE * STICK_DEAD_ZONE ||
+                  (held & (KEY_CPAD_RIGHT | KEY_CPAD_LEFT | KEY_CPAD_UP | KEY_CPAD_DOWN));
+    stick = pushed ? stick_direction(pad.dx, -pad.dy, stick) : -1;
     touchPosition touch;
     hidTouchRead(&touch);
     int tx = touch.px - BOTTOM_X, ty = touch.py - PIC_Y;
     bool inside = tx >= 0 && tx < 256 && ty >= 0 && ty < 192;
+#ifdef DQIX_DEBUG
     if ((down & KEY_TOUCH) && !show_log && touch.px >= BOTTOM_X + 256) {
         /* right of the picture: a capture for the developers */
         int n = diag_capture("touche");
@@ -408,13 +498,16 @@ void platform_vblank(void) {
         show_log = !show_log;
         full_clears = 2;
     }
+#endif
     bool touching = (held & KEY_TOUCH) && inside && !show_log;
-    if (pilot_input(&buttons, &touching, &tx, &ty) && !pilot_save) {
+    int steer = stick;
+#ifdef DQIX_DEBUG
+    if (pilot_input(&buttons, &touching, &tx, &ty, &steer) && !pilot_save) {
         /* keys from the PC: the player's own save is left alone from now on */
         pilot_save = true;
         arm7_redirect_save(pilot_save_path);
     }
-    input_set(buttons, touching, tx, ty);
+    input_set(buttons, touching, tx, ty, steer);
     live_frame();
     switch (pilot_take_action()) {
     case PILOT_CAPTURE: {
@@ -434,6 +527,21 @@ void platform_vblank(void) {
         platform_exit(0);
         break;
     }
+#else
+    input_set(buttons, touching, tx, ty, steer);
+#endif
+    /* ZR faster, ZL slower (New 3DS, or the Circle Pad Pro): one step a press */
+    int want_speed = speed + ((down & KEY_ZR) ? 1 : 0) - ((down & KEY_ZL) ? 1 : 0);
+    if (want_speed < 0) want_speed = 0;
+    if (want_speed >= SPEEDS) want_speed = SPEEDS - 1;
+    if (want_speed != speed) {
+        speed = want_speed;
+        speed_credit = speed_halves[speed] - 2;   /* this frame ends at a VBlank (below) */
+        snprintf(notice_text, sizeof notice_text, "Vitesse %s  (ZR plus vite, ZL moins vite)", speed_names[speed]);
+        notice_frame = g_frame + 60 * speed_halves[speed];   /* two seconds */
+        LOGI("vitesse", "%s à partir de l'image %llu", speed_names[speed], (unsigned long long)g_frame);
+    }
+
     const u32 quit = KEY_L | KEY_R | KEY_START | KEY_SELECT;
     if ((held & quit) == quit) {
         /* wait for the buttons to be let go, so that START does not leave the end screen at once */
@@ -447,7 +555,8 @@ void platform_vblank(void) {
     if (++stat_frames == 60) {
         double elapsed = (double)(now - stat_start) / TICKS_PER_SECOND;
         double fps = elapsed > 0 ? stat_frames / elapsed : 0;
-        double load = 100.0 * (double)stat_busy / TICKS_PER_SECOND / (stat_frames / 59.8261);
+        /* (of the time a frame has at the chosen speed) */
+        double load = 100.0 * (double)stat_busy / TICKS_PER_SECOND / (stat_frames / 59.8261) * speed_halves[speed] / 2;
         double shown = elapsed > 0 ? stat_shown / elapsed : 0;
         /* the game's speed (100 % = the DS's 59.8 frames per second), then what reaches the
          * screens: pictures per second, new 3D pictures per second (the world), and the slowest
@@ -485,7 +594,9 @@ void platform_vblank(void) {
         u64 spent = svcGetSystemTick() - before;
         stat_busy += spent;   /* drawing the screens counts in the load */
         g_prof_ticks[PROF_PRESENT] += spent;
+#ifdef DQIX_DEBUG
         jolt_present += spent;
+#endif
         stat_shown++;
         if (gpu2d_shown_new_3d()) stat_shown_3d++;
     }
@@ -493,20 +604,30 @@ void platform_vblank(void) {
 
     /* On time, wait for the console's VBlank (the next frame starts in step with the screen).
      * Late, go on at once without drawing the next frame (never two in a row), to catch up, if
-     * drawing is what holds the game back (gpu2d_skip_helps); far behind, give up catching up. */
+     * drawing is what holds the game back (gpu2d_skip_helps); far behind, give up catching up.
+     * Faster than the DS, the frames that do not end at a VBlank go on at once. */
     now = svcGetSystemTick();
-    deadline += (u64)FRAME_TICKS;
-    if (now + (u64)(FRAME_TICKS / 32) < deadline) {   /* half a millisecond of margin */
-        PROF_PHASE(PH_WAIT_VBLANK);
-        gspWaitForVBlank();
-        PROF_END();
-        deadline = svcGetSystemTick();
-        diag_wait(deadline - now);
-        g_gpu2d_skip = false;
-    } else {
-        if (now > deadline + 4 * (u64)FRAME_TICKS) deadline = now;
-        g_gpu2d_skip = gpu2d_may_skip();
+    speed_credit += 2;
+    bool at_vblank = speed_credit >= speed_halves[speed];
+    if (at_vblank) speed_credit -= speed_halves[speed];
+    g_gpu2d_skip = false;
+    if (at_vblank) {
+        deadline += (u64)FRAME_TICKS;
+        if (now + (u64)(FRAME_TICKS / 32) < deadline) {   /* half a millisecond of margin */
+            PROF_PHASE(PH_WAIT_VBLANK);
+            gspWaitForVBlank();
+            PROF_END();
+            deadline = svcGetSystemTick();
+            diag_wait(deadline - now);
+        } else {
+            if (now > deadline + 4 * (u64)FRAME_TICKS) deadline = now;
+            g_gpu2d_skip = gpu2d_may_skip();
+        }
     }
+    frame_waits = speed_waits(1);
+    /* Faster than the DS, only the frames the screens get are drawn: the last one before a VBlank
+     * (with the 2D thread, the one before it: the thread draws it during that last frame). */
+    if (!speed_waits(gpu2d_async() ? 2 : 1)) g_gpu2d_skip = true;
     run_start = svcGetSystemTick();
 }
 
@@ -543,6 +664,7 @@ int main(void) {
     }
     opt.clock = (s64)time(NULL);   /* the console's clock, local time */
 
+#ifdef DQIX_DEBUG
     /* The session folder for the developers, with the log in it (diag.c). */
     DiagStart ds = {new3ds ? "New 3DS" : "3DS", data_dir, opt.save_path, opt.clock, opt.language, opt.user_name};
     const char *session = diag_open(&ds);
@@ -552,6 +674,7 @@ int main(void) {
     LOGI("console", "%s", new3ds ? "New 3DS (804 MHz)" : "3DS (268 MHz)");
     net_init();   /* listens for the PC, for the live copy of the session */
     if (new3ds) sampler_console_start();
+#endif
 
     run_start = stat_start = deadline = svcGetSystemTick();
     runtime_run(&opt);

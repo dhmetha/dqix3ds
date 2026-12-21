@@ -119,6 +119,15 @@ title screen (in the console's language for the European and American versions);
 `--banner soir` or `--banner nuit` uses the sunset or the night (the game chooses based on the
 console's clock) instead of the day.
 
+By default the application is the game alone: no file on the card but the save, no network,
+nothing on the screens but the game. `--debug` (the "Mode debug" box in the window, unticked by
+default) builds the version for testing and development instead: the frames per second and the
+load above the picture, the log on the bottom screen, the captures and the reports on the SD
+card, the live link with the PC and its remote control, the sampling profiler (see "Reporting a
+problem"). It is built in its own folder (`build/3ds-debug/`, `build/usa/3ds-debug/`...), so
+going from one to the other recompiles nothing; both install as the same application, with the
+same save.
+
 ### On the console
 
 You need a console with Luma3DS and FBI. The game is launched from the HOME Menu, like any other
@@ -140,11 +149,17 @@ same network. The file goes from your PC to your console and nowhere else: do no
 
 The save is written to `/3ds/dqix3ds/` (`dqix.sav`, in raw `.sav` format: you can put yours
 there). Language and player name are those of the console (the Japanese version is in Japanese
-whatever the language). L+R+START+SELECT quits.
+whatever the language). The circle pad works as the D-pad in the menus; in the field it steers
+the hero at any angle, the way a stylus drag on the bottom screen does (the D-pad keeps its eight
+directions). ZR speeds the game up and ZL slows it back down, one step per press: x1, x1.5, x2,
+x3, x4 (New 3DS, or a Circle Pad Pro; the speed shows at the top right while it is not x1). The
+game goes as fast as the console allows: a step the console cannot reach gives its top speed.
+L+R+START+SELECT quits.
 
 ### Reporting a problem
 
-Each launch creates a diagnostics folder, `/3ds/dqix3ds/diag/<date>_<time>/` (the last 10 are
+This needs the debug version (`--debug`, or the "Mode debug" box in the window). Each of its
+launches creates a diagnostics folder, `/3ds/dqix3ds/diag/<date>_<time>/` (the last 10 are
 kept). It contains:
 
 | File | Contents |
@@ -152,7 +167,7 @@ kept). It contains:
 | `rapport.txt` | what the game used and what is still missing (3D, sound, video...), scene by scene, with the speed of each scene; rewritten every 10 seconds |
 | `vitesse.csv` | the speed second by second (frames per second, load, time per part) |
 | `journal.log` | the runtime log |
-| `touches.txt`, `session.txt`, `sauvegarde_debut.sav` | everything needed to replay the session exactly on PC: buttons and stylus frame by frame, clock, console language and name, save at the start |
+| `touches.txt`, `session.txt`, `sauvegarde_debut.sav` | everything needed to replay the session exactly on PC: buttons, stylus and circle pad frame by frame, clock, console language and name, save at the start |
 | `capture_NN_<image>.png` / `.bin` | the captures: both screens, and the state of the video memory |
 
 When something looks wrong (broken image, slowness, freeze), **touch the bottom screen to the
@@ -175,11 +190,12 @@ network: accept for private networks.
 
 **Controlling the console from the PC** (to test a version without being in front of it): as
 long as the console is connected live, `python dqix3ds.py console touches "A:5 _:30 DOWN:4"`
-presses keys (key:frames; `_` none; `T128,96` touches the bottom screen), `console capture`
+presses keys (key:frames; `_` none; `T128,96` touches the bottom screen; `S64` pushes the circle
+pad in direction 64 of 256: 0 toward the camera, 64 right, 128 away, 192 left), `console capture`
 takes a capture, `console relancer` restarts the game, `console installer` installs the latest
-built version on it (`build/3ds/dqix3ds.cia`) then restarts it, `console etat` shows where
-things stand; `--attendre 30` follows the console's log. Each command is signed with a key
-created at the first 3DS build (`build/pilotage.key`, never committed) and built into the
+built version on it (the debug one: a normal version would end the link) then restarts it,
+`console etat` shows where things stand; `--attendre 30` follows the console's log. Each command is signed with a key
+created at the first 3DS debug build (`build/pilotage.key`, never committed) and built into the
 `.cia`: the console only obeys the PC that built its application. As soon as a key press comes
 from the PC, the game saves to `dqix_pilote.sav` and no longer to your `dqix.sav`, until the
 next launch.
@@ -230,7 +246,7 @@ Environment variables for testing:
 | Variable | Effect |
 |---|---|
 | `DQIX_MAX_FRAMES=600` | stops after this number of frames |
-| `DQIX_KEYS="900:START,905:,975:A+B,980:,990:TOUCH@128/96"` | presses buttons or the touch screen from these frames on (empty list: releases); `DQIX_KEYS=@touches.txt` reads them from a file |
+| `DQIX_KEYS="900:START,905:,975:A+B,980:,990:TOUCH@128/96"` | presses buttons or the touch screen from these frames on (empty list: releases); `STICK@64` pushes the circle pad in that direction (0-255, as `S64` above); `DQIX_KEYS=@touches.txt` reads them from a file |
 | `DQIX_RTC="2026-12-20 14:03:22"` | DS clock time at startup (afterwards, it follows the game's time) |
 | `DQIX_DIAG=0` | no session folder |
 | `DQIX_SHOTS=600,1200` | captures both screens at these frames (`shot_000600.png`) and writes the state of the 2D engines to the log |

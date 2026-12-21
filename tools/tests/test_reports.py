@@ -79,6 +79,21 @@ class ReportsTest(unittest.TestCase):
         self.rx.add_target("192.168.1.42")
         self.assertEqual(self.rx.targets, ["192.168.1.42"])
 
+    def test_follow_addresses(self):
+        from unittest import mock
+        self.rx.addresses = ["192.168.1.20"]
+        self.rx.targets = reports.broadcast_targets(self.rx.addresses) + ["192.168.1.42"]
+        with mock.patch("dqix3ds.netinstall.local_addresses", return_value=["192.168.1.30", "10.0.3.7"]):
+            socks = self.rx._follow_addresses([])
+        try:
+            self.assertEqual(self.rx.addresses, ["192.168.1.30", "10.0.3.7"])
+            self.assertEqual(self.rx.targets, ["255.255.255.255", "192.168.1.255", "10.0.3.255", "192.168.1.42"])
+        finally:
+            for s in socks:
+                s.close()
+        with mock.patch("dqix3ds.netinstall.local_addresses", return_value=["10.0.3.7", "192.168.1.30"]):
+            self.assertEqual(self.rx._follow_addresses([]), [])   # same addresses: nothing changes
+
     def test_broadcast_targets(self):
         self.assertEqual(reports.broadcast_targets(["192.168.1.20", "8.8.8.8", "10.0.3.7", "127.0.0.1"]),
                          ["255.255.255.255", "192.168.1.255", "10.0.3.255"])

@@ -93,6 +93,8 @@ bool io_irq_pending(void);       /* IME && (IE & IF) */
 bool io_irq_waiting(void);       /* IE & IF, whatever IME says: ends a halt */
 u32 io_reg16(u32 off);           /* stored value of a register (offset from 0x04000000) */
 const u16 *io_regs16(u32 off);   /* where the registers from that offset are stored */
+void io_math_save(u32 params[6], u16 *divcnt_mode, u16 *sqrtcnt_mode);   /* divider, square root */
+void io_math_restore(const u32 params[6], u16 divcnt, u16 sqrtcnt);
 
 /* ---- gpu2d.c ---- */
 /* Pictures of the two 2D engines (A, B), 256x192, DS colours (15 bits, red in the low bits). */
@@ -120,6 +122,7 @@ void gpu2d_describe(void);               /* state of both engines, in the log */
  * them (nothing is drawn yet); the counts go to the session report. */
 void gpu3d_init(void);
 void gpu3d_fifo_write(u32 word);         /* GXFIFO (0x04000400): packed commands and their parameters */
+void gpu3d_fifo_write_words(const u32 *words, u32 n);   /* n of them in a row */
 void gpu3d_port_write(u32 off, u32 word); /* a command port (0x04000440-0x040005FF) */
 void gpu3d_vblank(void);                 /* once per frame, at VBlank: takes the swapped frame */
 void gpu3d_frame(void);                  /* at line 215: hands it to the renderer */
@@ -200,7 +203,7 @@ typedef struct {
 } DiagStart;
 /* Opens the session; returns its folder (for the log), or NULL if it could not. */
 const char *diag_open(const DiagStart *start);
-void diag_input(u32 buttons, bool touching, int x, int y);   /* from input_set */
+void diag_input(u32 buttons, bool touching, int x, int y, int stick);   /* from input_set */
 void diag_frame(void);              /* at each VBlank, before the platform's own work */
 void diag_prof_reset(void);         /* the profile counters were cleared (profile_report) */
 void diag_wait(u64 ticks);          /* host time the platform spent waiting (not working) */
@@ -222,6 +225,11 @@ void session_write(FILE *f, const void *data, size_t size);
 void session_flush(FILE *f);   /* soon on the console, at once on PC */
 void session_sync(void);       /* everything waiting, now */
 void session_forget(FILE *f);  /* before fclose(f) */
+/* The files the session appends to, with the size the game's thread wrote (in memory or on the
+ * card): the live copy takes their sizes from here, without touching the card. */
+void session_track(FILE *f, const char *name, size_t already);
+int session_tracked(int i, const char **name, size_t *size);   /* 0 past the last one */
+bool session_is_tracked(const char *name);
 bool diag_is_session_name(const char *name);   /* the name of a session folder */
 
 /* Local time <-> seconds since 1970 (no time zone: the DS clock has none). */
@@ -237,6 +245,7 @@ u64 time_now(void);
 void time_advance_to(u64 when);
 extern u32 g_irq_count;          /* interrupts taken (cpu.c) */
 extern u32 g_thread_switches;    /* switches between the game's threads (threads.c) */
+extern u32 g_slow_accesses;      /* reads and writes of the game outside its memory: registers (mem.c) */
 void time_halt(void);            /* wait for an interrupt (BIOS Halt, CP15 wait) */
 extern u64 g_frame;
 
@@ -251,12 +260,13 @@ enum { PROF_GPU2D, PROF_GPU3D, PROF_INTERP, PROF_PRESENT, PROF_COUNT };
 
 /* Phases of the runtime for the sampling profiler (g_prof_fn holds the number instead of a
  * function while in them; sampler_3ds.c names them). */
-enum { PH_GPU3D = 1, PH_GPU2D, PH_WAIT_2D, PH_VBLANK, PH_WAIT_VBLANK, PH_INTERP, PH_EVENTS, PH_COUNT };
+enum { PH_GPU3D = 1, PH_GPU2D, PH_WAIT_2D, PH_VBLANK, PH_WAIT_VBLANK, PH_INTERP, PH_EVENTS, PH_WAIT_GEO, PH_COUNT };
 /* What the two threads of the New 3DS's third core are doing, for the sampler (sampler_3ds.c):
  * the 3D's (render3d.c, pica3d.c) goes first, the 2D's (gpu2d.c) runs when it waits. */
 enum { C2_IDLE, C2_2D_LINES, C2_2D_PICTURES, C2_3D_POLYGONS, C2_3D_GPU, C2_3D_AFTER,
-       C2_2D_OBJS, C2_2D_BGS, C2_2D_COMPOSE, C2_2D_PAINT, C2_2D_FINAL, C2_COUNT };
+       C2_2D_OBJS, C2_2D_BGS, C2_2D_COMPOSE, C2_2D_PAINT, C2_2D_FINAL, C2_3D_GEOMETRY, C2_COUNT };
 extern volatile u8 g_core2_2d, g_core2_3d;
+extern volatile u8 g_core2_geo;   /* the 3D geometry's thread is running commands (gpu3d.c) */
 #define PROF_PHASE(id) void (*const prof_saved_)(void) = g_prof_fn; g_prof_fn = (void (*)(void))(uintptr_t)(id)
 #define PROF_END() (g_prof_fn = prof_saved_)
 extern u64 g_prof_ticks[PROF_COUNT];

@@ -16,10 +16,27 @@
  * draws it while the next frame is built, as the console does. */
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+
+#ifdef __3DS__
+#include <3ds.h>
+#elif defined(_WIN32)
+#include <windows.h>
+#endif
 
 #include "gx.h"
 #include "runtime.h"
+
+/* The engine runs on the game's thread, or on a thread of the third core (New 3DS, see "The
+ * engine on another thread" below): there, its counters for the report wait for the game's
+ * thread (gx_sync), which alone touches the report's. */
+static bool async;
+static u32 worker_hits[DIAG_COUNT];
+static inline void gx_hit(int id) {
+    if (async) worker_hits[id]++;
+    else diag_hit(id);
+}
 
 /* Parameters of each command (0 for the numbers that are not commands). */
 static const u8 param_count[256] = {
@@ -38,11 +55,76 @@ static u64 cmd_counts[256];
 
 typedef s32 Mtx[16];
 
-static Mtx proj, pos, vec, tex, clip;
-static Mtx proj_stack, tex_stack, pos_stack[32], vec_stack[32];
-static u32 proj_sp, tex_sp, pos_sp;     /* pos_sp: 0-31, bit 5 = out of range */
-static bool stack_error, clip_dirty = true;
-static u32 mtx_mode;
+/* The matrix mode, the stack pointers and the error flag: what GXSTAT shows of the matrices. */
+typedef struct {
+    u32 mode;
+    u32 proj_sp, tex_sp, pos_sp;   /* pos_sp: 0-31, bit 5 = out of range */
+    bool error;
+} StackState;
+
+/* The matrices and their stacks, and the test results. The engine has its own (E); with the
+ * engine on another thread, the game's thread keeps a copy (G) by running the matrix commands
+ * and the tests too: the game reads the clip and vector matrices and the test results some 25
+ * times a frame, and it gets them at once. */
+typedef struct {
+    Mtx proj, pos, vec, tex, clip;
+    Mtx proj_stack, tex_stack, pos_stack[32], vec_stack[32];
+    bool clip_dirty;
+    StackState st;
+    s32 pos_result[4];
+    s16 vec_result[3];
+    bool box_result;
+} Matrices;
+static Matrices E, G;
+
+/* What MTX_MODE, PUSH, POP, STORE and RESTORE do to that state. Returns the entry of the
+ * position and vector stacks they use (PUSH: the one written, POP: the one read back,
+ * STORE/RESTORE: theirs), -1 for the projection and texture stacks. */
+static int stack_step(StackState *s, u32 cmd, const u32 *p) {
+    switch (cmd) {
+    case 0x10:
+        s->mode = p[0] & 3;
+        return -1;
+    case 0x11:   /* MTX_PUSH */
+        if (s->mode == 0) {
+            if (s->proj_sp) s->error = true;
+            s->proj_sp = 1;
+            return -1;
+        }
+        if (s->mode == 3) {
+            if (s->tex_sp) s->error = true;
+            s->tex_sp = 1;
+            return -1;
+        } else {
+            if (s->pos_sp >= 31) s->error = true;
+            int slot = (int)(s->pos_sp & 31);
+            s->pos_sp = (s->pos_sp + 1) & 63;
+            return slot;
+        }
+    case 0x12:   /* MTX_POP */
+        if (s->mode == 0) {
+            if (!s->proj_sp) s->error = true;
+            s->proj_sp = 0;
+            return -1;
+        }
+        if (s->mode == 3) {
+            if (!s->tex_sp) s->error = true;
+            s->tex_sp = 0;
+            return -1;
+        } else {
+            s32 n = (s32)(p[0] << 26) >> 26;
+            s->pos_sp = (u32)((s32)s->pos_sp - n) & 63;
+            if (s->pos_sp >= 31) s->error = true;
+            return (int)(s->pos_sp & 31);
+        }
+    case 0x13:   /* MTX_STORE */
+    case 0x14:   /* MTX_RESTORE */
+        if (s->mode == 0 || s->mode == 3) return -1;
+        if ((p[0] & 31) == 31) s->error = true;
+        return (int)(p[0] & 31);
+    }
+    return -1;
+}
 
 static const Mtx identity = {4096, 0, 0, 0, 0, 4096, 0, 0, 0, 0, 4096, 0, 0, 0, 0, 4096};
 
@@ -58,16 +140,21 @@ static void mtx_mult(s32 *m, const s32 *n) {
     memcpy(m, r, sizeof r);
 }
 
-static void update_clip(void) {   /* clip = pos x proj */
+static void update_clip(Matrices *m) {   /* clip = pos x proj */
     Mtx r;
     for (int i = 0; i < 4; i++)
         for (int j = 0; j < 4; j++) {
-            s64 sum = (s64)pos[i * 4] * proj[j] + (s64)pos[i * 4 + 1] * proj[4 + j] + (s64)pos[i * 4 + 2] * proj[8 + j] +
-                      (s64)pos[i * 4 + 3] * proj[12 + j];
+            s64 sum = (s64)m->pos[i * 4] * m->proj[j] + (s64)m->pos[i * 4 + 1] * m->proj[4 + j] +
+                      (s64)m->pos[i * 4 + 2] * m->proj[8 + j] + (s64)m->pos[i * 4 + 3] * m->proj[12 + j];
             r[i * 4 + j] = (s32)(sum >> 12);
         }
-    memcpy(clip, r, sizeof r);
-    clip_dirty = false;
+    memcpy(m->clip, r, sizeof r);
+    m->clip_dirty = false;
+}
+
+static inline const s32 *clip_of(Matrices *m) {
+    if (m->clip_dirty) update_clip(m);
+    return m->clip;
 }
 
 /* The parameters of MTX_LOAD/MULT 4x3 and 3x3 as a 4x4 matrix. */
@@ -77,21 +164,21 @@ static void expand(Mtx out, const u32 *p, int rows, int cols) {
         for (int c = 0; c < cols; c++) out[r * 4 + c] = (s32)p[r * cols + c];
 }
 
-static void mtx_load(const Mtx m) {
-    switch (mtx_mode) {
-    case 0: memcpy(proj, m, sizeof(Mtx)); clip_dirty = true; break;
-    case 1: memcpy(pos, m, sizeof(Mtx)); clip_dirty = true; break;
-    case 2: memcpy(pos, m, sizeof(Mtx)); memcpy(vec, m, sizeof(Mtx)); clip_dirty = true; break;
-    default: memcpy(tex, m, sizeof(Mtx)); break;
+static void mtx_load(Matrices *m, const Mtx n) {
+    switch (m->st.mode) {
+    case 0: memcpy(m->proj, n, sizeof(Mtx)); m->clip_dirty = true; break;
+    case 1: memcpy(m->pos, n, sizeof(Mtx)); m->clip_dirty = true; break;
+    case 2: memcpy(m->pos, n, sizeof(Mtx)); memcpy(m->vec, n, sizeof(Mtx)); m->clip_dirty = true; break;
+    default: memcpy(m->tex, n, sizeof(Mtx)); break;
     }
 }
 
-static void mtx_apply(const Mtx n) {
-    switch (mtx_mode) {
-    case 0: mtx_mult(proj, n); clip_dirty = true; break;
-    case 1: mtx_mult(pos, n); clip_dirty = true; break;
-    case 2: mtx_mult(pos, n); mtx_mult(vec, n); clip_dirty = true; break;
-    default: mtx_mult(tex, n); break;
+static void mtx_apply(Matrices *m, const Mtx n) {
+    switch (m->st.mode) {
+    case 0: mtx_mult(m->proj, n); m->clip_dirty = true; break;
+    case 1: mtx_mult(m->pos, n); m->clip_dirty = true; break;
+    case 2: mtx_mult(m->pos, n); mtx_mult(m->vec, n); m->clip_dirty = true; break;
+    default: mtx_mult(m->tex, n); break;
     }
 }
 
@@ -103,6 +190,57 @@ static void mtx_scale(s32 *m, const u32 *p) {
 static void mtx_trans(s32 *m, const u32 *p) {
     for (int c = 0; c < 4; c++)
         m[12 + c] += (s32)(((s64)(s32)p[0] * m[c] + (s64)(s32)p[1] * m[4 + c] + (s64)(s32)p[2] * m[8 + c]) >> 12);
+}
+
+/* The matrix commands (0x10-0x1C). */
+static void matrix_cmd(Matrices *m, u32 cmd, const u32 *p) {
+    u32 mode = m->st.mode;
+    int slot = stack_step(&m->st, cmd, p);
+    Mtx n;
+    switch (cmd) {
+    case 0x11:   /* MTX_PUSH */
+    case 0x13:   /* MTX_STORE */
+        if (mode == 0) memcpy(m->proj_stack, m->proj, sizeof(Mtx));
+        else if (mode == 3) memcpy(m->tex_stack, m->tex, sizeof(Mtx));
+        else {
+            memcpy(m->pos_stack[slot], m->pos, sizeof(Mtx));
+            memcpy(m->vec_stack[slot], m->vec, sizeof(Mtx));
+        }
+        break;
+    case 0x12:   /* MTX_POP */
+    case 0x14:   /* MTX_RESTORE */
+        if (mode == 0) {
+            memcpy(m->proj, m->proj_stack, sizeof(Mtx));
+            m->clip_dirty = true;
+        } else if (mode == 3) {
+            memcpy(m->tex, m->tex_stack, sizeof(Mtx));
+        } else {
+            memcpy(m->pos, m->pos_stack[slot], sizeof(Mtx));
+            memcpy(m->vec, m->vec_stack[slot], sizeof(Mtx));
+            m->clip_dirty = true;
+        }
+        break;
+    case 0x15: mtx_load(m, identity); break;
+    case 0x16: expand(n, p, 4, 4); mtx_load(m, n); break;
+    case 0x17: expand(n, p, 4, 3); mtx_load(m, n); break;
+    case 0x18: expand(n, p, 4, 4); mtx_apply(m, n); break;
+    case 0x19: expand(n, p, 4, 3); mtx_apply(m, n); break;
+    case 0x1A: expand(n, p, 3, 3); mtx_apply(m, n); break;
+    case 0x1B:   /* MTX_SCALE: the vector matrix is not scaled */
+        if (mode == 0) { mtx_scale(m->proj, p); m->clip_dirty = true; }
+        else if (mode == 3) mtx_scale(m->tex, p);
+        else { mtx_scale(m->pos, p); m->clip_dirty = true; }
+        break;
+    case 0x1C:   /* MTX_TRANS */
+        if (mode == 0) { mtx_trans(m->proj, p); m->clip_dirty = true; }
+        else if (mode == 3) mtx_trans(m->tex, p);
+        else {
+            mtx_trans(m->pos, p);
+            if (mode == 2) mtx_trans(m->vec, p);
+            m->clip_dirty = true;
+        }
+        break;
+    }
 }
 
 /* ---------------------------------------------------------------------------------------------
@@ -123,9 +261,6 @@ static s32 light_dir[4][3];          /* transformed by the vector matrix, 20.12 
 static u16 light_color[4];
 static u8 shininess[128];
 
-static s32 pos_result[4];
-static s16 vec_result[3];
-static bool box_result;
 
 static u32 frame_polygons, frame_vertices;   /* sent by the game, for the report */
 
@@ -148,11 +283,11 @@ static void normal_cmd(u32 p) {
     s32 n[3] = {sext10(p) << 3, sext10(p >> 10) << 3, sext10(p >> 20) << 3};   /* 1.0 = 4096 */
     if ((tex_param >> 30) == 2) {
         s64 nx = (s64)(sext10(p) << 6), ny = (s64)(sext10(p >> 10) << 6), nz = (s64)(sext10(p >> 20) << 6);
-        cur_s = raw_s + (s32)((nx * tex[0] + ny * tex[4] + nz * tex[8]) >> 21);
-        cur_t = raw_t + (s32)((nx * tex[1] + ny * tex[5] + nz * tex[9]) >> 21);
+        cur_s = raw_s + (s32)((nx * E.tex[0] + ny * E.tex[4] + nz * E.tex[8]) >> 21);
+        cur_t = raw_t + (s32)((nx * E.tex[1] + ny * E.tex[5] + nz * E.tex[9]) >> 21);
     }
     s32 nt[3];
-    transform3(nt, n, vec);
+    transform3(nt, n, E.vec);
     u32 dif = dif_amb & 0x7FFF, amb = (dif_amb >> 16) & 0x7FFF;
     u32 spe = spe_emi & 0x7FFF, emi = (spe_emi >> 16) & 0x7FFF;
     bool table = spe_emi & 0x8000;
@@ -261,12 +396,12 @@ static int screen_row(const GxVertex *v) {
 
 static void polygon(const GxVertex *const *vs, int n) {
     frame_polygons++;
-    diag_hit(DIAG_3D_POLY);
+    gx_hit(DIAG_3D_POLY);
     if (list_full) {
-        diag_hit(DIAG_3D_LIST_FULL);
+        gx_hit(DIAG_3D_LIST_FULL);
         return;
     }
-    if (!(attr_cur & (31u << 16))) diag_hit(DIAG_3D_WIREFRAME);
+    if (!(attr_cur & (31u << 16))) gx_hit(DIAG_3D_WIREFRAME);
 
     /* Facing, from the sign of the polygon's area as seen on screen (x, y over w). */
     double det = 0;
@@ -333,15 +468,15 @@ static void vertex(s32 x, s32 y, s32 z) {
     vtx_last[1] = y;
     vtx_last[2] = z;
     frame_vertices++;
-    if (clip_dirty) update_clip();
+    const s32 *clip = clip_of(&E);
     GxVertex v;
     v.x = (s32)(((s64)x * clip[0] + (s64)y * clip[4] + (s64)z * clip[8]) >> 12) + clip[12];
     v.y = (s32)(((s64)x * clip[1] + (s64)y * clip[5] + (s64)z * clip[9]) >> 12) + clip[13];
     v.z = (s32)(((s64)x * clip[2] + (s64)y * clip[6] + (s64)z * clip[10]) >> 12) + clip[14];
     v.w = (s32)(((s64)x * clip[3] + (s64)y * clip[7] + (s64)z * clip[11]) >> 12) + clip[15];
     if ((tex_param >> 30) == 3) {
-        cur_s = raw_s + (s32)(((s64)x * tex[0] + (s64)y * tex[4] + (s64)z * tex[8]) >> 24);
-        cur_t = raw_t + (s32)(((s64)x * tex[1] + (s64)y * tex[5] + (s64)z * tex[9]) >> 24);
+        cur_s = raw_s + (s32)(((s64)x * E.tex[0] + (s64)y * E.tex[4] + (s64)z * E.tex[8]) >> 24);
+        cur_t = raw_t + (s32)(((s64)x * E.tex[1] + (s64)y * E.tex[5] + (s64)z * E.tex[9]) >> 24);
     }
     v.s = cur_s;
     v.t = cur_t;
@@ -394,10 +529,10 @@ static void vertex(s32 x, s32 y, s32 z) {
 /* ---------------------------------------------------------------------------------------------
  * Tests */
 
-static void box_test(const u32 *p) {
+static void box_test(Matrices *m, const u32 *p) {
     s32 x = (s16)p[0], y = (s16)(p[0] >> 16), z = (s16)p[1];
     s32 w = (s16)(p[1] >> 16), h = (s16)p[2], d = (s16)(p[2] >> 16);
-    if (clip_dirty) update_clip();
+    const s32 *clip = clip_of(m);
     int code_and = 0x3F;
     for (int i = 0; i < 8; i++) {
         s32 cx = x + ((i & 1) ? w : 0), cy = y + ((i & 2) ? h : 0), cz = z + ((i & 4) ? d : 0);
@@ -409,118 +544,45 @@ static void box_test(const u32 *p) {
         code_and &= outcode(&v);
     }
     /* outside if all the corners are beyond the same plane; otherwise (conservatively) inside */
-    box_result = code_and == 0;
+    m->box_result = code_and == 0;
 }
 
-static void pos_test(const u32 *p) {
+static void pos_test(Matrices *m, const u32 *p) {
     s32 x = (s16)p[0], y = (s16)(p[0] >> 16), z = (s16)p[1];
-    vtx_last[0] = x;
-    vtx_last[1] = y;
-    vtx_last[2] = z;
-    if (clip_dirty) update_clip();
+    const s32 *clip = clip_of(m);
     for (int c = 0; c < 4; c++)
-        pos_result[c] = (s32)(((s64)x * clip[c] + (s64)y * clip[4 + c] + (s64)z * clip[8 + c]) >> 12) + clip[12 + c];
+        m->pos_result[c] = (s32)(((s64)x * clip[c] + (s64)y * clip[4 + c] + (s64)z * clip[8 + c]) >> 12) + clip[12 + c];
 }
 
-static void vec_test(u32 p) {
+static void vec_test(Matrices *m, u32 p) {
     s32 n[3] = {sext10(p) << 3, sext10(p >> 10) << 3, sext10(p >> 20) << 3}, r[3];
-    transform3(r, n, vec);
+    transform3(r, n, m->vec);
     for (int c = 0; c < 3; c++) {
         /* 1 sign bit, 3 integer bits, 12 fraction bits; the sign fills the integer bits */
         s32 v = r[c];
-        vec_result[c] = (s16)((v & 0x0FFF) | (v < 0 ? 0xF000 : 0));
+        m->vec_result[c] = (s16)((v & 0x0FFF) | (v < 0 ? 0xF000 : 0));
     }
+}
+
+/* What the game's thread runs of the commands with the engine elsewhere: all it can read back. */
+static void matrix_or_test(Matrices *m, u32 cmd, const u32 *p) {
+    if (cmd < 0x70) matrix_cmd(m, cmd, p);
+    else if (cmd == 0x70) box_test(m, p);
+    else if (cmd == 0x71) pos_test(m, p);
+    else vec_test(m, p[0]);
 }
 
 /* ---------------------------------------------------------------------------------------------
  * Commands */
 
+static u32 swaps_waiting, swap_polys[4], swap_verts[4];   /* SWAP_BUFFERS on the worker, for the report */
+
 static void execute(u32 cmd, const u32 *p) {
     cmd_counts[cmd]++;
-    Mtx m;
     switch (cmd) {
-    case 0x10: mtx_mode = p[0] & 3; break;
-    case 0x11:   /* MTX_PUSH */
-        if (mtx_mode == 0) {
-            if (proj_sp) stack_error = true;
-            memcpy(proj_stack, proj, sizeof(Mtx));
-            proj_sp = 1;
-        } else if (mtx_mode == 3) {
-            if (tex_sp) stack_error = true;
-            memcpy(tex_stack, tex, sizeof(Mtx));
-            tex_sp = 1;
-        } else {
-            if (pos_sp >= 31) stack_error = true;
-            memcpy(pos_stack[pos_sp & 31], pos, sizeof(Mtx));
-            memcpy(vec_stack[pos_sp & 31], vec, sizeof(Mtx));
-            pos_sp = (pos_sp + 1) & 63;
-        }
-        break;
-    case 0x12: {   /* MTX_POP */
-        if (mtx_mode == 0) {
-            if (!proj_sp) stack_error = true;
-            proj_sp = 0;
-            memcpy(proj, proj_stack, sizeof(Mtx));
-            clip_dirty = true;
-        } else if (mtx_mode == 3) {
-            if (!tex_sp) stack_error = true;
-            tex_sp = 0;
-            memcpy(tex, tex_stack, sizeof(Mtx));
-        } else {
-            s32 n = (s32)(p[0] << 26) >> 26;
-            pos_sp = (u32)((s32)pos_sp - n) & 63;
-            if (pos_sp >= 31) stack_error = true;
-            memcpy(pos, pos_stack[pos_sp & 31], sizeof(Mtx));
-            memcpy(vec, vec_stack[pos_sp & 31], sizeof(Mtx));
-            clip_dirty = true;
-        }
-        break;
-    }
-    case 0x13: {   /* MTX_STORE */
-        if (mtx_mode == 0) memcpy(proj_stack, proj, sizeof(Mtx));
-        else if (mtx_mode == 3) memcpy(tex_stack, tex, sizeof(Mtx));
-        else {
-            u32 i = p[0] & 31;
-            if (i == 31) stack_error = true;
-            memcpy(pos_stack[i], pos, sizeof(Mtx));
-            memcpy(vec_stack[i], vec, sizeof(Mtx));
-        }
-        break;
-    }
-    case 0x14: {   /* MTX_RESTORE */
-        if (mtx_mode == 0) {
-            memcpy(proj, proj_stack, sizeof(Mtx));
-            clip_dirty = true;
-        } else if (mtx_mode == 3) {
-            memcpy(tex, tex_stack, sizeof(Mtx));
-        } else {
-            u32 i = p[0] & 31;
-            if (i == 31) stack_error = true;
-            memcpy(pos, pos_stack[i], sizeof(Mtx));
-            memcpy(vec, vec_stack[i], sizeof(Mtx));
-            clip_dirty = true;
-        }
-        break;
-    }
-    case 0x15: mtx_load(identity); break;
-    case 0x16: expand(m, p, 4, 4); mtx_load(m); break;
-    case 0x17: expand(m, p, 4, 3); mtx_load(m); break;
-    case 0x18: expand(m, p, 4, 4); mtx_apply(m); break;
-    case 0x19: expand(m, p, 4, 3); mtx_apply(m); break;
-    case 0x1A: expand(m, p, 3, 3); mtx_apply(m); break;
-    case 0x1B:   /* MTX_SCALE: the vector matrix is not scaled */
-        if (mtx_mode == 0) { mtx_scale(proj, p); clip_dirty = true; }
-        else if (mtx_mode == 3) mtx_scale(tex, p);
-        else { mtx_scale(pos, p); clip_dirty = true; }
-        break;
-    case 0x1C:   /* MTX_TRANS */
-        if (mtx_mode == 0) { mtx_trans(proj, p); clip_dirty = true; }
-        else if (mtx_mode == 3) mtx_trans(tex, p);
-        else {
-            mtx_trans(pos, p);
-            if (mtx_mode == 2) mtx_trans(vec, p);
-            clip_dirty = true;
-        }
+    case 0x10: case 0x11: case 0x12: case 0x13: case 0x14: case 0x15: case 0x16: case 0x17:
+    case 0x18: case 0x19: case 0x1A: case 0x1B: case 0x1C:
+        matrix_cmd(&E, cmd, p);
         break;
     case 0x20: set_color(p[0]); break;
     case 0x21: normal_cmd(p[0]); break;
@@ -528,8 +590,8 @@ static void execute(u32 cmd, const u32 *p) {
         raw_s = (s16)p[0];
         raw_t = (s16)(p[0] >> 16);
         if ((tex_param >> 30) == 1) {
-            cur_s = (s32)(((s64)raw_s * tex[0] + (s64)raw_t * tex[4] + tex[8] + tex[12]) >> 12);
-            cur_t = (s32)(((s64)raw_s * tex[1] + (s64)raw_t * tex[5] + tex[9] + tex[13]) >> 12);
+            cur_s = (s32)(((s64)raw_s * E.tex[0] + (s64)raw_t * E.tex[4] + E.tex[8] + E.tex[12]) >> 12);
+            cur_t = (s32)(((s64)raw_s * E.tex[1] + (s64)raw_t * E.tex[5] + E.tex[9] + E.tex[13]) >> 12);
         } else {
             cur_s = raw_s;
             cur_t = raw_t;
@@ -554,7 +616,7 @@ static void execute(u32 cmd, const u32 *p) {
     case 0x31: spe_emi = p[0]; break;
     case 0x32: {   /* LIGHT_VECTOR: kept transformed by the vector matrix of the moment */
         s32 l[3] = {sext10(p[0]) << 3, sext10(p[0] >> 10) << 3, sext10(p[0] >> 20) << 3};
-        transform3(light_dir[p[0] >> 30], l, vec);
+        transform3(light_dir[p[0] >> 30], l, E.vec);
         break;
     }
     case 0x33: light_color[p[0] >> 30] = (u16)(p[0] & 0x7FFF); break;
@@ -570,8 +632,12 @@ static void execute(u32 cmd, const u32 *p) {
         break;
     case 0x41: break;
     case 0x50:   /* SWAP_BUFFERS: the frame is complete; shown from the next VBlank */
-        diag_hit(DIAG_3D_SWAP);
-        diag_3d_frame(frame_polygons, frame_vertices);
+        gx_hit(DIAG_3D_SWAP);
+        if (!async) diag_3d_frame(frame_polygons, frame_vertices);
+        else if (swaps_waiting < 4) {
+            swap_polys[swaps_waiting] = frame_polygons;
+            swap_verts[swaps_waiting++] = frame_vertices;
+        }
         frame_polygons = frame_vertices = 0;
         list->swap = p[0] & 3;
         if (pending) render3d_drop_list(pending);
@@ -580,9 +646,15 @@ static void execute(u32 cmd, const u32 *p) {
         list_full = false;
         break;
     case 0x60: viewport = p[0]; break;
-    case 0x70: diag_hit(DIAG_3D_TEST); box_test(p); break;
-    case 0x71: diag_hit(DIAG_3D_TEST); pos_test(p); break;
-    case 0x72: diag_hit(DIAG_3D_TEST); vec_test(p[0]); break;
+    case 0x70: gx_hit(DIAG_3D_TEST); box_test(&E, p); break;
+    case 0x71:   /* POS_TEST: also the last vertex given (VTX_XY...) */
+        gx_hit(DIAG_3D_TEST);
+        vtx_last[0] = (s16)p[0];
+        vtx_last[1] = (s16)(p[0] >> 16);
+        vtx_last[2] = (s16)p[1];
+        pos_test(&E, p);
+        break;
+    case 0x72: gx_hit(DIAG_3D_TEST); vec_test(&E, p[0]); break;
     }
 }
 
@@ -592,6 +664,9 @@ static int fifo_left;          /* how many of them */
 static u32 fifo_cmd;           /* the one waiting for its parameters (fifo_need > 0) */
 static int fifo_need, fifo_have;
 static u32 fifo_params[32];
+
+static void run(u32 cmd, const u32 *p);
+static void publish(void);
 
 /* Runs the queued commands that take no parameter, up to one that needs some. */
 static void fifo_next(void) {
@@ -605,14 +680,12 @@ static void fifo_next(void) {
             fifo_have = 0;
             return;
         }
-        if (cmd) execute(cmd, fifo_params);
+        if (cmd) run(cmd, fifo_params);
     }
     fifo_need = 0;
 }
 
-void gpu3d_fifo_write(u32 word) {
-    PROF_PHASE(PH_GPU3D);
-    diag_hit(DIAG_3D_WORDS);
+static inline void fifo_word(u32 word) {
     if (fifo_need == 0) {
         fifo_cmds = word;
         fifo_left = 4;
@@ -620,10 +693,27 @@ void gpu3d_fifo_write(u32 word) {
     } else {
         fifo_params[fifo_have++] = word;
         if (fifo_have == fifo_need) {
-            execute(fifo_cmd, fifo_params);
+            run(fifo_cmd, fifo_params);
             fifo_next();
         }
     }
+}
+
+void gpu3d_fifo_write(u32 word) {
+    PROF_PHASE(PH_GPU3D);
+    diag_hit(DIAG_3D_WORDS);
+    fifo_word(word);
+    if (async) publish();
+    PROF_END();
+}
+
+/* Words one after the other, as many gpu3d_fifo_write (a DMA to the FIFO: some 12000 words a
+ * frame in the field). */
+void gpu3d_fifo_write_words(const u32 *words, u32 n) {
+    PROF_PHASE(PH_GPU3D);
+    diag_add(DIAG_3D_WORDS, n);
+    for (u32 i = 0; i < n; i++) fifo_word(words[i]);
+    if (async) publish();
     PROF_END();
 }
 
@@ -638,7 +728,7 @@ void gpu3d_port_write(u32 off, u32 word) {
     u32 cmd = (off - 0x400) >> 2;
     int need = param_count[cmd];
     if (need == 0) {
-        execute(cmd, port_params);
+        run(cmd, port_params);
     } else {
         if (cmd != port_cmd) {
             port_cmd = cmd;
@@ -646,11 +736,193 @@ void gpu3d_port_write(u32 off, u32 word) {
         }
         port_params[port_have++] = word;
         if (port_have == need) {
-            execute(cmd, port_params);
+            run(cmd, port_params);
             port_have = 0;
         }
     }
+    if (async) publish();
     PROF_END();
+}
+
+/* ---------------------------------------------------------------------------------------------
+ * The engine on another thread (New 3DS: the third core). The game's thread splits the words it
+ * sends into commands and queues them; the worker runs them, in the same order, on the same
+ * state. What the game reads back (GXSTAT, the test results, the clip and vector matrices) comes
+ * from the copy of the matrices that the game's thread keeps (G): the same commands, so the same
+ * results at the same points of the game. Only the polygon count waits for the worker (gx_sync),
+ * as do VBlank and line 215, which hand the finished frame over. On PC, DQIX_GX_ASYNC=1 does the
+ * same with a thread of Windows (to check it with the replays). */
+
+#define RING_WORDS (1u << 16)
+#define RING_MASK (RING_WORDS - 1)
+#define RING_WRAP 0xFFFFFFFFu        /* the rest of the ring is skipped */
+
+static u32 ring[RING_WORDS];         /* header (command | parameters << 8), then its parameters */
+static u32 ring_wr;                  /* the game's thread: where it writes next */
+static u32 ring_pub;                 /* where the worker may read up to (release/acquire) */
+static u32 ring_done;                /* the worker: what it has run (release/acquire) */
+static u32 worker_sleeping, sync_waiting;
+static u64 sync_waits, sync_ticks;   /* for the report */
+volatile u8 g_core2_geo;             /* the worker is running commands (profiler) */
+
+#ifdef __3DS__
+static LightEvent work_ev, sync_ev;
+static void work_signal(void) { LightEvent_Signal(&work_ev); }
+static void work_wait(void) { LightEvent_Wait(&work_ev); }
+static void sync_signal(void) { LightEvent_Signal(&sync_ev); }
+static void sync_wait(void) { LightEvent_WaitTimeout(&sync_ev, 1000000); }
+#elif defined(_WIN32)
+static HANDLE work_ev, sync_ev;
+static void work_signal(void) { SetEvent(work_ev); }
+static void work_wait(void) { WaitForSingleObject(work_ev, INFINITE); }
+static void sync_signal(void) { SetEvent(sync_ev); }
+static void sync_wait(void) { WaitForSingleObject(sync_ev, 1); }
+#else   /* (no worker) */
+static void work_signal(void) {}
+static void work_wait(void) {}
+static void sync_signal(void) {}
+static void sync_wait(void) {}
+#endif
+
+/* What was queued becomes the worker's. Waking it is a system call: done once some work has
+ * piled up (the game writes many commands one word at a time), or when the game must wait. */
+#define WAKE_WORDS 512
+static u32 woken_at;
+
+static void wake(bool now) {
+    __atomic_store_n(&ring_pub, ring_wr, __ATOMIC_RELEASE);
+    if (!now && ring_wr - woken_at < WAKE_WORDS) return;
+    woken_at = ring_wr;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&worker_sleeping, __ATOMIC_RELAXED)) work_signal();
+}
+
+static void publish(void) { wake(false); }
+
+/* Until the worker has run all that was queued. */
+static void wait_done(u32 upto) {
+    if (__atomic_load_n(&ring_done, __ATOMIC_ACQUIRE) == upto) return;
+    wake(true);
+    PROF_PHASE(PH_WAIT_GEO);
+    u64 t0 = host_ticks();
+    for (u32 spin = 0; __atomic_load_n(&ring_done, __ATOMIC_ACQUIRE) != upto; spin++) {
+        if (spin < 4000) continue;
+        __atomic_store_n(&sync_waiting, 1, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&ring_done, __ATOMIC_ACQUIRE) != upto) sync_wait();
+        __atomic_store_n(&sync_waiting, 0, __ATOMIC_RELAXED);
+    }
+    sync_waits++;
+    sync_ticks += host_ticks() - t0;
+    PROF_END();
+}
+
+/* Before anything the game reads back from the engine (or the report): the worker caught up. */
+static void gx_sync(void) {
+    if (!async) return;
+    wait_done(ring_wr);
+    for (int i = 0; i < DIAG_COUNT; i++) {
+        if (worker_hits[i]) {
+            diag_add(i, worker_hits[i]);
+            worker_hits[i] = 0;
+        }
+    }
+    for (u32 i = 0; i < swaps_waiting; i++) diag_3d_frame(swap_polys[i], swap_verts[i]);
+    swaps_waiting = 0;
+}
+
+/* Room for `n` words in a row (the worker frees them as it goes). */
+static void ring_room(u32 n) {
+    if (ring_wr + n - __atomic_load_n(&ring_done, __ATOMIC_ACQUIRE) > RING_WORDS) wait_done(ring_wr);
+}
+
+static void run(u32 cmd, const u32 *p) {
+    if (!async) {
+        execute(cmd, p);
+        return;
+    }
+    if ((cmd >= 0x10 && cmd <= 0x1C) || (cmd >= 0x70 && cmd <= 0x72)) matrix_or_test(&G, cmd, p);
+    u32 n = param_count[cmd], at = ring_wr & RING_MASK;
+    if (at + 1 + n > RING_WORDS) {   /* each command in one piece */
+        ring_room(RING_WORDS - at);
+        ring[at] = RING_WRAP;
+        ring_wr += RING_WORDS - at;
+        at = 0;
+    }
+    ring_room(1 + n);
+    ring[at] = cmd | n << 8;
+    for (u32 i = 0; i < n; i++) ring[at + 1 + i] = p[i];
+    ring_wr += 1 + n;
+}
+
+static void worker_run(void) {
+    u32 r = 0;
+    for (;;) {
+        u32 w = __atomic_load_n(&ring_pub, __ATOMIC_ACQUIRE);
+        for (u32 spin = 0; r == w && spin < 2000; spin++) w = __atomic_load_n(&ring_pub, __ATOMIC_ACQUIRE);
+        if (r == w) {   /* (a short wait first: the game often sends more at once) */
+            __atomic_store_n(&worker_sleeping, 1, __ATOMIC_RELAXED);
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            if (__atomic_load_n(&ring_pub, __ATOMIC_ACQUIRE) == r) work_wait();
+            __atomic_store_n(&worker_sleeping, 0, __ATOMIC_RELAXED);
+            continue;
+        }
+        g_core2_geo = 1;
+        while (r != w) {
+            u32 at = r & RING_MASK, head = ring[at];
+            if (head == RING_WRAP) {
+                r += RING_WORDS - at;
+                continue;
+            }
+            execute(head & 0xFF, &ring[at + 1]);
+            r += 1 + (head >> 8);
+        }
+        g_core2_geo = 0;
+        __atomic_store_n(&ring_done, r, __ATOMIC_RELEASE);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&sync_waiting, __ATOMIC_RELAXED)) sync_signal();
+    }
+}
+
+#if defined(__3DS__) && defined(DQIX_GX_ASYNC)
+static void worker_main(void *arg) {
+    (void)arg;
+    worker_run();
+}
+#elif defined(_WIN32)
+static DWORD WINAPI worker_main(LPVOID arg) {
+    (void)arg;
+    worker_run();
+    return 0;
+}
+#else
+static void (*const worker_unused)(void) __attribute__((unused)) = worker_run;
+#endif
+
+static void async_start(void) {
+#if defined(__3DS__) && defined(DQIX_GX_ASYNC)
+    /* Off by default: on the New 3DS the third core already draws the 2D and the 3D, and
+     * is what limits the pictures shown (field, 2026-12-20: 2D 4.6 -> 13 ms and 3D 15 -> 26 ms
+     * per picture with the geometry there, 30 -> 15-25 pictures shown per second). */
+    bool n3ds = false;
+    APT_CheckNew3DS(&n3ds);
+    if (!n3ds) return;
+    LightEvent_Init(&work_ev, RESET_ONESHOT);
+    LightEvent_Init(&sync_ev, RESET_ONESHOT);
+    s32 prio = 0x30;
+    svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
+    /* above the 3D's and the 2D's threads of that core: the game may be waiting for it */
+    G = E;
+    async = threadCreate(worker_main, NULL, 0x4000, prio - 2, 2, true) != NULL;
+#elif defined(_WIN32)
+    if (!getenv("DQIX_GX_ASYNC")) return;
+    work_ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+    sync_ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+    G = E;
+    async = true;   /* before the thread reads it */
+    if (!CreateThread(NULL, 1u << 20, worker_main, NULL, 0, NULL)) async = false;
+#endif
+    LOGI("3d", "%s", async ? "géométrie 3D calculée sur le troisième cœur" : "géométrie 3D calculée par le cœur du jeu");
 }
 
 /* ---------------------------------------------------------------------------------------------
@@ -707,17 +979,20 @@ static void map_slots(GxList *l) {
 }
 
 void gpu3d_init(void) {
-    memcpy(proj, identity, sizeof(Mtx));
-    memcpy(pos, identity, sizeof(Mtx));
-    memcpy(vec, identity, sizeof(Mtx));
-    memcpy(tex, identity, sizeof(Mtx));
+    memcpy(E.proj, identity, sizeof(Mtx));
+    memcpy(E.pos, identity, sizeof(Mtx));
+    memcpy(E.vec, identity, sizeof(Mtx));
+    memcpy(E.tex, identity, sizeof(Mtx));
+    E.clip_dirty = true;
     render3d_init();
     list = render3d_new_list();
+    async_start();
 }
 
 /* At VBlank, the frame finished by SWAP_BUFFERS is taken (one swapped later waits for the next
  * VBlank, as on a DS). */
 void gpu3d_vblank(void) {
+    gx_sync();
     if (!pending) return;
     if (latched) render3d_drop_list(latched);
     latched = pending;
@@ -731,6 +1006,7 @@ void gpu3d_vblank(void) {
 void gpu3d_frame(void) {
     if (!latched) return;
     PROF_PHASE(PH_GPU3D);
+    gx_sync();
     GxList *l = latched;
     latched = NULL;
     l->disp3dcnt = io_reg16(0x060);
@@ -757,35 +1033,40 @@ void gpu3d_frame(void) {
 /* ---------------------------------------------------------------------------------------------
  * What the game reads back */
 
+/* What the game reads: the engine's, or the copy of the game's thread (the engine's is then
+ * never read). */
+static inline Matrices *seen(void) { return async ? &G : &E; }
+
 u32 gpu3d_gxstat(void) {
-    return (box_result ? 2u : 0u) | (pos_sp & 31) << 8 | (proj_sp & 1) << 13 | (stack_error ? 1u << 15 : 0) |
-           1u << 25 | 1u << 26;   /* FIFO empty, engine idle */
+    const Matrices *m = seen();
+    return (m->box_result ? 2u : 0u) | (m->st.pos_sp & 31) << 8 | (m->st.proj_sp & 1) << 13 |
+           (m->st.error ? 1u << 15 : 0) | 1u << 25 | 1u << 26;   /* FIFO empty, engine idle */
 }
 
 void gpu3d_gxstat_write(u32 value) {
-    if (value & 0x8000) stack_error = false;
+    if (value & 0x8000) seen()->st.error = false;
 }
 
-u32 gpu3d_ram_count(void) { return (list->np & 0xFFF) | (list->nv & 0x1FFF) << 16; }
+u32 gpu3d_ram_count(void) {
+    gx_sync();
+    return (list->np & 0xFFF) | (list->nv & 0x1FFF) << 16;
+}
 
-static u32 result_word(u32 off) {
-    if (off < 0x630) return (u32)pos_result[(off - 0x620) >> 2];
+static u32 result_word(Matrices *m, u32 off) {
+    if (off < 0x630) return (u32)m->pos_result[(off - 0x620) >> 2];
     if (off < 0x640) {
         u32 i = (off - 0x630) >> 1;
-        u32 lo = i < 3 ? (u16)vec_result[i] : 0, hi = i + 1 < 3 ? (u16)vec_result[i + 1] : 0;
+        u32 lo = i < 3 ? (u16)m->vec_result[i] : 0, hi = i + 1 < 3 ? (u16)m->vec_result[i + 1] : 0;
         return lo | hi << 16;
     }
-    if (off < 0x680) {
-        if (clip_dirty) update_clip();
-        return (u32)clip[(off - 0x640) >> 2];
-    }
+    if (off < 0x680) return (u32)clip_of(m)[(off - 0x640) >> 2];
     u32 i = (off - 0x680) >> 2;   /* the vector matrix, 3x3 */
-    return (u32)vec[(i / 3) * 4 + i % 3];
+    return (u32)m->vec[(i / 3) * 4 + i % 3];
 }
 
 u32 gpu3d_read(u32 off) {
     diag_hit(DIAG_3D_READ);
-    return result_word(off & ~3u) >> ((off & 2) * 8);
+    return result_word(seen(), off & ~3u) >> ((off & 2) * 8);
 }
 
 /* CLEAR_COLOR (0x04000350): colour in bits 0-14, alpha in bits 16-20. */
@@ -795,7 +1076,7 @@ u16 gpu3d_clear_color(void) {
 }
 
 /* The commands seen, for the report: "name count" for each one used. */
-void gpu3d_describe(char *out, size_t size) {
+void gpu3d_describe(char *out, size_t size) {   /* (the writer's thread on the console: no gx_sync) */
     static const struct { u8 cmd; const char *name; } names[] = {
         {0x10, "MTX_MODE"},     {0x11, "MTX_PUSH"},      {0x12, "MTX_POP"},       {0x13, "MTX_STORE"},
         {0x14, "MTX_RESTORE"},  {0x15, "MTX_IDENTITY"},  {0x16, "MTX_LOAD_4x4"},  {0x17, "MTX_LOAD_4x3"},
@@ -818,5 +1099,9 @@ void gpu3d_describe(char *out, size_t size) {
     for (int c = 0; c < 256; c++)
         if (!param_count[c] && c != 0x11 && c != 0x15 && c != 0x41 && c != 0) other += cmd_counts[c];
     if (other && n + 40 < size) n += (size_t)snprintf(out + n, size - n, "%sinconnues %llu", n ? ", " : "", (unsigned long long)other);
-    if (n + 60 < size) snprintf(out + n, size - n, " ; banques de textures remises %llu fois", (unsigned long long)tex_gen_bumps);
+    if (n + 60 < size)
+        n += (size_t)snprintf(out + n, size - n, " ; banques de textures remises %llu fois", (unsigned long long)tex_gen_bumps);
+    if (async && n + 100 < size)
+        snprintf(out + n, size - n, " ; géométrie sur le troisième cœur : le jeu l'a attendue %llu fois, %.0f ms en tout",
+                 (unsigned long long)sync_waits, (double)sync_ticks * 1000.0 / (double)g_host_tick_hz);
 }

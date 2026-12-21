@@ -6,7 +6,11 @@ It starts from the dqix-decomp function list and completes it:
 - functions that list misses are added when code calls them;
 - a function is split where another function jumps into its middle (shared tails in the
   compiler's runtime library), since a C function can only be entered at its start;
-- function ends are soft: code may run past the listed size, up to the next function.
+- function ends are soft: code may run past the listed size, up to the next function;
+- hand-written code that calls by setting lr itself (`add lr, pc, #k` then a jump: the
+  Mobiclip video decoder) has these jumps taken as calls, returning after them, and the places
+  they reach through tables become entries of their own ("inner" functions, which overlap the
+  code around them instead of splitting it).
 
 This is what the recompiler needs to turn each function into C.
 """
@@ -17,7 +21,7 @@ import bisect
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 
-from .arm import LSL, PC, Flow, Insn
+from .arm import LR, LSL, PC, Flow, Insn
 from .functions import Function
 from .modules import Module
 
@@ -46,6 +50,8 @@ class FunctionInfo:
     resolved: dict[int, tuple[int, bool]] = field(default_factory=dict)
     data_words: set[int] = field(default_factory=set)      # literal pool and table words
     dynamic: list[Insn] = field(default_factory=list)      # indirect jumps/calls left to the runtime
+    lr_calls: dict[int, int] = field(default_factory=dict)  # jump site -> where it returns (lr set before)
+    inner: set[tuple[int, bool]] = field(default_factory=set)  # entries for inner functions (target, thumb)
     errors: list[str] = field(default_factory=list)
     end: int = 0                                           # end of the last instruction reached
 
@@ -61,9 +67,12 @@ class Program:
         self.modules = modules
         self.functions = sorted(functions, key=lambda f: (f.module, f.addr))
         self.by_module: dict[str, dict[int, Function]] = defaultdict(dict)
+        self.regular: dict[str, dict[int, Function]] = defaultdict(dict)   # without the inner ones
         for f in self.functions:
             self.by_module[f.module][f.addr] = f
-        self._starts = {m: sorted(fs) for m, fs in self.by_module.items()}
+            if not f.inner:
+                self.regular[f.module][f.addr] = f
+        self._starts = {m: sorted(fs) for m, fs in self.regular.items()}
 
     def modules_at(self, addr: int) -> list[str]:
         return [name for name, mod in self.modules.items() if mod.mem.contains(addr)]
@@ -72,7 +81,7 @@ class Program:
         starts = self._starts.get(module, [])
         k = bisect.bisect_right(starts, addr) - 1
         if k >= 0:
-            f = self.by_module[module][starts[k]]
+            f = self.regular[module][starts[k]]
             if addr < f.end:
                 return f
         return None
@@ -144,6 +153,137 @@ _HI, _LS, _GE, _LT, _GT, _LE = 8, 9, 10, 11, 12, 13
 _CC = 3
 
 
+def _pc_constant(p: Insn) -> int | None:
+    """Value of `add/sub rd, pc, #imm` (ARM)."""
+    if p.thumb or p.op not in ("add", "sub") or p.rn != PC or p.imm is None or p.rm >= 0 or p.setflags:
+        return None
+    return (p.pc_value + p.imm if p.op == "add" else p.pc_value - p.imm) & 0xFFFFFFFF
+
+
+def _straight_back(mem, fn: Function, at: Insn, count: int = 16):
+    """The instructions before `at` in the same straight-line run, nearest first (ARM)."""
+    a = at.addr
+    for _ in range(count):
+        a -= 4
+        if a < fn.addr or not mem.contains(a, 4):
+            return
+        p = mem.decode(a, False)
+        if p.flow == Flow.UNDEF or (p.flow in (Flow.BRANCH, Flow.IBRANCH, Flow.RETURN) and not p.conditional):
+            return
+        yield p
+
+
+def _lr_return(mem, fn: Function, i: Insn) -> int | None:
+    """Where a jump returns when the code set lr just before (`add lr, pc, #k`): it is a call.
+    Hand-written code does this (the Mobiclip decoder), compilers do not. The return may be
+    past the function (then an entry of its own)."""
+    if i.thumb or i.flow not in (Flow.BRANCH, Flow.IBRANCH):
+        return None
+    for p in _straight_back(mem, fn, i, 8):
+        if _writes_reg(p, LR):
+            ret = _pc_constant(p) if p.rd == LR and not p.conditional else None
+            if ret is not None and ret > i.addr and ret % 4 == 0 and mem.contains(ret, 4):
+                return ret
+            return None
+    return None
+
+
+def _def_of(mem, fn: Function, at: Insn, reg: int) -> list[Insn]:
+    """The instructions that may have set `reg` last before `at`: the nearest one, and more
+    while those are conditional (addcs r4, pc, #a ; addcc r4, pc, #b)."""
+    out = []
+    for p in _straight_back(mem, fn, at):
+        if _writes_reg(p, reg):
+            out.append(p)
+            if not p.conditional or (len(out) >= 2 and out[-2].cond == (p.cond ^ 1)):
+                break
+    return out
+
+
+def _table_targets(mem, base: int) -> list[int]:
+    """Entries of a table of offsets from its own start (hand-written dispatch), either way."""
+    out = []
+    zeros = 0
+    for k in range(64):
+        a = base + 4 * k
+        if not mem.contains(a, 4):
+            break
+        v = mem.u32(a)
+        if v == 0:   # unused index
+            zeros += 1
+            if zeros > 4:
+                break
+            continue
+        zeros = 0
+        v = v - (1 << 32) if v & 0x80000000 else v
+        t = (base + v) & 0xFFFFFFFF
+        if v & 3 or not -0x20000 < v < 0x20000 or not mem.contains(t, 4):
+            break
+        out.append(t)
+    return out
+
+
+def _reg_values(mem, fn: Function, at: Insn, reg: int, depth: int = 0) -> list[int] | None:
+    """Values `reg` can hold at `at` when the code computes it from pc: `add r4, pc, #a`, then
+    maybe `add r4, r4, #b`, or one of two conditional ones. None: not known."""
+    defs = _def_of(mem, fn, at, reg)
+    if not defs:
+        return None
+    vals: list[int] = []
+    for p in defs:
+        c = _pc_constant(p)
+        if c is not None:
+            vals.append(c)
+        elif p.op in ("add", "sub") and p.imm is not None and p.rm < 0 and 0 <= p.rn < PC \
+                and not p.setflags and depth < 4:
+            sub = _reg_values(mem, fn, p, p.rn, depth + 1)
+            if sub is None:
+                return None
+            vals += [(v + p.imm if p.op == "add" else v - p.imm) & 0xFFFFFFFF for v in sub]
+        else:
+            return None
+    return vals
+
+
+def _computed_targets(mem, fn: Function, i: Insn) -> list[int]:
+    """Where a computed jump of hand-written code can go, as far as the code before it tells:
+    a register set from pc (`addcs r4, pc, #x ; bx r4`), or a table of offsets
+    (`add r5, pc, #x ; ldr r6, [r5, r12, lsl #2] ; add pc, r6, r5`). Only used to give those
+    places functions of their own: a target missed is interpreted, one too many unused."""
+    if i.thumb or i.shift_reg >= 0 or i.shift_imm != 0 or i.shift != LSL:
+        return []
+    if i.op in ("bx", "mov") and i.rm >= 0 and i.imm is None:
+        at, regs = i, [i.rm]
+    elif i.op == "add" and i.rn >= 0 and i.rm >= 0:
+        at, regs = i, [i.rn, i.rm]
+    else:
+        return []
+    if len(regs) == 1:
+        consts = _reg_values(mem, fn, at, regs[0])
+        if consts:
+            return consts
+        defs = _def_of(mem, fn, at, regs[0])
+        if len(defs) != 1 or defs[0].op != "add" or defs[0].shift_imm or defs[0].shift_reg >= 0 \
+                or defs[0].rn < 0 or defs[0].rm < 0:
+            return []
+        at, regs = defs[0], [defs[0].rn, defs[0].rm]
+    for load_reg, base_reg in ((regs[0], regs[1]), (regs[1], regs[0])):
+        d = _def_of(mem, fn, at, load_reg)
+        if len(d) != 1:
+            continue
+        ld = d[0]
+        if ld.conditional or ld.op != "ldr" or ld.mem or not ld.pre or not ld.up or ld.writeback \
+                or ld.rn != base_reg or ld.rm < 0 or ld.shift != LSL or ld.shift_imm not in (0, 2) \
+                or ld.shift_reg >= 0:
+            continue
+        b = _def_of(mem, fn, ld, base_reg)
+        base = _pc_constant(b[0]) if len(b) == 1 and not b[0].conditional else None
+        # the base must still hold that value at the jump
+        if base is not None and not any(_writes_reg(p, base_reg) for p in _straight_back(mem, fn, at, (at.addr - ld.addr) // 4 - 1)):
+            return _table_targets(mem, base)
+    return []
+
+
 def _find_bound(fi: FunctionInfo, addr: int, reg: int) -> int | None:
     """Look back a few instructions for `cmp reg, #n` setting the upper bound of a jump table;
     return the last index. The compare guards either the jump itself (`addls pc, ...`) or a branch
@@ -213,7 +353,7 @@ def analyze_function(prog: Program, fn: Function) -> FunctionInfo:
     mem = prog.modules[fn.module].mem
     step = 2 if fn.thumb else 4
     limit = max(fn.end, prog.next_start(fn.module, fn.addr))  # soft end: up to the next function
-    starts = prog.by_module[fn.module]
+    starts = prog.regular[fn.module]
     work = [fn.addr]
     seen: set[int] = set()
     pending_indirect: list[Insn] = []
@@ -251,7 +391,19 @@ def analyze_function(prog: Program, fn: Function) -> FunctionInfo:
             if i.flow == Flow.UNDEF:
                 fi.errors.append(f"instruction invalide atteinte en {addr:08X} ({i.raw:08X})")
                 continue
-            if i.flow == Flow.BRANCH:
+            ret = _lr_return(mem, fn, i) if not fn.thumb else None
+            if ret is not None:   # a call: the target gets a function, the code goes on after it
+                fi.lr_calls[addr] = ret
+                if fn.addr < ret < limit and ret not in starts:
+                    fi.labels.add(ret)
+                    work.append(ret)
+                elif ret not in starts:
+                    fi.inner.add((ret, False))
+                if i.flow == Flow.BRANCH:
+                    fi.inner.add((i.target, i.target_thumb))
+                else:
+                    fi.inner.update((t, False) for t in _computed_targets(mem, fn, i))
+            elif i.flow == Flow.BRANCH:
                 jump(addr, i.target, i.target_thumb)
             elif i.flow == Flow.CALL:
                 fi.calls.append((addr, i.target, i.target_thumb))
@@ -268,6 +420,8 @@ def analyze_function(prog: Program, fn: Function) -> FunctionInfo:
                     fi.tail_calls.append((addr, t & ~1, bool(t & 1)))
                     fi.resolved[addr] = (t & ~1, bool(t & 1))
                 else:
+                    if not fn.thumb:
+                        fi.inner.update((t, False) for t in _computed_targets(mem, fn, i))
                     pending_indirect.append(i)
             elif i.flow == Flow.ICALL:
                 pending_indirect.append(i)
@@ -301,11 +455,17 @@ def analyze_function(prog: Program, fn: Function) -> FunctionInfo:
     return fi
 
 
-def _rebuild(prog: Program, new_entries: dict[str, dict[int, bool]]) -> list[Function]:
-    """Add function starts: split functions that contain them, create the others."""
+def _rebuild(prog: Program, new_entries: dict[str, dict[int, bool]],
+             inner: dict[str, dict[int, bool]] | None = None) -> list[Function]:
+    """Add function starts: split functions that contain them, create the others. `inner`
+    entries split nothing: they overlap the function around them, up to the next start."""
+    inner_all = [(f.module, f.addr, f.thumb, f.name) for f in prog.functions if f.inner]
+    for module, adds in (inner or {}).items():
+        prefix = "func_" if module == "main" else f"func_{module}_"
+        inner_all += [(module, addr, thumb, f"{prefix}{addr:08x}") for addr, thumb in adds.items()]
     result = []
-    for module in set(prog.by_module) | set(new_entries):
-        old = sorted(prog.by_module.get(module, {}).values(), key=lambda f: f.addr)
+    for module in set(prog.regular) | set(new_entries):
+        old = sorted(prog.regular.get(module, {}).values(), key=lambda f: f.addr)
         adds = new_entries.get(module, {})
         starts = sorted(set(f.addr for f in old) | set(adds))
         mod_end = prog.modules[module].mem.end
@@ -321,6 +481,11 @@ def _rebuild(prog: Program, new_entries: dict[str, dict[int, bool]]) -> list[Fun
             thumb, end, name = planned[addr]
             nxt = starts[k + 1] if k + 1 < len(starts) else mod_end
             result.append(Function(module, addr, thumb, max(0, min(end, nxt) - addr), name))
+    regular = Program(prog.modules, result)
+    for module, addr, thumb, name in inner_all:
+        if addr not in regular.regular.get(module, {}):
+            size = max(4, regular.next_start(module, addr) - addr)
+            result.append(Function(module, addr, thumb, size, name, inner=True))
     return result
 
 
@@ -333,7 +498,7 @@ class Analysis:
 
 
 def analyze(modules: dict[str, Module], seed: list[Function], interpreted: set[str],
-            max_rounds: int = 10, extra: dict[str, dict[int, bool]] | None = None) -> Analysis:
+            max_rounds: int = 30, extra: dict[str, dict[int, bool]] | None = None) -> Analysis:
     """`extra`: function starts that only indirect calls reach and that the seed list misses
     (module -> address -> thumb), found when the runtime had to interpret them."""
     funcs = [f for f in seed if f.module in modules]
@@ -348,7 +513,12 @@ def analyze(modules: dict[str, Module], seed: list[Function], interpreted: set[s
         prog = Program(modules, funcs)
         infos = [analyze_function(prog, f) for f in prog.functions if f.module not in interpreted]
         new_entries: dict[str, dict[int, bool]] = defaultdict(dict)
+        new_inner: dict[str, dict[int, bool]] = defaultdict(dict)
         for fi in infos:
+            for target, thumb in fi.inner:
+                module = fi.fn.module
+                if target not in prog.by_module.get(module, {}) and prog.modules[module].mem.contains(target, 4):
+                    new_inner[module][target] = thumb
             for site, target, thumb in fi.calls + fi.tail_calls:
                 module, _ = prog.target_module(fi.fn.module, target)
                 if module is None or module in interpreted or target in prog.by_module.get(module, {}):
@@ -357,9 +527,9 @@ def analyze(modules: dict[str, Module], seed: list[Function], interpreted: set[s
                 if container and container.thumb != thumb:
                     continue  # reported as an error below
                 new_entries[module][target] = thumb
-        if not new_entries or round_no == max_rounds:
+        if (not new_entries and not new_inner) or round_no == max_rounds:
             break
-        funcs = _rebuild(prog, new_entries)
+        funcs = _rebuild(prog, new_entries, new_inner)
     added = [f for f in prog.functions if (f.module, f.addr) not in seed_keys]
     return Analysis(prog, infos, added, interpreted)
 

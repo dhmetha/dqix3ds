@@ -21,6 +21,14 @@ The split between platforms is clean: `boot.c` and the rest of the runtime are s
 `main_3ds.c` and `coro_ctr.c` (3DS), `main_pc.c` and `coro_win32.c` (PC) connect it to the
 machine (`platform.h`: input, frame pacing, log, exit).
 
+On the 3DS, the developers' tools are in the debug build only (CMake option `DQIX3DS_DEBUG`,
+`build --debug`, define `DQIX_DEBUG`): the diagnostics session and the log on the SD card
+(`diag.c`, `log.c`, which do nothing until a session is opened), the captures, the live link
+with the PC and its remote control (`net_3ds.c`, `sha256.c`), the sampling profiler
+(`sampler_3ds.c`, and the generated functions noting themselves, `DQIX_PROF_FN`), the speed and
+the load on the screen. The normal build, the default, compiles none of them: the game alone,
+with an error screen if it stops. The PC build always has its tools.
+
 ## What the repository contains, what the user provides
 
 The repository is shareable: it contains only tools, code written for the project and facts
@@ -125,6 +133,16 @@ changes nothing lets time advance to the next interrupt.
 
 **Sound.** The ARM7 is recompiled like the ARM9. Its 16 sound channels are mixed by the runtime
 and then played by the 3DS DSP. All of this runs on a core separate from the game.
+
+**Controls.** The 3DS buttons are those of the DS. The game moves the hero either with the
+D-pad, in eight directions (turned by the camera, and pulled toward the line of the path), or
+with a stylus drag on the bottom screen, at any angle. The circle pad gives the game the D-pad
+(menus), and in the field the runtime answers the game's hero-control function with the pad's
+own angle, as the stylus does (`stick.c`). The pad's direction, one of 256, is recorded with the
+buttons, so sessions replay exactly. ZL and ZR, which the DS does not have, set the speed
+(`main_3ds.c`): 1, 1.5, 2, 3 or 4 DS frames per VBlank of the console. Between two VBlanks the
+frames follow each other without waiting, and only the one the screens get is drawn. The game
+itself sees the same frames at any speed, so the speed does not change a replay.
 
 **Cartridge and save.** Cartridge reads fetch the data from the SD card: no more cartridge
 loading times. The save keeps the DS format: you can take over your current `.sav` file

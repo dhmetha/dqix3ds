@@ -173,9 +173,10 @@ void frontend_render3d(void) {
     gpu3d_frame();
 }
 
-void input_set(u32 buttons, bool touching, int x, int y) {
-    diag_input(buttons & 0xFFF, touching && x >= 0 && x < 256 && y >= 0 && y < 192, x, y);
+void input_set(u32 buttons, bool touching, int x, int y, int stick) {
+    diag_input(buttons & 0xFFF, touching && x >= 0 && x < 256 && y >= 0 && y < 192, x, y, stick);
     arm7_set_buttons(buttons & 0xFFF);
+    stick_set(stick);
     if (touching && x >= 0 && x < 256 && y >= 0 && y < 192) {
         int ax = CAL_ADC_X1 + (x - CAL_PX_X1) * (CAL_ADC_X2 - CAL_ADC_X1) / (CAL_PX_X2 - CAL_PX_X1);
         int ay = CAL_ADC_Y1 + (y - CAL_PX_Y1) * (CAL_ADC_Y2 - CAL_ADC_Y1) / (CAL_PX_Y2 - CAL_PX_Y1);

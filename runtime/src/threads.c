@@ -146,9 +146,70 @@ void threads_init(void) {
     current->coro = coro_self();
 }
 
-/* The divider's registers of a thread, saved or reloaded (not counted as the running function by
- * the profiler: the thread's own work follows). */
+/* The SDK's two functions, done here when the game's code is the one expected (all three
+ * versions): at a switch they were a call into the game and 16 register accesses, which made
+ * the game's file lookups (thousands of switches a frame while loading) slow on the console.
+ * Same writes to the thread structure and the stack, same registers left, as the game's code.
+ * The expected code is known by a hash of its words (FNV-1a, 16 and 15 words): the game's code
+ * itself is not copied here. */
+#define CP_SAVE_WORDS 16
+#define CP_SAVE_HASH 0xB53FC0F9u
+#define CP_RESTORE_WORDS 15
+#define CP_RESTORE_HASH 0x519D942Fu
+static int cp_native = -1;   /* -1 until checked */
+
+static bool code_is(u32 addr, int n, u32 hash) {
+    u32 h = 0x811C9DC5u;
+    for (int i = 0; i < n; i++) {
+        if (!mem_ptr(addr + 4 * i)) return false;
+        h = (h ^ RD32A(addr + 4 * i)) * 0x01000193u;
+    }
+    return h == hash;
+}
+
+/* CP_SaveContext(a) */
+static void cp_save_here(u32 a) {
+    WR32A(cpu.r[13] - 4, cpu.r[4]);             /* push {r4} (popped back at the end) */
+    u32 p[6];
+    u16 divcnt, sqrtcnt;
+    io_math_save(p, &divcnt, &sqrtcnt);
+    for (int i = 0; i < 6; i++) WR32A(a + 4 * i, p[i]);
+    WR16(a + 0x18, divcnt);
+    WR16(a + 0x1A, sqrtcnt);
+    cpu.r[0] = a + 0x18;
+    cpu.r[1] = 0x040002B8;
+    cpu.r[2] = sqrtcnt;
+    cpu.r[3] = p[5];
+    cpu.r[12] = divcnt;
+}
+
+/* CP_RestoreContext(a) */
+static void cp_restore_here(u32 a) {
+    WR32A(cpu.r[13] - 4, cpu.r[4]);             /* push {r4} */
+    u32 p[6];
+    for (int i = 0; i < 6; i++) p[i] = RD32A(a + 4 * i);
+    io_math_restore(p, (u16)RD16(a + 0x18), (u16)RD16(a + 0x1A));
+    cpu.r[0] = a + 0x10;
+    cpu.r[1] = 0x040002B8;
+    cpu.r[2] = p[4];
+    cpu.r[3] = p[5];
+    cpu.r[12] = p[3];
+}
+
+/* The divider's registers of a thread, saved or reloaded (by the game's code: not counted as
+ * the running function by the profiler, the thread's own work follows). */
 static void cp_call(u32 fn, u32 ctx) {
+    if (cp_native < 0) {
+        cp_native = code_is(CP_SAVE_CONTEXT, CP_SAVE_WORDS, CP_SAVE_HASH) &&
+                     code_is(CP_RESTORE_CONTEXT, CP_RESTORE_WORDS, CP_RESTORE_HASH);
+        LOGD("thread", "registres du diviseur à chaque changement de thread : %s",
+             cp_native ? "par le runtime" : "par le code du jeu (pas celui attendu)");
+    }
+    if (cp_native) {
+        if (fn == CP_SAVE_CONTEXT) cp_save_here(ctx + CTX_CP);
+        else cp_restore_here(ctx + CTX_CP);
+        return;
+    }
     void (*prof)(void) = g_prof_fn;
     cpu_call(fn, ctx + CTX_CP, 0, 0, 0);
     g_prof_fn = prof;
@@ -296,7 +357,8 @@ void threads_report(void) {
         LOGI("thread", "chargeur en arrière-plan : %llu appels, %llu sans effet suivis d'une attente d'interruption",
              (unsigned long long)loader_calls, (unsigned long long)loader_idle);
     loader_calls = loader_idle = 0;
-    for (int i = 0; i < MAX_THREADS; i++) {
+    /* (the stacks walked only for debug lines: on the game's thread, every 10 seconds) */
+    for (int i = 0; i < MAX_THREADS && g_log_level >= LOG_DEBUG; i++) {
         Thread *t = &threads[i];
         if (!t->used) continue;
         if (t == current) report_one("(en cours)", t->ctx, cpu.r[13], cpu.r[14]);

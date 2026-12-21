@@ -17,11 +17,12 @@ from dqix3ds import pilot, reports  # noqa: E402
 
 class KeysTest(unittest.TestCase):
     def test_keys_accepted(self):
-        self.assertEqual(pilot.check_keys("A:5  _:30 DOWN+B:4 T128,96:3 START+T0,191:1"),
-                         "A:5 _:30 DOWN+B:4 T128,96:3 START+T0,191:1")
+        self.assertEqual(pilot.check_keys("A:5  _:30 DOWN+B:4 T128,96:3 START+T0,191:1 S0:9 S255+B:2"),
+                         "A:5 _:30 DOWN+B:4 T128,96:3 START+T0,191:1 S0:9 S255+B:2")
 
     def test_keys_refused(self):
-        for bad in ["", "A", "A:0", "A:6001", "Z:3", "a:3", "T256,10:2", "T10,192:2", "A+:3", "A:5;rm"]:
+        for bad in ["", "A", "A:0", "A:6001", "Z:3", "a:3", "T256,10:2", "T10,192:2", "A+:3", "A:5;rm",
+                    "S256:3", "S:3", "S-1:3", "S1,2:3"]:
             with self.assertRaises(pilot.PilotError, msg=bad):
                 pilot.check_keys(bad)
 
