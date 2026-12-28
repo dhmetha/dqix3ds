@@ -119,17 +119,19 @@ changes nothing lets time advance to the next interrupt.
 
 **Display.**
 - 2D: a software renderer working line by line, simple and exact (`gpu2d.c`). On New 3DS, the
-  game copies each line's registers at its HBlank and a thread on the third core draws; the
-  game waits for the last line at VBlank, before touching video memory.
+  game copies each line's registers at its HBlank, and at the VBlank the graphics memory the 2D
+  reads; a thread on the third core draws the frame from these copies while the game computes the
+  next one. On PC and on the other models, each line is drawn at once.
 - 3D: the game's 3D commands (matrices, vertices, textures) are processed by the runtime
   (`gpu3d.c`, in fixed point like the DS: what the game reads back is exact); the frame's
   polygon list is drawn by the PICA200 (`pica3d.c`), or in software (`render3d.c`) on PC and
   as a fallback. DS textures, which use palettes that the PICA200 does not support, are
   converted and cached.
-- DS effects: outlines (edge marking) and fog are applied afterwards on the read-back image,
-  using depth and stencil; toon shading, transparency and shadow polygons follow the DS. As on
-  a DS, only pixels on the edge of their polygon can be outlined: the stencil's top bit marks
-  them, and a polygon with transparent texels is drawn as an edge ring and an inside.
+- DS effects: toon shading and transparency follow the DS (shadow polygons, which the game does
+  not use, are only drawn by the software renderer). Outlines (edge marking) and fog are worked
+  out by the PICA200 when it puts the screens together (below); otherwise by the processor, on the image read back with its depth and stencil. As on a DS, only
+  pixels on the edge of their polygon can be outlined: the stencil's top bit marks them, and a
+  polygon with transparent texels is drawn as an edge ring and an inside.
 - Screens put together by the PICA200 (`g_direct3d`, `pica3d_compose`), the usual way on New 3DS:
   - Nothing is read back. The 3D is drawn at the screens' size into a texture, its outlines worked
     out by the GPU from the polygon numbers in the stencil, its fog from a table. The compositor
@@ -145,9 +147,14 @@ changes nothing lets time advance to the next interrupt.
     before it was seen.
     The polygons are gone through once for both pictures (`pica3d_draw_scenes`), without holding the
     GPU, so the 2D's thread can put the screens together meanwhile.
-  - If a start with this way stops within its first seconds, the next one uses the way below.
-- Screens without that (`main_3ds.c`): on New 3DS, the pictures are 320×240, the height of the 3DS screens
-  (the whole bottom screen; on top, a band of 40 columns on each side keeps the 4:3).
+  - The top screen is wide as described below (`g_wide3d`), its polygons kept a little further out
+    on all sides, for what enters the halfway pictures by an edge.
+  - Each screen has three buffers: a picture handed over is shown at the next refresh, and until
+    then the one before is still on the screen; with two, the next one was drawn over it.
+  - If a start with this way stops within its first ten seconds (`ecrans.essai` is still there), the
+    next one uses the way below.
+- Screens without that (`main_3ds.c`): on New 3DS, the pictures are 320×240, the height of the
+  3DS screens (the whole bottom screen; on top, a band of 40 columns on each side keeps the 4:3).
   - The 3D is drawn at that size (`g_hires3d`): the PICA200 draws the polygons into a 320×240
     picture (the vertices are in the DS's clip space, so only the viewport changes), and the
     outlines and the fog are worked out on it as on the DS's (`finish_rows_hr`, one pixel wide at
@@ -191,9 +198,11 @@ buttons, so sessions replay exactly. ZL and ZR, which the DS does not have, set 
 frames follow each other without waiting, and only the one the screens get is drawn. The game
 itself sees the same frames at any speed, so the speed does not change a replay.
 
-**Cartridge and save.** Cartridge reads fetch the data from the SD card: no more cartridge
-loading times. The save keeps the DS format: you can take over your current `.sav` file
-(nds-bootstrap, flashcard) and send it back there.
+**Cartridge and save.** Cartridge reads fetch the data from the SD card, in pieces of 16 KiB
+(`cart.c`); the last 8 MiB read stay in memory on New 3DS, and a thread reads ahead when a file
+is read from start to end. The save keeps the DS format: you can take over your current `.sav`
+file (nds-bootstrap, flashcard) and send it back there. The game writes it a page at a time; the
+file is written once, 8 frames after the last page, and when the application is closed.
 
 ## Target consoles
 
@@ -202,7 +211,7 @@ loading times. The save keeps the DS format: you can take over your current `.sa
 | Processor | 268 MHz, 2 cores | 804 MHz, 4 cores, L2 cache |
 | Memory for the game | ~64 MiB | ~124 MiB (178 MiB in extended mode) |
 | Screens | 400×240 and 320×240 | identical |
-| Goal | as good as possible, to be assessed once performance is measured | stable 30 fps, then options |
+| Goal | as good as possible, to be assessed once performance is measured | 60 pictures a second, reached in towns and in the field (2026-12-28) |
 
 The XL models have the same screens, only larger: nothing to adapt. The only difference that
 matters is the power of the New 3DS. A single application for all of them: it requests the
@@ -214,9 +223,9 @@ tell how far we can go.
 
 Once the game is faithful to the original:
 - on the wide top screen, the objects the game leaves out beyond the DS's view (its own culling);
-- 60 fps as an option: the game's speed depends on the number of frames, so the game logic has
-  to be modified, as DQ9Recompiled did;
-- outlines and fog by the PICA200 instead of the processor (the 3D's finishing costs the most);
+- 60 fps computed by the game itself, as an option, instead of a picture halfway between two of its
+  own: the game's speed depends on the number of frames, so the game logic has to be modified, as
+  DQ9Recompiled did;
 - choice of rendering: sharp 1:1 pixels or enlarged;
 - possibly stereoscopic 3D.
 

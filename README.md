@@ -64,9 +64,11 @@ DS geometry engine; on the console, polygons drawn by the 3DS graphics chip, sof
 as a fallback and on PC). On New 3DS, 2D is drawn on the third core while the game keeps
 running. **No sound yet.** On New 3DS, the pictures fill the height of the screens (320×240: the
 whole bottom screen, the middle of the top one), with the 3D drawn at that size; when the 3D is on
-the top screen (battles), it fills its whole width (400×240). In the debug build, the
-frames per second are shown over the top of the picture, and L+R+Y shows the log. See
-[docs/ROADMAP.md](docs/ROADMAP.md) for the milestones and
+the top screen (battles), it fills its whole width (400×240). They are shown 60 times a second:
+measured on a New 3DS on 2026-12-28, 59.9 pictures a second walking in a town and in the field, 58 to
+59 in battle, with short pauses when a battle starts or the area changes. Old 3DS and 2DS have
+not been measured yet. In the debug build, the frames per second are shown over the top of the
+picture, and L+R+Y shows the log. See [docs/ROADMAP.md](docs/ROADMAP.md) for the milestones and
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the design.
 
 ## Building the application
@@ -124,9 +126,9 @@ title screen (in the console's language for the European and American versions);
 `--banner soir` or `--banner nuit` uses the sunset or the night (the game chooses based on the
 console's clock) instead of the day.
 
-By default the application is the game alone: no file on the card but the save, no network,
-nothing on the screens but the game. `--debug` (the "Mode debug" box in the window, unticked by
-default) builds the version for testing and development instead: the frames per second and the
+By default the application is the game alone: no file on the card but the save (and a marker
+during the first seconds, see "On the console"), no network, nothing on the screens but the
+game. `--debug` (the "Mode debug" box in the window, unticked by default) builds the version for testing and development instead: the frames per second and the
 load on the top screen, the log on the bottom screen, the captures and the reports on the SD
 card, the live link with the PC and its remote control, the sampling profiler (see "Reporting a
 problem"). It is built in its own folder (`build/3ds-debug/`, `build/usa/3ds-debug/`...), so
@@ -153,8 +155,9 @@ same network. The file goes from your PC to your console and nowhere else: do no
 `.cia` online, it contains the game.
 
 The save is written to `/3ds/dqix3ds/` (`dqix.sav`, in raw `.sav` format: you can put yours
-there). Language and player name are those of the console (the Japanese version is in Japanese
-whatever the language). The circle pad works as the D-pad in the menus; in the field it steers
+there). It is written a fraction of a second after the game has finished saving, and when the
+application is closed. Language and player name are those of the console (the Japanese version
+is in Japanese whatever the language). The circle pad works as the D-pad in the menus; in the field it steers
 the hero at any angle, the way a stylus drag on the bottom screen does (the D-pad keeps its eight
 directions). ZR speeds the game up and ZL slows it back down, one step per press: x1, x1.5, x2,
 x3, x4 (New 3DS, or a Circle Pad Pro; the speed shows at the top right while it is not x1). The
@@ -168,12 +171,17 @@ at 320×240, with its outlines and fog worked out at that size: finer edges and 
 enlarged picture. When the 3D is on the top screen (battles), it is drawn 400 pixels wide and
 fills the whole screen: the DS's view in the middle, and on each side the scene beyond its edges,
 with the same camera. Some scenes may show the background colour on the sides, where the game
-draws nothing beyond what a DS shows. What the game only has at the DS's size is enlarged by 1.25: the 2D (menus,
-map, sprites) and the text and icons the game draws with its 3D. Each group of 4 pixels gives
-5: the pixels themselves stay sharp, and the ones in between mix their two neighbours, so the
-text stays legible without uneven columns. The graphics chip puts the two together. The game draws its
-3D 30 times a second; a picture halfway between two of them makes it 60. On the other models, the pictures stay at their DS size, in the middle
-of the screens.
+draws nothing beyond what a DS shows. What the game only has at the DS's size is enlarged by
+1.25: the 2D (menus, map, sprites) and the text and icons the game draws with its 3D. Each pixel is
+doubled, then the whole is smoothed to the screen's size: the text stays legible, without uneven
+columns. The graphics chip puts the two together. The game draws its 3D 30 times a second; a
+picture halfway between two of them makes it 60. On the other models, the pictures stay at their
+DS size, in the middle of the screens.
+
+If the application stops within its first ten seconds on New 3DS, the next start uses another way
+of putting the screens together, slower, in case the graphics chip was the cause; the one after
+tries the usual way again. A small file, `ecrans.essai`, is in the application's folder during those
+seconds.
 
 ### Reporting a problem
 
@@ -192,7 +200,9 @@ kept). It contains:
 When something looks wrong (broken image, slowness, freeze), **press L+R+X** (on the
 other models, where the picture keeps its DS size, touch the bottom screen to the right of it;
 L+R+Y, or a touch outside the picture, shows the log): a capture is saved ("Capture 1 enregistrée" (Capture 1 saved) is
-displayed) and noted in the report, to the exact frame. On PC,
+displayed) and noted in the report, to the exact frame; the game stops for about 5 seconds
+meanwhile. If the application stops suddenly, it notes where, starts again by itself, and the new
+session's log tells it. On PC,
 `python dqix3ds.py replay <folder>` replays the session: same keys on the same frames, from the
 same save, hence the same screens; it tells whether the two runs stayed identical (memory
 hashes every 10 seconds).

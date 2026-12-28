@@ -1,14 +1,19 @@
 /* The DS 3D renderer on the 3DS's GPU (PICA200, through citro3d): the polygons of a frame
- * (gx.h) are drawn by the GPU into a 256x192 picture, or 320x240 when the screens show the 3D at
- * their own size (g_hires3d), 400x240 for the top screen (g_wide3d: the DS's view in the middle,
- * the scene beyond its edges on the sides), read back into the arrays render3d.c works on; render3d.c then adds
- * the outlines and the fog and hands the picture to the 2D compositor (and to the screens).
+ * (gx.h) are drawn by the GPU, in one of two ways.
+ * - New 3DS, usually (g_direct3d): into a texture at the screens' size, with the outlines and the fog,
+ *   then the GPU puts both screens together from it and the 2D ("The whole picture on the GPU"
+ *   below). Nothing is read back.
+ * - Otherwise: into a 256x192 picture, or 320x240 when the screens show the 3D at their own size
+ *   (g_hires3d), 400x240 for the top screen (g_wide3d: the DS's view in the middle, the scene
+ *   beyond its edges on the sides), read back into the arrays render3d.c works on; render3d.c
+ *   then adds the outlines and the fog and hands the picture to the 2D compositor (and to the
+ *   screens).
  *
  * The vertices come transformed and clipped (gpu3d.c): here they only get their place on the
  * screen, their depth (Z or W, as the DS's), their colour and texture coordinates. Textures are
  * decoded once (render3d.c) into the GPU's formats and kept until the game changes the texture
- * memory. The polygon ID and the fog bit of each pixel go to the stencil buffer, read back with
- * the depth for the outlines and the fog.
+ * memory. The polygon ID of each pixel goes to the stencil buffer, for the outlines; when it is
+ * read back, so does the fog bit.
  *
  * As on the DS: opaque polygons, then translucent ones in the DS's order; alpha test; alpha
  * blending, the alpha of a pixel being the largest drawn there; the pixels of a translucent

@@ -1,7 +1,8 @@
 /* The DS 3D renderer: draws the polygon list of a frame (gx.h) into a 256x192 picture, which
  * the 2D compositor uses as BG0 (gpu2d.c). On the 3DS the GPU draws the polygons (pica3d.c) and
- * this file adds the outlines and the fog; on PC, or if the GPU fails its test, all of it is
- * done here, in software.
+ * this file adds the outlines and the fog, unless the GPU makes the whole picture (g_direct3d, the
+ * usual way on New 3DS: this file then works out the pictures in between, mid_list); on PC, or if
+ * the GPU fails its test, all of it is done here, in software.
  *
  * As on the console: a rear plane (clear colour, depth, polygon ID), opaque polygons, then
  * translucent ones sorted by their rows (or in the order sent); Z or W depth buffer;

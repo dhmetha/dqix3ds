@@ -12,10 +12,10 @@
  *                to replay the session on PC, the captures (diag.c); the last 10 are kept.
  *                While the PC's Wi-Fi mode is open, it is copied there live (net_3ds.c)
  *
- * The normal build is the game alone: its pictures on both screens, no file but the save, no
- * network, nothing on the screens but the game (and the speed, when it is not x1), an error
- * screen if the game stops. The debug build adds the developers' tools: the speed and the load
- * above the picture, the log on the bottom screen, the captures, the reports, the live link
+ * The normal build is the game alone: its pictures on both screens, no file but the save (and
+ * ecrans.essai during the first seconds on New 3DS, see direct_mark), no network, nothing on the
+ * screens but the game (and the speed, when it is not x1), an error screen if the game stops. The
+ * debug build adds the developers' tools: the speed and the load above the picture, the log on the bottom screen, the captures, the reports, the live link
  * with the PC and its remote control, the sampling profiler of the third core.
  *
  * The game runs at the DS's pace, one frame per VBlank of the console; when the console runs late,
@@ -253,8 +253,8 @@ static void clear_rows(u16 *fb, int width, int y0, int y1) {
 }
 
 /* ---------------------------------------------------------------------------------------------
- * The pictures enlarged (New 3DS): 256x192 to 320x240, x1.25, the height of the screens: the
- * bottom one whole, the top one with a band of 40 columns on each side (the DS's 4:3, not
+ * The pictures enlarged (New 3DS, when the GPU does not put the screens together): 256x192 to
+ * 320x240, x1.25, the height of the screens: the bottom one whole, the top one with a band of 40 columns on each side (the DS's 4:3, not
  * stretched). Every 4 pixels give 5, in both directions: the first and last of the 5 are the
  * pixels themselves, the three others mix two neighbours as a picture first doubled then
  * smoothed would ("sharp bilinear": crisp, without the uneven columns of a plain enlargement).
@@ -467,7 +467,8 @@ static void write_block(u16 *base, int v0, const u16 *const *rows, int width) {
 }
 
 /* What each back buffer holds: the DS picture its 320x240 middle was enlarged from (the screens
- * alternate two buffers each). The rows whose source did not change since are left as they are. */
+ * take turns with three buffers each). The rows whose source did not change since are left as they
+ * are. */
 typedef struct {
     u16 *fb;
     bool valid;

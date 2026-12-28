@@ -145,14 +145,16 @@ of its time is spent in the interpreter (see the lead in phase 2).
       at VBlank, the game waits for the last line. On PC and Old 3DS, drawing remains
       immediate (pixel-identical images)
 - [ ] Sound via the DSP, on a separate core
-- [ ] Controls, touch screen, sleep mode, HOME button
+- [x] Controls (buttons, circle pad) and touch screen
+- [ ] Sleep mode and HOME button: handled, still to be checked in every situation
 
 **Expected result:** the title screen on the console (New 3DS first, Old 3DS measured).
 
 ## Phase 6: playable
 
-- [ ] Profiling and optimization: stable 30 fps on New 3DS. Measured by the user on
-      New 3DS: 10 to 15 fps during character creation. On PC, 91% of the time there went
+- [x] Profiling and optimization: stable 30 fps on New 3DS, passed on 2026-12-28 with 60 pictures
+      a second (measurements at the end of this item). First measurement on New 3DS: 10 to 15 fps
+      during character creation. On PC, 91% of the time there went
       into 2D rendering. Since 2026-12-19:
       - 2D rendering works per tile (one tile row read at once);
       - layers are painted from back to front, instead of being walked through at each
@@ -218,7 +220,7 @@ of its time is spent in the interpreter (see the lead in phase 2).
       - the last 8 MiB of the ROM read stay in memory on New 3DS (the game reads the same files at
         each battle and each door), and what follows in a file is read 64 KiB at once;
       - the GPU puts the screens together, the 2D lines that did not change are not drawn again,
-        and a picture halfway between two 3D lists gives 60 pictures a second in the field;
+        and a picture halfway between two 3D lists gives 60 pictures a second;
       - on the third core, less work per picture: the GPU's picture goes straight to the
         compositor's form where neither outline nor fog applies, empty runs of a layer are
         skipped four pixels at a time, the pixels no effect can change are copied as they are,
@@ -240,7 +242,16 @@ of its time is spent in the interpreter (see the lead in phase 2).
       - at each new link with the PC, the network thread reads the session files itself:
         read by the game's thread, they held it up 150 to 300 ms;
       - after a switch between the game's threads, the sampler counts the time to the thread
-        that resumes (it went to the divider's context function).
+        that resumes (it went to the divider's context function);
+      - the polygons are gone through once for the two pictures of a 3D list, without holding the
+        GPU: with four characters in a town this took 20 ms, and the second picture missed its
+        refresh;
+      - the save file is written once per save: rewritten for each page, a save stopped the game
+        for 6 seconds.
+      Measured on New 3DS on 2026-12-28: walking in a town with four characters, 59.9 pictures a
+      second (42.4 before the last two changes), 1 % low 60 (20 before); in the field 59.8;
+      in battle 58 to 59; no slowdown when saving. Left: a pause of about 0.1 s when a battle
+      starts, 0.1 to 0.2 s at doors and changes of area.
       PC profiler: `DQIX_PROFILE=<file>`, then `tools/profile.py`
 - [x] `.cia` with icon and title taken from your ROM (banner: the top of the title screen,
       logo in the game's 5 languages), installed and launched on New 3DS; since 2026-12-19,
@@ -258,19 +269,23 @@ of its time is spent in the interpreter (see the lead in phase 2).
 ## Phase 7: improvements
 
 - [x] Pictures enlarged to the height of the screens on New 3DS (2026-12-21): 320×240, ×1.25
-      with a sharp filter, by a thread on the second core that follows the 2D line by line;
-      touches mapped back to the DS picture
+      with a sharp filter; touches mapped back to the DS picture. First by a thread on the second
+      core, now by the graphics chip (2026-12-28), the thread being kept as a fallback
 - [x] 3D drawn at 320×240 by the PICA200 on New 3DS (2026-12-22): outlines and fog at that size,
       the compositor's picture taken from it; the screens show it where the DS picture shows the
       3D as it is, the enlarged picture elsewhere (2D, and the text, icons and sprites the game
-      draws flat with its 3D). Checked on PC on three scenes (field, battle, town); not yet
-      measured on the console
+      draws flat with its 3D). Since 2026-12-28 the graphics chip works out the outlines and the
+      fog and nothing is read back; seen on the console in the field, in towns and in battle
 - [x] Top screen at 400×240 when it shows the 3D (2026-12-22): the scene beyond the DS's edges on
       the sides, same camera; polygons clipped at ±1.25 w for the picture only (the counts the
       game reads stay the DS's: replays identical), full-width orthographic backdrops carried on.
-      Not yet seen on the console. Left: the objects the game itself leaves out of the DS's view
+      Seen on the console (2026-12-28). Left: the objects the game itself leaves out of the DS's view
       (some scenes show the background colour on the sides)
-- [ ] 60 fps mode
+- [x] 60 pictures a second on New 3DS (2026-12-28): between two 3D frames of the game, a picture
+      halfway, worked out from the movement of each group of vertices; the game itself still runs
+      its 3D at 30, so its speed and the replays do not change
+- [ ] 60 fps computed by the game itself, as an option (its logic has to be modified)
+- [ ] Fallback used after a start that stops too early: still to be tried on the console
 - [ ] Display options (sharp 1:1 pixels, enlarged)
 - [ ] Stereoscopic 3D (to be assessed)
 
@@ -283,8 +298,8 @@ scene and second by second, screenshots on demand (L+R+X on New 3DS; bottom scre
 right of the image, on the other models; F12 on PC), and the recording of the inputs. The run depends only on the starting save, the
 starting clock (the DS clock then follows game time) and the inputs:
 `python dqix3ds.py replay <session>` replays a console session on PC, frame by frame, and
-compares memory hashes (verified identical from one run to the next on PC; still to be
-verified between the console and the PC).
+compares memory hashes. Verified identical from one run to the next on PC, and between the
+console and the PC on a session of more than an hour (2026-12-28).
 
 On the console, the session is copied live to the PC over Wi-Fi as long as the PC is in
 Wi-Fi mode (`runtime/src/net_3ds.c` ↔ `tools/dqix3ds/reports.py`, into `build/rapports/`): the

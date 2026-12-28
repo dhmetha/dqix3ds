@@ -22,7 +22,9 @@
  *
  * The 3D picture (BG0 of engine A when DISPCNT bit 3 is set) comes from render3d.c, with its
  * alpha: a translucent 3D pixel blends with the layer under it when that one is a second
- * target of the blending, as on the console.
+ * target of the blending, as on the console. When the GPU puts the screens together (g_direct3d, New
+ * 3DS), engine A's lines go to g_overlay instead, as what lies over the 3D and under it, and only
+ * the lines that changed are drawn again (find_dirty).
  *
  * Not drawn yet: mosaic, display capture and main memory display. What the game uses of them is
  * counted for the session report (diag.c). */
