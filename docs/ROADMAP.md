@@ -215,6 +215,10 @@ of its time is spent in the interpreter (see the lead in phase 2).
       - while the game reads a file, the next pieces of the ROM are read ahead by a thread;
         the pieces are now 16 KiB (48 kept): entering an area, the game reads a few KiB in six
         places at once, and six 64 KiB pieces took 50 ms;
+      - the last 8 MiB of the ROM read stay in memory on New 3DS (the game reads the same files at
+        each battle and each door), and what follows in a file is read 64 KiB at once;
+      - the GPU puts the screens together, the 2D lines that did not change are not drawn again,
+        and a picture halfway between two 3D lists gives 60 pictures a second in the field;
       - on the third core, less work per picture: the GPU's picture goes straight to the
         compositor's form where neither outline nor fog applies, empty runs of a layer are
         skipped four pixels at a time, the pixels no effect can change are copied as they are,
@@ -253,11 +257,19 @@ of its time is spent in the interpreter (see the lead in phase 2).
 
 ## Phase 7: improvements
 
-- [ ] Top screen at 400×240
 - [x] Pictures enlarged to the height of the screens on New 3DS (2026-12-21): 320×240, ×1.25
       with a sharp filter, by a thread on the second core that follows the 2D line by line;
       touches mapped back to the DS picture
-- [ ] 3D drawn at 320×240 by the PICA200, combined with the enlarged 2D
+- [x] 3D drawn at 320×240 by the PICA200 on New 3DS (2026-12-22): outlines and fog at that size,
+      the compositor's picture taken from it; the screens show it where the DS picture shows the
+      3D as it is, the enlarged picture elsewhere (2D, and the text, icons and sprites the game
+      draws flat with its 3D). Checked on PC on three scenes (field, battle, town); not yet
+      measured on the console
+- [x] Top screen at 400×240 when it shows the 3D (2026-12-22): the scene beyond the DS's edges on
+      the sides, same camera; polygons clipped at ±1.25 w for the picture only (the counts the
+      game reads stay the DS's: replays identical), full-width orthographic backdrops carried on.
+      Not yet seen on the console. Left: the objects the game itself leaves out of the DS's view
+      (some scenes show the background colour on the sides)
 - [ ] 60 fps mode
 - [ ] Display options (sharp 1:1 pixels, enlarged)
 - [ ] Stereoscopic 3D (to be assessed)

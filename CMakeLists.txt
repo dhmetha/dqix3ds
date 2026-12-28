@@ -110,6 +110,9 @@ if(NINTENDO_3DS)
     target_compile_options(dqix3ds PRIVATE -O2 -Wno-format)
     target_include_directories(dqix3ds PRIVATE "${CMAKE_BINARY_DIR}")
     target_link_libraries(dqix3ds PRIVATE citro3d)
+    if(DQIX3DS_DEBUG)   # the libraries' svcBreak goes through main_3ds.c, which notes where it came from
+        target_link_options(dqix3ds PRIVATE -Wl,--wrap=svcBreak)
+    endif()
     # The ELF is what makerom packs into the .cia (tools/dqix3ds/cia.py), with the icon and banner.
     set_target_properties(dqix3ds PROPERTIES SUFFIX ".elf")
 endif()

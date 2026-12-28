@@ -40,6 +40,8 @@
 #endif
 
 u16 g_screen[2][192 * 256];
+u8 g_pure3d[192 * 256], g_pure3d_line[192];
+u32 g_side3d[192];
 bool g_gpu2d_skip;
 
 enum { LAYER_OBJ = 4, LAYER_BACKDROP = 5 };
@@ -632,6 +634,111 @@ static void paint_layer(const u16 *src, const u8 *prios, int prio, int layer, bo
     }
 }
 
+#ifdef __3DS__
+/* With g_direct3d the GPU puts engine A's picture together: a line gives what lies over the 3D
+ * (g_overlay.over), and what lies under it. */
+static u16 below[256];        /* what was drawn under the 3D layer */
+static bool line_3d;          /* the 3D layer is on this line */
+
+static inline u32 over_word(u32 c, u32 f, u32 alpha) {   /* a DS colour times f/16 */
+    u32 r = c & 31, g = (c >> 5) & 31, b = (c >> 10) & 31;
+    r = (r << 3 | r >> 2) * f >> 4;
+    g = (g << 3 | g >> 2) * f >> 4;
+    b = (b << 3 | b >> 2) * f >> 4;
+    return r << 24 | g << 16 | b << 8 | alpha;
+}
+
+static inline u32 cover(u32 f) { return (255 * f) >> 4; }   /* f/16 as an alpha */
+
+/* The 3D brighter (mode 1) or darker (2) by f/16: white or black over it, colour times alpha. */
+static inline u32 veil(u32 mode, u32 f) {
+    u32 a = cover(f);
+    return mode == 1 ? a << 24 | a << 16 | a << 8 | a : a;
+}
+
+/* What a line of the overlay has, kept with it: a line that did not change is not drawn again. */
+enum { OVER_ANY = 1, OVER_SEEN = 2, OVER_BLENDS = 4 };
+static u8 over_has[192];
+
+static void over_line(int line, u32 bldcnt, u32 effect, u32 eva, u32 evb, u32 evy, bool second) {
+    u32 *o = &g_overlay.over[line * 256];
+    u32 any = 0, seen = 0;
+    Fade f;
+    if (effect >= 2) fade_init(&f, (int)effect - 1, evy);
+    const bool plain = !effect && !obj_blended;
+    for (int x = 0; x < 256; x++) {
+        const int l1 = top_l[x];
+        const u16 c = top_c[x];
+        u32 v;
+        if (plain) {
+            v = l1 == 0 ? 0 : over_word(c, 16, 255);
+        } else {
+            const u8 wm = win_mask[x];
+            const bool effect_on = (wm & 0x20) && (bldcnt & (1u << l1));
+            const bool mixes = second && (bldcnt & (0x100u << under_l[x]));
+            u32 ea = 16, eb = 0;
+            bool faded = false;
+            if (l1 == LAYER_OBJ && (obj_flags[x] & (OBJF_SEMI | OBJF_BITMAP)) && mixes) {
+                ea = (obj_flags[x] & OBJF_BITMAP) ? obj_alpha[x] : eva;
+                eb = (obj_flags[x] & OBJF_BITMAP) ? 16u - obj_alpha[x] : evb;
+            } else if (effect_on && effect == 1 && mixes) {
+                ea = eva;
+                eb = evb;
+            } else if (effect_on && effect >= 2) {
+                faded = true;
+            }
+            if (l1 == 0) {
+                if (faded) v = veil(effect - 1, evy);
+                else if (ea != 16 || eb) v = over_word(under_c[x], eb, cover(16 - ea));
+                else v = 0;
+            } else if (faded) {
+                v = over_word(fade(&f, c), 16, 255);
+            } else if (ea == 16 && !eb) {
+                v = over_word(c, 16, 255);
+            } else if (under_l[x] == 0) {
+                v = over_word(c, ea, cover(16 - eb));
+            } else {
+                v = over_word(blend(c, under_c[x], ea, eb), 16, 255);
+            }
+        }
+        o[x] = v;
+        any |= v;
+        seen |= (v & 0xFF) != 0xFF;
+    }
+    over_has[line] = (u8)((any ? OVER_ANY : 0) | (seen ? OVER_SEEN : 0));
+    u32 *left = &g_overlay.over[192 * 256 + line], *right = left + 256;
+    *left = top_l[0] == 0 ? o[0] : 0xFF;
+    *right = top_l[255] == 0 ? o[255] : 0xFF;
+    if (line_3d) {
+        if (bldcnt & 0x3E00) over_has[line] |= OVER_BLENDS;
+        u16 *u = &g_overlay.under[line * 256];
+        for (int x = 0; x < 256; x++) {
+            u32 c = below[x], g = (c >> 5) & 31;
+            u[x] = (u16)((c & 31) << 11 | g << 6 | g >> 4 << 5 | ((c >> 10) & 31));
+        }
+    }
+}
+
+/* A line of engine A without the 3D (screen off, picture straight from the VRAM...). */
+static void over_solid(int line, const u16 *c) {
+    u32 *o = &g_overlay.over[line * 256];
+    for (int x = 0; x < 256; x++) o[x] = over_word(c[x], 16, 255);
+    o[192 * 256 - line * 256 + line] = o[193 * 256 - line * 256 + line] = 0xFF;
+    over_has[line] = OVER_ANY;
+}
+
+/* The master brightness, on the whole line, the 3D included. */
+static void over_brightness(int line, u32 mode, u32 f) {
+    u32 *o = &g_overlay.over[line * 256], add = mode == 1 ? cover(f) : 0, inv = 16 - f;
+    for (int x = 0; x < 258; x++) {
+        u32 *p = x < 256 ? &o[x] : &g_overlay.over[(192 + x - 256) * 256 + line], v = *p, w = 0;
+        for (int s = 8; s < 32; s += 8) w |= ((((v >> s) & 0xFF) * inv >> 4) + add) << s;
+        *p = w | (((v & 0xFF) * inv >> 4) + cover(f));
+    }
+    over_has[line] |= OVER_ANY;
+}
+#endif
+
 static void render_graphics(Engine *e, int line, u32 dispcnt, u16 *out) {
     int mode = dispcnt & 7;
     int types[4];
@@ -688,6 +795,13 @@ static void render_graphics(Engine *e, int line, u32 dispcnt, u16 *out) {
         if (types[n] == BG_NONE || (direct && types[n] == BG_TEXT)) continue;
         if (types[n] == BG_3D) {
             u16 *d = bg_line(n);
+#ifdef __3DS__
+            if (g_direct3d) {   /* (its place; the GPU has the picture) */
+                for (int x = 0; x < 256; x++) d[x] = 0x8000;
+                drawn[n] = line_3d = true;
+                continue;
+            }
+#endif
             const u16 *src = render3d_line(line, &alpha3d);
             if (src) {
                 memcpy(d, src, 256 * sizeof *d);
@@ -720,6 +834,9 @@ static void render_graphics(Engine *e, int line, u32 dispcnt, u16 *out) {
     for (int p = 3; p >= 0; p--) {
         for (int n = 3; n >= 0; n--) {
             if (types[n] == BG_NONE || prio[n] != p) continue;
+#ifdef __3DS__
+            if (g_direct3d && types[n] == BG_3D) memcpy(below, top_c, sizeof below);
+#endif
             if (direct && types[n] == BG_TEXT) bg_text_direct(e, n, line, dispcnt, top_c, top_l);
             else if (drawn[n]) paint_layer(bg_line(n), NULL, 0, n, windows, second);
         }
@@ -727,8 +844,27 @@ static void render_graphics(Engine *e, int line, u32 dispcnt, u16 *out) {
     }
 
     g_core2_2d = C2_2D_FINAL;
+#ifdef __3DS__
+    if (g_direct3d && e->id == 0) {
+        over_line(line, bldcnt, effect, eva, evb, evy, second);
+        return;
+    }
+#endif
+    /* the pixels left as the 3D layer made them (g_pure3d), when the screens can show it at their size */
+    u8 *pure = g_hires3d && e->id == 0 && types[0] == BG_3D ? &g_pure3d[line * 256] : NULL;
+    const u8 *flat = pure ? render3d_flat_line(line) : NULL;   /* (shown enlarged: text, icons) */
+    u32 *side = pure && g_wide3d ? &g_side3d[line] : NULL;   /* (the 3D at the edges, for a wide screen's sides) */
     if (!second && effect <= 1) {   /* (alpha blending needs a layer under) */
         memcpy(out, top_c, 256 * sizeof *out);
+        if (side) *side = (top_l[0] == 0 ? 1u : 0u) | (top_l[255] == 0 ? 1u : 0u) << 2;
+        if (pure) {
+            int n = 0;
+            if (flat)
+                for (int x = 0; x < 256; x++) n += pure[x] = top_l[x] == 0 && !flat[x];
+            else
+                for (int x = 0; x < 256; x++) n += pure[x] = top_l[x] == 0;
+            g_pure3d_line[line] = n == 256 ? 2 : n ? 1 : 0;
+        }
         return;
     }
     Fade f;
@@ -736,37 +872,59 @@ static void render_graphics(Engine *e, int line, u32 dispcnt, u16 *out) {
     /* the top layers that can change a pixel: first targets of the effect, the sprites when
      * some are semi-transparent, the 3D with its alpha; the others are copied as they are */
     u32 cand = (effect ? bldcnt & 0x3F : 0) | (obj_blended ? 1u << LAYER_OBJ : 0) | (alpha3d ? 1u : 0);
+    int n_pure = 0;
     for (int x = 0; x < 256; x++) {
         u16 c1 = top_c[x], c = c1;
         int l1 = top_l[x];
+        bool changed = false, faded = false;
         if (!((cand >> l1) & 1)) {
             out[x] = c1;
-            continue;
+        } else {
+            u8 wm = win_mask[x];
+            bool over = second && (bldcnt & (0x100 << under_l[x]));
+            changed = true;
+            if (l1 == LAYER_OBJ && (obj_flags[x] & (OBJF_SEMI | OBJF_BITMAP)) && over) {
+                if (obj_flags[x] & OBJF_BITMAP) c = blend(c1, under_c[x], obj_alpha[x], 16 - obj_alpha[x]);
+                else c = blend(c1, under_c[x], eva, evb);
+            } else if (l1 == 0 && alpha3d && alpha3d[x] < 31 && over) {   /* translucent 3D pixel */
+                u32 a = (alpha3d[x] + 1u) >> 1;
+                c = blend(c1, under_c[x], a, 16 - a);
+            } else if ((wm & 0x20) && (bldcnt & (1 << l1))) {
+                if (effect == 1 && over) c = blend(c1, under_c[x], eva, evb);
+                else if (effect >= 2) c = fade(&f, c1), faded = true;
+                else changed = false;
+            } else {
+                changed = false;
+            }
+            out[x] = c;
         }
-        u8 wm = win_mask[x];
-        bool over = second && (bldcnt & (0x100 << under_l[x]));
-        if (l1 == LAYER_OBJ && (obj_flags[x] & (OBJF_SEMI | OBJF_BITMAP)) && over) {
-            if (obj_flags[x] & OBJF_BITMAP) c = blend(c1, under_c[x], obj_alpha[x], 16 - obj_alpha[x]);
-            else c = blend(c1, under_c[x], eva, evb);
-        } else if (l1 == 0 && alpha3d && alpha3d[x] < 31 && over) {   /* translucent 3D pixel */
-            u32 a = (alpha3d[x] + 1u) >> 1;
-            c = blend(c1, under_c[x], a, 16 - a);
-        } else if ((wm & 0x20) && (bldcnt & (1 << l1))) {
-            if (effect == 1 && over) c = blend(c1, under_c[x], eva, evb);
-            else if (effect >= 2) c = fade(&f, c1);
+        if (pure) n_pure += pure[x] = l1 == 0 && !changed && !(flat && flat[x]);
+        if (side && (x == 0 || x == 255) && l1 == 0) {   /* as it is (1), or faded (2), else blended: not shown */
+            u32 how = !changed ? 1 : faded ? 2 : 0;
+            *side |= how << (x ? 2 : 0) | (how == 2 ? (effect - 1) << 8 | evy << 10 : 0);
         }
-        out[x] = c;
     }
+    if (pure) g_pure3d_line[line] = n_pure == 256 ? 2 : n_pure ? 1 : 0;
 }
 
-static void master_brightness(const Engine *e, u16 *out) {
+static void master_brightness(const Engine *e, int line, u16 *out) {
     u16 mb = R16(e, 0x6C);
     u32 f = mb & 31, mode = mb >> 14;
     if (f > 16) f = 16;
     if (!f || (mode != 1 && mode != 2)) return;
+#ifdef __3DS__
+    if (g_direct3d && e->id == 0) {
+        over_brightness(line, mode, f);
+        return;
+    }
+#endif
     Fade t;
     fade_init(&t, (int)mode, f);
     for (int x = 0; x < 256; x++) out[x] = fade(&t, out[x]);
+    if (e->id == 0) {
+        g_pure3d_line[line] = 0;   /* (faded: not the 3D as it is) */
+        g_side3d[line] |= mode << 16 | f << 18;
+    }
 }
 
 /* ---------------------------------------------------------------------------------------------
@@ -792,8 +950,12 @@ void gpu2d_affine_written(u32 off) {
 
 static void engine_line(Engine *e, int line, u16 powcnt) {
     u16 *out = &g_screen[e->id][line * 256];
+    if (e->id == 0) g_pure3d_line[line] = 0, g_side3d[line] = 0;   /* (render_graphics() says which pixels show the 3D as it is) */
     u32 dispcnt = R32(e, 0);
     int display = (dispcnt >> 16) & (e->id == 0 ? 3 : 1);
+#ifdef __3DS__
+    line_3d = false;
+#endif
     if (!(powcnt & 1) || !(powcnt & (e->id == 0 ? 0x002 : 0x200))) {
         memset(out, 0, 256 * sizeof *out);
     } else if (display == 0 || (display == 1 && (dispcnt & 0x80))) {
@@ -801,14 +963,52 @@ static void engine_line(Engine *e, int line, u16 powcnt) {
     } else if (display == 2) {
         const u8 *src = vbase + 0x20000 * ((dispcnt >> 18) & 3) + line * 512;
         for (int x = 0; x < 256; x++) out[x] = rd16(src + 2 * x) & 0x7FFF;
-        master_brightness(e, out);
+#ifdef __3DS__
+        if (g_direct3d && e->id == 0) over_solid(line, out);
+#endif
+        master_brightness(e, line, out);
     } else if (display == 3) {
         memset(out, 0, 256 * sizeof *out);                         /* main memory display: unused */
     } else {
         render_graphics(e, line, dispcnt, out);
         g_core2_2d = C2_2D_LINES;
-        master_brightness(e, out);
+        master_brightness(e, line, out);
+        return;
     }
+#ifdef __3DS__
+    if (g_direct3d && e->id == 0 && display != 2) over_solid(line, out);
+#endif
+}
+
+/* Which lines have to be drawn, when the drawing reads the copy made at the VBlank: most frames bring
+ * a new 3D picture under the same 2D. A line changes with its registers, with a sprite on it, or with
+ * its engine's graphics memory or palettes. */
+static bool mem_changed[2] = {true, true};     /* snapshot(): the memory or palettes of an engine */
+static u8 obj_changed[2][192];                 /* ... and the lines of the sprites that changed */
+static u8 dirty[2][192];
+static u64 lines_seen, lines_drawn;
+
+static void find_dirty(const FrameRegs *fr) {
+    static LineRegs last[192];
+    static bool ready, was_direct;
+    if (was_direct != g_direct3d) ready = false;   /* (engine A's lines go elsewhere) */
+    was_direct = g_direct3d;
+    for (int e = 0; e < 2; e++) {
+        /* (engine A's lines hold the 3D picture itself when the GPU does not put the screens together) */
+        const bool all = !ready || !copying || mem_changed[e] || (e == 0 && !g_direct3d);
+        for (int line = 0; line < 192; line++) {
+            const LineRegs *a = &fr->lines[line], *b = &last[line];
+            dirty[e][line] = all || obj_changed[e][line] || a->powcnt != b->powcnt ||
+                             memcmp(a->regs[e], b->regs[e], sizeof a->regs[e]) ||
+                             memcmp(a->ref_x[e], b->ref_x[e], sizeof a->ref_x[e]) ||
+                             memcmp(a->ref_y[e], b->ref_y[e], sizeof a->ref_y[e]);
+            lines_seen++;
+            lines_drawn += dirty[e][line];
+        }
+    }
+    for (int line = 0; line < 192; line++)
+        if (dirty[0][line] || dirty[1][line]) last[line] = fr->lines[line];
+    ready = true;
 }
 
 /* Draws a line from what was taken at its HBlank. */
@@ -821,10 +1021,19 @@ static void draw_line(const FrameRegs *fr, int line) {
         new_3d = render3d_begin_frame(fr->list_seq);
     }
     if (line == 0) obj_lines_ready[0] = obj_lines_ready[1] = false;
+    if (line == 0 && !fr->skip) find_dirty(fr);
     if (fr->skip) return;   /* not drawn: g_screen keeps the last frame */
     const LineRegs *s = &fr->lines[line];
     line_clear3d = s->clear3d;
     for (int i = 0; i < 2; i++) {
+        if (!dirty[i][line]) continue;
+#ifdef __3DS__
+        if (i == 0) g_overlay.over_new = true;
+        else {
+            if (line < g_overlay.other_first) g_overlay.other_first = line;
+            if (line >= g_overlay.other_end) g_overlay.other_end = line + 1;
+        }
+#endif
         Engine *e = &engines[i];
         e->r = s->regs[i];
         for (int k = 0; k < 2; k++) {
@@ -846,49 +1055,89 @@ static u8 *snap_page[VPAGES];
 
 static u64 copy_ticks, copy_bytes, copy_frames;
 
+/* Brings the copy of a page up to date, and says whether it was not. */
+static bool copy_page(u8 *copy, const u8 *live) {
+    u32 *d = (u32 *)(void *)copy, changed = 0;
+    const u32 *s = (const u32 *)(const void *)live;
+    for (u32 i = 0; i < VPAGE_SIZE / 4; i += 8, d += 8, s += 8) {
+        u32 a = s[0], b = s[1], c = s[2], e = s[3], f = s[4], g = s[5], h = s[6], k = s[7];
+        if (!((a ^ d[0]) | (b ^ d[1]) | (c ^ d[2]) | (e ^ d[3]) | (f ^ d[4]) | (g ^ d[5]) | (h ^ d[6]) | (k ^ d[7]))) continue;
+        d[0] = a, d[1] = b, d[2] = c, d[3] = e, d[4] = f, d[5] = g, d[6] = h, d[7] = k;
+        changed = 1;
+    }
+    return changed;
+}
+
+/* The lines of the sprites that are not the same in the copy of the OAM and in the live one. */
+static void find_objs(int e) {
+    memset(obj_changed[e], 0, sizeof obj_changed[e]);
+    for (int i = 0; i < 128; i++) {
+        const u8 *was = snap_oam + 0x400 * e + 8 * i, *now = g_oam + 0x400 * e + 8 * i;
+        if (!memcmp(was, now, 8)) continue;
+        if (rd16(was + 6) != rd16(now + 6)) {   /* a rotation: any sprite may use it */
+            memset(obj_changed[e], 1, sizeof obj_changed[e]);
+            return;
+        }
+        for (int k = 0; k < 2; k++) {
+            const u8 *o = k ? now : was;
+            for (int h = obj_height(o), dy = 0; dy < h; dy++) {
+                int line = ((rd16(o) & 0xFF) + dy) & 0xFF;
+                if (line < 192) obj_changed[e][line] = 1;
+            }
+        }
+    }
+}
+
 /* The DS address ranges the 2D reads VRAM at: BG and OBJ of both engines. */
 static const u32 range2d[4][2] = {
     {0x06000000, 0x06080000}, {0x06200000, 0x06220000}, {0x06400000, 0x06440000}, {0x06600000, 0x06620000}};
 
-static void need_bank(bool *need, int b) {
-    for (u32 o = bank_offset[b]; o < bank_offset[b] + bank_size[b]; o += VPAGE_SIZE) need[o >> PAGE_SHIFT] = true;
+static void need_bank(u8 *need, int b, int engine) {
+    for (u32 o = bank_offset[b]; o < bank_offset[b] + bank_size[b]; o += VPAGE_SIZE) need[o >> PAGE_SHIFT] |= (u8)(1 << engine);
 }
 
 /* At the VBlank, before the game changes anything: what frame `fr` will be drawn from. */
 static void snapshot(const FrameRegs *fr) {
     u64 t0 = host_ticks();
-    bool need[sizeof g_vram >> PAGE_SHIFT];
+    u8 need[sizeof g_vram >> PAGE_SHIFT];   /* bit e: engine e reads it */
     memset(need, 0, sizeof need);
-    memset(snap_page, 0, sizeof snap_page);
+    static bool ready;
+    mem_changed[0] = mem_changed[1] = !ready || memcmp(snap_cnt, g_vramcnt, sizeof snap_cnt) != 0;
+    ready = true;
     for (int r = 0; r < 4; r++)
         for (u32 a = range2d[r][0]; a < range2d[r][1]; a += VPAGE_SIZE) {
             u32 k = (a >> PAGE_SHIFT) - VPAGE_FIRST;
             u8 *p = g_rpage[a >> PAGE_SHIFT];
             if (p >= g_vram && p < g_vram + sizeof g_vram) {
                 u32 off = (u32)(p - g_vram);
-                need[off >> PAGE_SHIFT] = true;
-                snap_page[k] = snap_vram + off;
-            } else {
-                snap_page[k] = p;   /* (nothing mapped) */
-            }
+                need[off >> PAGE_SHIFT] |= (u8)(1 << (r & 1));
+                p = snap_vram + off;
+            }   /* (else nothing mapped) */
+            if (snap_page[k] != p) mem_changed[r & 1] = true;
+            snap_page[k] = p;
         }
     /* extended palettes (bg_ext_palette, obj_ext_palette) */
     for (int b = 4; b <= 8; b++) {
         int mst = g_vramcnt[b] & 0x87;
         bool ext = (b <= 6 && (mst == 0x84 || mst == 0x85)) || (b == 7 && mst == 0x82) || (b == 8 && mst == 0x83);
-        if (ext) need_bank(need, b);
+        if (ext) need_bank(need, b, b >= 7);
     }
     /* the VRAM displayed directly (display mode 2 of engine A) */
     for (int line = 0; line < 192; line++) {
         u32 d = fr->lines[line].regs[0][0] | (u32)fr->lines[line].regs[0][1] << 16;
-        if (((d >> 16) & 3) == 2) need_bank(need, (int)((d >> 18) & 3));
+        if (((d >> 16) & 3) == 2) need_bank(need, (int)((d >> 18) & 3), 0);
     }
     u32 bytes = 0;
     for (u32 k = 0; k < sizeof need; k++)
         if (need[k]) {
-            memcpy(snap_vram + (k << PAGE_SHIFT), g_vram + (k << PAGE_SHIFT), VPAGE_SIZE);
+            if (copy_page(snap_vram + (k << PAGE_SHIFT), g_vram + (k << PAGE_SHIFT)))
+                for (int e = 0; e < 2; e++) mem_changed[e] |= (need[k] >> e) & 1;
             bytes += VPAGE_SIZE;
         }
+    for (int e = 0; e < 2; e++) {
+        if (memcmp(snap_pal + 0x400 * e, g_palette + 0x400 * e, 0x400)) mem_changed[e] = true;
+        find_objs(e);
+    }
     memcpy(snap_pal, g_palette, sizeof snap_pal);
     memcpy(snap_oam, g_oam, sizeof snap_oam);
     memcpy(snap_cnt, g_vramcnt, sizeof snap_cnt);
@@ -942,6 +1191,9 @@ static Thread worker;
 
 static void worker_main(void *arg) {
     (void)arg;
+#if defined(__3DS__) && defined(DQIX_DEBUG)
+    platform_note_exceptions();
+#endif
     for (;;) {
         u32 done = frames_done;
         if (done == __atomic_load_n(&frames_handed, __ATOMIC_ACQUIRE)) {
@@ -958,13 +1210,28 @@ static void worker_main(void *arg) {
             draw_line(fr, line);
             if ((line & 7) == 7 && !fr->skip) platform_lines(line + 1);
         }
+        if (g_direct3d && !fr->skip) {
+            g_overlay.over_first = 192;
+            g_overlay.over_end = 0;
+            u8 has = 0;
+            for (int line = 0; line < 192; line++) {
+                has |= over_has[line];
+                if (!(over_has[line] & OVER_ANY)) continue;
+                if (line < g_overlay.over_first) g_overlay.over_first = line;
+                g_overlay.over_end = line + 1;
+            }
+            g_overlay.sees_3d = has & OVER_SEEN;
+            g_overlay.blends_3d = has & OVER_BLENDS;
+        }
         if (!fr->skip) {
             g_core2_2d = C2_2D_PICTURES;
             platform_pictures(top);
         }
         worker_ticks += svcGetSystemTick() - t0;
+        const bool drawn = !fr->skip;   /* (fr is the game's again from here) */
         __atomic_store_n(&frames_done, done + 1, __ATOMIC_RELEASE);
         LightEvent_Signal(&done_ev);
+        if (drawn) platform_pictures_second(top);
     }
 }
 #endif
@@ -984,6 +1251,8 @@ void gpu2d_init(void) {
     svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
     /* below the 3D's thread on the same core (render3d.c): a frame the 2D cannot draw in time
      * makes the game wait at the next VBlank, and the one after goes undrawn (gpu2d_may_skip) */
+    /* (not on the second core: with the 40 % of its time the application gets, in slices, a frame
+     * took more than 33 ms) */
     worker = threadCreate(worker_main, NULL, 0x4000, prio, 2, true);
     async = worker != NULL;
     LOGI("gpu2d", "%s", async ? "2D dessinée sur le troisième cœur, pendant que le jeu calcule l'image suivante"
@@ -1073,6 +1342,7 @@ void gpu2d_after_present(void) {
 /* The screens get, at this VBlank, a frame that was drawn (not skipped). */
 bool gpu2d_shown_drawn(void) { return shown_drawn; }
 bool gpu2d_shown_new_3d(void) { return shown_new_3d; }
+bool gpu2d_drawing_new_3d(void) { return new_3d; }   /* (from the thread that draws) */
 
 /* The frame just taken was drawn: the next one may be skipped (never two in a row), if the
  * drawing is what holds the game back. */

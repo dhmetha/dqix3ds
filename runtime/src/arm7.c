@@ -82,14 +82,33 @@ static bool card_expect_arg;
 static u8 *save;
 static u32 save_size;
 
+/* The game writes its save a page at a time, hundreds of them one after the other: the file is
+ * written once, when it is done (rewritten for each page, a save stopped the game for 6 seconds). */
+#define SAVE_QUIET 8      /* frames without a write */
+#define SAVE_LATEST 60    /* ... or since the first one */
+static bool save_dirty;
+static u64 save_first, save_last;
+
+static void save_changed(void) {
+    if (!save_dirty) save_first = g_frame;
+    save_dirty = true;
+    save_last = g_frame;
+}
+
 static void save_flush(void) {
+    save_dirty = false;
     FILE *f = fopen(save_write_path, "wb");
     if (!f || fwrite(save, 1, save_size, f) != save_size) LOGE("save", "écriture de %s impossible", save_write_path);
     if (f) fclose(f);
 }
 
+void arm7_save_now(void) {
+    if (save_dirty) save_flush();
+}
+
 /* From now on the save is written to `path` (the player's own file is left as it is). */
 void arm7_redirect_save(const char *path) {
+    arm7_save_now();   /* (what was saved before is the player's) */
     snprintf(save_write_path, sizeof save_write_path, "%s", path);
     if (save) save_flush();
     LOGW("save", "la partie s'enregistre désormais dans %s", path);
@@ -135,7 +154,7 @@ static u32 card_request(u32 req) {
     case CARD_REQ_PROGRAM_BACKUP:
         if (!save_range(dest, len)) return CARD_RESULT_FAILURE;
         for (u32 i = 0; i < len; i++) save[dest + i] = (u8)RD8(src + i);
-        save_flush();
+        save_changed();
         LOGD("save", "écriture %08X -> %05X+%X", src, dest, len);
         /* DQIX: the header of the quick save (0x8010), whose flags the game clears when it is
          * resumed, as on a DS; then a restart of the game loses what was played since */
@@ -161,13 +180,13 @@ static u32 card_request(u32 req) {
         u32 start = unit ? dest / unit * unit : dest;
         if (!save_range(start, unit)) return CARD_RESULT_FAILURE;
         memset(save + start, 0xFF, unit);
-        save_flush();
+        save_changed();
         return CARD_RESULT_SUCCESS;
     }
     case CARD_REQ_ERASE_CHIP_BACKUP:
         if (save) {
             memset(save, 0xFF, save_size);
-            save_flush();
+            save_changed();
         }
         return CARD_RESULT_SUCCESS;
     case CARD_REQ_READ_STATUS:
@@ -265,6 +284,7 @@ static void snd_vblank(void);
 
 /* Once per frame, at the start of VBlank. */
 void arm7_vblank(void) {
+    if (save_dirty && (g_frame - save_last >= SAVE_QUIET || g_frame - save_first >= SAVE_LATEST)) save_flush();
     buttons_xy_update();
     snd_vblank();
     if (tp_auto) {

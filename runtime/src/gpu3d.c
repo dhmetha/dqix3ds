@@ -69,7 +69,7 @@ typedef struct {
 typedef struct {
     Mtx proj, pos, vec, tex, clip;
     Mtx proj_stack, tex_stack, pos_stack[32], vec_stack[32];
-    bool clip_dirty;
+    bool clip_dirty, clip_new;   /* clip_new: worked out again since the last vertex */
     StackState st;
     s32 pos_result[4];
     s16 vec_result[3];
@@ -150,6 +150,7 @@ static void update_clip(Matrices *m) {   /* clip = pos x proj */
         }
     memcpy(m->clip, r, sizeof r);
     m->clip_dirty = false;
+    m->clip_new = true;
 }
 
 static inline const s32 *clip_of(Matrices *m) {
@@ -340,9 +341,24 @@ static int outcode(const GxVertex *v) {
     return c;
 }
 
-/* Distance of a vertex to a plane of the view volume (>= 0 inside). */
+/* How far the polygons of the scene are kept beyond the DS's edges, in quarters of w: a wide picture
+ * goes on to x = 1.25 w; with g_direct3d a margin on all sides, for the pictures halfway between
+ * two frames (what comes in by an edge is already there), the GPU clipping to the picture. */
+static int keep_x = 5, keep_y = 4;
+
+static int outcode_wide(const GxVertex *v) {
+    s64 x4 = (s64)v->x * 4, y4 = (s64)v->y * 4, wx = (s64)v->w * keep_x, wy = (s64)v->w * keep_y;
+    return (outcode(v) & ~15) | (x4 < -wx ? 1 : 0) | (x4 > wx ? 2 : 0) | (y4 < -wy ? 4 : 0) | (y4 > wy ? 8 : 0);
+}
+
+/* Distance of a vertex to a plane of the view volume (>= 0 inside); planes 6 to 9: the
+ * first four of outcode_wide() (in 1/4: only the ratio of two distances counts). */
 static s64 plane_dist(const GxVertex *v, int plane) {
     switch (plane) {
+    case 6: return (s64)v->w * keep_x + (s64)v->x * 4;
+    case 7: return (s64)v->w * keep_x - (s64)v->x * 4;
+    case 8: return (s64)v->w * keep_y + (s64)v->y * 4;
+    case 9: return (s64)v->w * keep_y - (s64)v->y * 4;
     case 0: return (s64)v->w + v->x;
     case 1: return (s64)v->w - v->x;
     case 2: return (s64)v->w + v->y;
@@ -371,6 +387,7 @@ static GxVertex vlerp(const GxVertex *a, const GxVertex *b, s64 da, s64 db) {
     r.g = (u8)lerp(a->g, b->g, f);
     r.b = (u8)lerp(a->b, b->b, f);
     r.pad = 0;
+    r.group = a->group;
     return r;
 }
 
@@ -386,12 +403,76 @@ static int clip_plane(GxVertex *out, const GxVertex *in, int n, int plane) {
     return m;
 }
 
+/* Clips the polygon in[n] (into a or b) to the planes of `codes` (outcode() bits), the left and
+ * right ones those of a wide picture when `wide`; returns the result, *n its vertex count. */
+static GxVertex *clip_polygon(GxVertex *in, int *n, int codes, bool wide, GxVertex *a, GxVertex *b) {
+    GxVertex *cur = in, *other = a;
+    for (int plane = 0; plane < 6 && *n >= 3; plane++) {
+        if (!(codes & (1 << plane))) continue;
+        *n = clip_plane(other, cur, *n, wide && plane < 4 ? plane + 6 : plane);
+        GxVertex *t = cur;
+        cur = other;
+        other = t == in ? b : t;
+    }
+    return cur;
+}
+
 /* The screen row of a vertex, for the order of the translucent polygons. */
 static int screen_row(const GxVertex *v) {
     if (v->w <= 0) return 0;
     int y1 = (viewport >> 8) & 0xFF, y2 = viewport >> 24;
     float h = (float)(y2 - y1 + 1);
     return 191 - (int)(((float)v->y + (float)v->w) * h / (2.0f * (float)v->w)) - y1;
+}
+
+/* An orthographic polygon across the DS's whole width, in a wide picture (a backdrop, something
+ * over the whole screen): its vertices on the left and right edges go out to the wide picture's,
+ * its colour, texture coordinates and depth carried on as they vary across it (one w for all its
+ * vertices: they vary linearly with x and y). */
+static void widen_across(GxVertex *v, int n) {
+    int left = 0, right = 0;
+    for (int i = 0; i < n; i++) {
+        s32 tol = (v[i].w >> 10) + 2;   /* (1/8 pixel: clipped vertices) */
+        left += v[i].x <= -v[i].w + tol;
+        right += v[i].x >= v[i].w - tol;
+    }
+    if (!left || !right) return;
+    /* the slopes along x, from the vertices spanning the largest triangle with the first */
+    double best = 0, det = 0;
+    int i1 = 0, i2 = 0;
+    for (int a = 1; a < n; a++)
+        for (int b = a + 1; b < n; b++) {
+            double d = (double)(v[a].x - v[0].x) * (v[b].y - v[0].y) - (double)(v[b].x - v[0].x) * (v[a].y - v[0].y);
+            if (d * d > best) best = d * d, det = d, i1 = a, i2 = b;
+        }
+    if (best < 1.0) return;
+    double dy1 = v[i1].y - v[0].y, dy2 = v[i2].y - v[0].y;
+#define SLOPE(f) (((double)(v[i1].f - v[0].f) * dy2 - (double)(v[i2].f - v[0].f) * dy1) / det)
+    double kz = SLOPE(z), ks = SLOPE(s), kt = SLOPE(t), kr = SLOPE(r), kg = SLOPE(g), kb = SLOPE(b);
+#undef SLOPE
+    for (int i = 0; i < n; i++) {
+        s32 tol = (v[i].w >> 10) + 2, to;
+        if (v[i].x <= -v[i].w + tol) to = -(s32)(((s64)v[i].w * 5) >> 2);
+        else if (v[i].x >= v[i].w - tol) to = (s32)(((s64)v[i].w * 5) >> 2);
+        else continue;
+        double d = (double)to - v[i].x;
+        v[i].x = to;
+        v[i].z += (s32)(kz * d);
+        v[i].s += (s32)(ks * d);
+        v[i].t += (s32)(kt * d);
+        double r = v[i].r + kr * d, g = v[i].g + kg * d, b = v[i].b + kb * d;
+        v[i].r = (u8)(r < 0 ? 0 : r > 63 ? 63 : r + 0.5);
+        v[i].g = (u8)(g < 0 ? 0 : g > 63 ? 63 : g + 0.5);
+        v[i].b = (u8)(b < 0 ? 0 : b > 63 ? 63 : b + 0.5);
+    }
+}
+
+/* A list to build the next frame into: for a wide picture when the 3D shows on the top screen
+ * (POWCNT1 bit 15; read as it is, also from the geometry's thread: only the picture depends on it). */
+static GxList *new_list(void) {
+    GxList *l = render3d_new_list();
+    l->wide = g_wide3d && (*io_regs16(0x304) & 0x8000);
+    return l;
 }
 
 static void polygon(const GxVertex *const *vs, int n) {
@@ -414,30 +495,55 @@ static void polygon(const GxVertex *const *vs, int n) {
     bool front = det >= 0;
     if (!(attr_cur & (front ? 0x80u : 0x40u))) return;
 
-    int code_or = 0, code_and = 0x3F;
+    /* a wide picture: the scene's polygons (perspective, the whole width) are kept as far as its
+     * own edges, the DS's clipping only counted (what the game reads) */
+    const s32 *cm = (list->wide || g_direct3d) && (viewport & 0x00FF00FFu) == 0x00FF0000u ? clip_of(&E) : NULL;
+    const bool wide = cm && (cm[3] | cm[7] | cm[11]) != 0;
+    if (g_direct3d) {
+        keep_x = list->wide ? 6 : 5;
+        keep_y = 5;
+    }
+    int code_or = 0, code_and = 0x3F, wide_or = 0, wide_and = 0x3F;
     for (int i = 0; i < n; i++) {
         int c = outcode(vs[i]);
         code_or |= c;
         code_and &= c;
+        if (wide) {
+            c = outcode_wide(vs[i]);
+            wide_or |= c;
+            wide_and &= c;
+        }
     }
-    if (code_and) return;                                     /* wholly outside */
-    if ((code_or & 32) && !(attr_cur & (1u << 12))) return;   /* crosses the far plane: not drawn */
+    const bool far_cut = (code_or & 32) && !(attr_cur & (1u << 12));   /* crosses the far plane: not drawn */
+    const bool ds_in = !code_and && !far_cut;                        /* (code_and: wholly outside) */
+    if (!ds_in && !(wide && !wide_and && !far_cut)) return;
 
-    GxVertex a[12], b[12];
-    for (int i = 0; i < n; i++) a[i] = *vs[i];
-    GxVertex *cur = a, *other = b;
-    for (int plane = 0; plane < 6 && n >= 3; plane++) {
-        if (!(code_or & (1 << plane))) continue;
-        n = clip_plane(other, cur, n, plane);
-        GxVertex *t = cur;
-        cur = other;
-        other = t;
+    GxVertex in[12], a[12], b[12], wa[12], wb[12];
+    for (int i = 0; i < n; i++) in[i] = *vs[i];
+    int n_ds = 0;
+    GxVertex *ds = NULL;
+    if (ds_in) {
+        n_ds = n;
+        ds = clip_polygon(in, &n_ds, code_or, false, a, b);
     }
-    if (n < 3) return;
-    if (list->np >= GX_MAX_POLYS || list->nv + (u32)n > GX_MAX_VERTS) {
-        list_full = true;
-        return;
+    int n_keep = n_ds;
+    GxVertex *keep = ds;
+    if (wide && (!ds_in || (code_or & (keep_y > 4 ? 15 : 3)))) {   /* (otherwise the DS's clipping gives the same) */
+        n_keep = n;
+        keep = clip_polygon(in, &n_keep, wide_or, true, wa, wb);
     }
+    if (n_ds >= 3) {
+        if (list->ds_np >= GX_MAX_POLYS || list->ds_nv + (u32)n_ds > GX_MAX_VERTS) {
+            list_full = true;
+            return;
+        }
+        list->ds_np++;
+        list->ds_nv += (u32)n_ds;
+    }
+    if (n_keep < 3 || list->np >= GX_LIST_POLYS || list->nv + (u32)n_keep > GX_MAX_VERTS) return;
+    GxVertex *cur = keep;
+    n = n_keep;
+    if (cm && !wide && list->wide) widen_across(cur, n);   /* (orthographic: only what spans the DS's whole width goes on; its rows stay) */
 
     GxPolygon *p = &list->p[list->np++];
     p->attr = attr_cur;
@@ -451,10 +557,11 @@ static void polygon(const GxVertex *const *vs, int n) {
     memcpy(&list->v[list->nv], cur, (size_t)n * sizeof *cur);
     list->nv += (u32)n;
     p->ymin = p->ymax = 0;
-    if (p->translucent) {
+    if (p->translucent) {   /* (the rows of the DS's polygon, for the DS's order) */
+        const GxVertex *rv = n_ds >= 3 ? ds : cur;
         int ymin = 1 << 30, ymax = -(1 << 30);
-        for (int i = 0; i < n; i++) {
-            int y = screen_row(&cur[i]);
+        for (int i = 0; i < (n_ds >= 3 ? n_ds : n); i++) {
+            int y = screen_row(&rv[i]);
             if (y < ymin) ymin = y;
             if (y > ymax) ymax = y;
         }
@@ -484,6 +591,24 @@ static void vertex(s32 x, s32 y, s32 z) {
     v.g = cur_g;
     v.b = cur_b;
     v.pad = 0;
+    v.group = 0;
+    if (g_direct3d) {
+        if (E.clip_new || !list->ng) {
+            E.clip_new = false;
+            if (list->ng < GX_GROUPS) {
+                GxGroup *g = &list->g[list->ng++];
+                memcpy(g->m, clip, sizeof g->m);
+                g->key = 0x811C9DC5u;
+                g->verts = 0;
+            } else {
+                list->g[GX_GROUPS - 1].key = 0;   /* (mixed: not matched) */
+            }
+        }
+        GxGroup *g = &list->g[list->ng - 1];
+        g->key = (g->key ^ ((u32)x + (u32)y * 0x9E3779B1u + (u32)z * 0x85EBCA6Bu)) * 16777619u;
+        g->verts++;
+        v.group = list->ng - 1;
+    }
 
     prim[prim_n++] = v;
     const GxVertex *vs[4];
@@ -642,7 +767,7 @@ static void execute(u32 cmd, const u32 *p) {
         list->swap = p[0] & 3;
         if (pending) render3d_drop_list(pending);
         pending = list;
-        list = render3d_new_list();
+        list = new_list();
         list_full = false;
         break;
     case 0x60: viewport = p[0]; break;
@@ -985,7 +1110,7 @@ void gpu3d_init(void) {
     memcpy(E.tex, identity, sizeof(Mtx));
     E.clip_dirty = true;
     render3d_init();
-    list = render3d_new_list();
+    list = new_list();
     async_start();
 }
 
@@ -1049,7 +1174,7 @@ void gpu3d_gxstat_write(u32 value) {
 
 u32 gpu3d_ram_count(void) {
     gx_sync();
-    return (list->np & 0xFFF) | (list->nv & 0x1FFF) << 16;
+    return (list->ds_np & 0xFFF) | (list->ds_nv & 0x1FFF) << 16;
 }
 
 static u32 result_word(Matrices *m, u32 off) {

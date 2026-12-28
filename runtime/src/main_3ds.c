@@ -33,6 +33,7 @@
 #include <time.h>
 
 #include "dispatch.h"
+#include "gx.h"
 #include "platform.h"
 #include "sampler.h"
 
@@ -137,7 +138,44 @@ static void to_ascii(const char *in, char *out, size_t size) {
 static bool show_log;
 static bool video_on;           /* the game has drawn at least one frame */
 static char status_text[64] = "";
-static int full_clears = 2;     /* screens to clear whole (both buffers), after a change of layout */
+static int full_clears = 3;     /* screens to clear whole (all the buffers), after a change of layout */
+
+/* Three buffers for each screen. A picture handed over goes on at the screen's next VBlank: until
+ * then the one before is still being shown, and with the two of libctru's gfx the next picture was
+ * drawn over it (pieces of two pictures at once, whatever moved shook). */
+static u16 *screen_buf[2][3];
+static u8 buf_front[2] = {0, 0}, buf_next[2] = {1, 1}, buf_back[2] = {2, 2}, buf_reg[2];
+
+static size_t screen_bytes(int s) { return (s ? 320 : 400) * 240 * sizeof(u16); }
+
+static void screens_init(void) {
+    for (int s = 0; s < 2; s++)
+        for (int i = 0; i < 3; i++) {
+            screen_buf[s][i] = linearAlloc(screen_bytes(s));
+            if (!screen_buf[s][i]) svcBreak(USERBREAK_PANIC);
+            memset(screen_buf[s][i], 0, screen_bytes(s));
+        }
+}
+
+static u16 *screen_back(int s) { return screen_buf[s][buf_back[s]]; }
+
+static void screens_swap(void) {
+    for (int s = 0; s < 2; s++) {
+        const u8 fresh = buf_back[s];
+        u16 *fb = screen_buf[s][fresh];
+        GSPGPU_FlushDataCache(fb, screen_bytes(s));
+        /* as gfxSwapBuffers: RGB565, no DMA from the VRAM, the top screen without its second eye */
+        bool replaced = gspPresentBuffer(s, buf_reg[s] ^= 1, fb, fb, 240 * sizeof(u16), GSP_RGB565_OES | 0x100 | (s ? 0 : 0x40));
+        if (replaced) {   /* the one before was never shown: free again */
+            buf_back[s] = buf_next[s];
+        } else {
+            buf_back[s] = buf_front[s];
+            buf_front[s] = buf_next[s];
+        }
+        buf_next[s] = fresh;
+    }
+}
+
 static char error_text[3][64];
 static bool error_red;          /* error_text[0] is an error (red) */
 static bool closing;            /* closed from the HOME menu: leave at once */
@@ -277,6 +315,69 @@ static void scaled_row(LaneRows *lr, int v, u16 *out) {
     }
 }
 
+/* The DS pixel nearest the middle of pixel u of the enlarged picture (0, 1, 2, 2, 3 in each 5). */
+static inline int nearest_ds(int u) { return (4 * u + 2) / 5; }
+
+static u64 native_px;   /* pixels of the 3D drawn at the screens' size shown, for the log */
+
+/* Output row v of the screen that shows engine A, when the 3D was drawn at the screens' size
+ * (render3d_hires; h: the DS's view in its row v, SCALED_W pixels): that 3D where the DS picture
+ * shows the 3D as it is (g_pure3d), the enlarged picture elsewhere. Gives the row to copy: the 3D's
+ * own row when the whole line is 3D. */
+static const u16 *row_with_3d(LaneRows *lr, int v, const u16 *h, u16 *out) {
+    int ry = nearest_ds(v);
+    int kind = g_pure3d_line[ry];
+    if (kind == 2) {
+        native_px += SCALED_W;
+        return h;
+    }
+    scaled_row(lr, v, out);
+    if (kind == 1) {
+        const u8 *m = &g_pure3d[ry * 256];
+        for (int g = 0; g < 64; g++, m += 4, h += 5, out += 5) {
+            if (m[0]) out[0] = h[0], native_px++;
+            if (m[1]) out[1] = h[1], native_px++;
+            if (m[2]) out[2] = h[2], out[3] = h[3], native_px += 2;
+            if (m[3]) out[4] = h[4], native_px++;
+        }
+        out -= SCALED_W;
+    }
+    return out;
+}
+
+/* An RGB565 colour brighter (mode 1) or darker (2) by f/16, as the DS's brightness effects. */
+static inline u16 fade565(u16 c, u32 mode, u32 f) {
+    u32 r = c >> 11, g = (c >> 5) & 63, b = c & 31;
+    if (mode == 1) r += ((31 - r) * f) >> 4, g += ((63 - g) * f) >> 4, b += ((31 - b) * f) >> 4;
+    else r -= (r * f) >> 4, g -= (g * f) >> 4, b -= (b * f) >> 4;
+    return (u16)(r << 11 | g << 5 | b);
+}
+
+/* Row v of the sides of a wide top screen (WIDE_X columns each): the 3D drawn beyond the DS's
+ * edges (hrow: its row, WIDE_W pixels), shown as the DS picture shows the 3D at its first and
+ * last pixels (g_side3d): as it is, with the same brightness effects, or not at all (black). */
+static void side_rows(int v, const u16 *hrow, u16 *left, u16 *right) {
+    u32 s = g_side3d[nearest_ds(v)];
+    u32 mm = (s >> 16) & 3, mf = (s >> 18) & 31;   /* master brightness */
+    for (int k = 0; k < 2; k++) {
+        u32 how = (s >> (2 * k)) & 3, fm = how == 2 ? (s >> 8) & 3 : 0, fe = (s >> 10) & 31;
+        const u16 *src = hrow + (k ? WIDE_X + SCALED_W : 0);
+        u16 *out = k ? right : left;
+        if (!how) {
+            memset(out, 0, WIDE_X * sizeof *out);
+        } else if (!fm && !mm) {
+            memcpy(out, src, WIDE_X * sizeof *out);
+        } else {
+            for (int u = 0; u < WIDE_X; u++) {
+                u16 c = src[u];
+                if (fm) c = fade565(c, fm, fe);
+                if (mm) c = fade565(c, mm, mf);
+                out[u] = c;
+            }
+        }
+    }
+}
+
 /* A DS picture enlarged into a framebuffer from column x0, two rows at a time (one 32-bit write
  * for both, as in draw_picture). */
 static void scale_picture(u16 *fb, int x0, const u16 *pic) {
@@ -314,7 +415,7 @@ static int scale_engine;               /* the top engine of the frame being enla
 static volatile int lines_done;        /* lines of that frame drawn by the 2D thread */
 static bool frame_scaled;              /* (2D thread) this frame goes to the scaler */
 static u64 scale_ticks;                /* for the log (debug build) */
-static u32 scale_count, scale_late;
+static u32 scale_count, scale_late, scale_wide;
 
 static inline s64 ticks_to_ns(u64 t) { return (s64)(t * 1000000 / (u64)(TICKS_PER_SECOND / 1000)); }
 
@@ -335,19 +436,60 @@ static void scale_set(int state) {
     LightLock_Unlock(&scale_lock);
 }
 
-/* Until `need` lines are drawn: false if the 2D thread stopped giving any (50 ms). */
+/* Until `need` lines are drawn: false if the 2D thread stopped giving any (50 ms). The event may
+ * still be set by lines seen already (the frame before's last ones): waking up without a new line
+ * means nothing, only the timeout does. */
 static bool lines_wait(int need) {
-    while (__atomic_load_n(&lines_done, __ATOMIC_ACQUIRE) < need) {
-        int before = lines_done;
-        LightEvent_WaitTimeout(&scale_more, 50000000);
-        if (__atomic_load_n(&lines_done, __ATOMIC_ACQUIRE) == before && before < need) return false;
-    }
+    while (__atomic_load_n(&lines_done, __ATOMIC_ACQUIRE) < need)
+        if (LightEvent_WaitTimeout(&scale_more, 50000000) && __atomic_load_n(&lines_done, __ATOMIC_ACQUIRE) < need) return false;
     return true;
+}
+
+/* The source rows output row v reads: from src_first(v) to src_end(v), excluded. */
+static inline int src_first(int v) { return (v / 5) * 4 + phase_row[v % 5]; }
+static inline int src_end(int v) { return src_first(v) + (phase_weight[v % 5] < 32 ? 2 : 1); }
+
+/* Rows v0 to v0+15 (rows[0] to rows[15]) of a picture `width` pixels wide into a framebuffer from
+ * `base` (its first column): the screens' framebuffers are column after column, 240 pixels each,
+ * bottom row first; 16 rows are one cache line (32 bytes) of each column, written at once. */
+static void write_block(u16 *base, int v0, const u16 *const *rows, int width) {
+    u32 *d = (u32 *)(void *)(base + 224 - v0);
+    for (int u = 0; u < width; u++, d += 120) {
+        d[0] = rows[15][u] | (u32)rows[14][u] << 16;
+        d[1] = rows[13][u] | (u32)rows[12][u] << 16;
+        d[2] = rows[11][u] | (u32)rows[10][u] << 16;
+        d[3] = rows[9][u] | (u32)rows[8][u] << 16;
+        d[4] = rows[7][u] | (u32)rows[6][u] << 16;
+        d[5] = rows[5][u] | (u32)rows[4][u] << 16;
+        d[6] = rows[3][u] | (u32)rows[2][u] << 16;
+        d[7] = rows[1][u] | (u32)rows[0][u] << 16;
+    }
+}
+
+/* What each back buffer holds: the DS picture its 320x240 middle was enlarged from (the screens
+ * alternate two buffers each). The rows whose source did not change since are left as they are. */
+typedef struct {
+    u16 *fb;
+    bool valid;
+    u16 src[192 * 256];
+} Held;
+static Held held[2][3];
+static volatile bool fb_dirty;   /* present() drew into the back buffers itself */
+static u64 blocks_done, blocks_kept;   /* for the log */
+
+static Held *held_for(int s, u16 *fb) {
+    Held *h = held[s];
+    for (int i = 0; i < 3; i++)
+        if (h[i].fb == fb) return &h[i];
+    Held *o = !h[0].fb ? &h[0] : !h[1].fb ? &h[1] : &h[2];
+    o->fb = fb;
+    o->valid = false;
+    return o;
 }
 
 static void scale_main(void *arg) {
     (void)arg;
-    u16 r0[SCALED_W], r1[SCALED_W];
+    static u16 rowbuf[16][SCALED_W], sl[16][WIDE_X], sr[16][WIDE_X];
     for (;;) {
         LightEvent_Wait(&scale_go);
         LightLock_Lock(&scale_lock);
@@ -356,67 +498,326 @@ static void scale_main(void *arg) {
         LightLock_Unlock(&scale_lock);
         if (!work) continue;
         u64 t0 = svcGetSystemTick(), waited = 0;
-        u16 w, h;
-        u16 *fb[2] = {(u16 *)gfxGetFramebuffer(GFX_TOP, GFX_LEFT, &w, &h),
-                      (u16 *)gfxGetFramebuffer(GFX_BOTTOM, GFX_LEFT, &w, &h)};
-        memset(fb[0], 0, TOP_SX * 240 * 2);   /* the bands of the top screen */
-        memset(fb[0] + (TOP_SX + SCALED_W) * 240, 0, (400 - TOP_SX - SCALED_W) * 240 * 2);
+        u16 *fb[2] = {screen_back(0),
+                      screen_back(1)};
+        Held *hd[2] = {held_for(0, fb[0]), held_for(1, fb[1])};
+        if (fb_dirty) {
+            fb_dirty = false;
+            for (int i = 0; i < 6; i++) held[i / 3][i % 3].valid = false;
+        }
         LaneRows lr[2] = {{.pic = g_screen[top], .id = {-1, -1, -1}}, {.pic = g_screen[top ^ 1], .id = {-1, -1, -1}}};
-        bool whole = true;
-        for (int v = 0; v < 240 && whole; v += 2) {
-            /* the source rows output rows v and v+1 read */
-            int need = ((v + 1) / 5) * 4 + phase_row[(v + 1) % 5] + (phase_weight[(v + 1) % 5] < 32 ? 2 : 1);
+        const int s3d = top == 0 ? 0 : 1;   /* the screen engine A (the 3D) is on */
+        const u16 *hr = NULL;
+        int hw = HIRES_W;
+        bool whole = true, wide = false;
+        for (int v0 = 0; v0 < 240 && whole; v0 += 16) {
+            int need = src_end(v0 + 15);   /* the source rows of output rows v0 to v0+15 */
             if (lines_done < need) {
                 u64 w0 = svcGetSystemTick();
                 whole = lines_wait(need);
                 waited += svcGetSystemTick() - w0;
+                if (!whole) break;
             }
-            for (int s = 0; s < 2 && whole; s++) {
-                scaled_row(&lr[s], v, r0);
-                scaled_row(&lr[s], v + 1, r1);
-                u16 *col = fb[s] + (s ? 0 : TOP_SX) * 240 + 238 - v;
-                for (int u = 0; u < SCALED_W; u++, col += 240) *(u32 *)(void *)col = r1[u] | (u32)r0[u] << 16;
+            if (v0 == 0) {   /* (line 0 drawn: the frame's 3D picture is chosen) */
+                hr = render3d_hires(&hw);
+                wide = hr && hw == WIDE_W && s3d == 0;   /* the whole top screen */
+                scale_wide += wide;
+                if (!wide) {   /* the bands of the top screen */
+                    memset(fb[0], 0, TOP_SX * 240 * 2);
+                    memset(fb[0] + (TOP_SX + SCALED_W) * 240, 0, (400 - TOP_SX - SCALED_W) * 240 * 2);
+                }
+            }
+            if (wide) {   /* the sides */
+                const u16 *lp[16], *rp[16];
+                for (int k = 0; k < 16; k++) {
+                    side_rows(v0 + k, hr + (v0 + k) * WIDE_W, sl[k], sr[k]);
+                    lp[k] = sl[k];
+                    rp[k] = sr[k];
+                }
+                write_block(fb[0], v0, lp, WIDE_X);
+                write_block(fb[0] + (WIDE_X + SCALED_W) * 240, v0, rp, WIDE_X);
+            }
+            for (int s = 0; s < 2; s++) {
+                const bool with_3d = s == s3d && hr;
+                const int a = src_first(v0), e = need;
+                const u16 *src = lr[s].pic + a * 256;
+                const size_t bytes = (size_t)(e - a) * 256 * sizeof(u16);
+                blocks_done++;
+                /* (present() writes its text over the top rows and the bottom ones of the top screen) */
+                if (!with_3d && !(s == 0 && (v0 < 32 || v0 >= 208)) && hd[s]->valid &&
+                    !memcmp(hd[s]->src + a * 256, src, bytes)) {
+                    blocks_kept++;
+                    continue;
+                }
+                const u16 *rows[16];
+                const int dx = (hw - SCALED_W) / 2;   /* (the DS's view in a wide picture) */
+                for (int k = 0; k < 16; k++) {
+                    int v = v0 + k;
+                    if (with_3d) {
+                        rows[k] = row_with_3d(&lr[s], v, hr + v * hw + dx, rowbuf[k]);
+                    } else {
+                        scaled_row(&lr[s], v, rowbuf[k]);
+                        rows[k] = rowbuf[k];
+                    }
+                }
+                write_block(fb[s] + (s ? 0 : TOP_SX) * 240, v0, rows, SCALED_W);
+                if (!with_3d) memcpy(hd[s]->src + a * 256, src, bytes);
             }
         }
+        /* what the buffers hold: the picture enlarged, unless it was cut short or took the 3D drawn at their size */
+        for (int s = 0; s < 2; s++) hd[s]->valid = whole && !(s == s3d && hr);
         scale_ticks += svcGetSystemTick() - t0 - waited;
         scale_count++;
         scale_set(whole ? SC_DONE : SC_IDLE);
     }
 }
 
+static char scale_status[200] = "pas une New 3DS : images à la taille de la DS";   /* for the log (debug build) */
+
+/* The screens put together by the GPU (g_direct3d): this file is there while a start tries it, until
+ * the game has run for a few seconds. Found at a start, the one before stopped short: this one reads
+ * the pictures back instead (and the next one tries again). */
+static char direct_mark[sizeof data_dir + 16];
+static bool direct_trying;
+
+static void direct_proved(void) {
+    if (direct_trying) remove(direct_mark);
+    direct_trying = false;
+}
+
+#ifdef DQIX_DEBUG
+/* citro3d and libctru stop the program with svcBreak when they are misused, and the console then
+ * waits for someone to switch it off. The debug build notes where that was (arret.txt, put in the
+ * log by the next start) and starts again. */
+static void stop_path(char *out, size_t size) { snprintf(out, size, "%s/arret.txt", data_dir); }
+
+static void restart_now(void) {
+    aptSetChainloaderToSelf();
+    aptExit();
+    svcExitProcess();
+}
+
+/* A forbidden memory access: libctru runs this on the thread that did it, when it asked for it. */
+static void on_exception(ERRF_ExceptionInfo *info, CpuRegisters *regs) {
+    char path[sizeof data_dir + 16], state[300];
+    stop_path(path, sizeof path);
+    FILE *f = fopen(path, "w");
+    if (f) {
+        pica3d_state(state, sizeof state);
+        fprintf(f, "exception %d, coeur %d, pc %08lX, lr %08lX, adresse %08lX, trame %llu, %s", (int)info->type,
+                (int)svcGetProcessorID(), (unsigned long)regs->pc, (unsigned long)regs->lr, (unsigned long)info->far,
+                (unsigned long long)g_frame, state);
+        fclose(f);
+    }
+    restart_now();
+}
+
+void platform_note_exceptions(void) {
+    threadOnException(on_exception, RUN_HANDLER_ON_FAULTING_STACK, WRITE_DATA_TO_FAULTING_STACK);
+}
+
+void __wrap_svcBreak(UserBreakType reason) {
+    static bool once;
+    if (__atomic_exchange_n(&once, true, __ATOMIC_SEQ_CST))
+        for (;;) svcSleepThread(1000000000);
+    char path[sizeof data_dir + 16], state[300];
+    stop_path(path, sizeof path);
+    FILE *f = fopen(path, "w");
+    if (f) {
+        pica3d_state(state, sizeof state);
+        fprintf(f, "appel %08lX, coeur %d, raison %d, trame %llu, %s, pile", (unsigned long)(uintptr_t)__builtin_return_address(0),
+                (int)svcGetProcessorID(), (int)reason, (unsigned long long)g_frame, state);
+        const u32 *sp = (const u32 *)__builtin_frame_address(0);
+        for (int i = 0, n = 0; i < 200 && n < 24 && (((uintptr_t)(sp + i)) & 0xFFF || !i); i++)   /* (the stack's page: what follows may not exist) */
+            if (sp[i] >= 0x00100000 && sp[i] < 0x02000000) n++, fprintf(f, " %08lX", (unsigned long)sp[i]);
+        fclose(f);
+    }
+    restart_now();
+}
+
+static void stop_report(void) {
+    char path[sizeof data_dir + 16], text[900];
+    stop_path(path, sizeof path);
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    size_t n = fread(text, 1, sizeof text - 1, f);
+    text[n] = 0;
+    fclose(f);
+    remove(path);
+    LOGW("console", "la fois d'avant, arrêt brutal : %s", text);
+}
+#endif
+
+/* The share of the second core's time the console gives the application, in % (0: none). */
+static u32 second_core(Result *rc) {
+    u32 limit = 0;
+    *rc = APT_GetAppCpuTimeLimit(&limit);
+    if (R_SUCCEEDED(*rc) && limit >= 40) return limit;
+    static const u8 tries[] = {40, 35, 30, 25, 20, 15, 10};
+    for (unsigned i = 0; i < sizeof tries; i++)
+        if (R_SUCCEEDED(*rc = APT_SetAppCpuTimeLimit(tries[i]))) return tries[i];
+    return limit;
+}
+
 static void scale_start(void) {
     scaled_view = true;   /* (without the thread, the pictures are enlarged where they were drawn) */
-    u32 limit = 0;
-    if ((R_FAILED(APT_GetAppCpuTimeLimit(&limit)) || limit < 40) && R_FAILED(APT_SetAppCpuTimeLimit(40))) return;
-    LightEvent_Init(&scale_go, RESET_ONESHOT);
-    LightEvent_Init(&scale_more, RESET_ONESHOT);
     LightLock_Init(&scale_lock);
     CondVar_Init(&scale_cv);
+    snprintf(direct_mark, sizeof direct_mark, "%s/ecrans.essai", data_dir);
+    FILE *f = NULL;
+    if (file_exists(direct_mark)) {
+        LOGW("écran", "le démarrage d'avant s'est arrêté trop tôt : écrans composés sans la puce graphique cette fois");
+        remove(direct_mark);
+    } else {
+        f = fopen(direct_mark, "w");
+    }
+    direct_trying = f != NULL;
+    if (f) fclose(f);
+    if (direct_trying && pica3d_direct_init()) {
+        snprintf(scale_status, sizeof scale_status, "composés par la puce graphique, 3D à la taille des écrans");
+        return;
+    }
+    direct_proved();   /* (not used: nothing to watch) */
+    /* the second core: the console gives the application a share of its time, at most what the
+     * application's header allows (one thread there, no more) */
+    Result rc;
+    u32 limit = second_core(&rc);
+    if (!limit) {
+        snprintf(scale_status, sizeof scale_status, "le deuxième cœur n'est pas accordé (code %08lX) : images agrandies par "
+                 "le fil de la 2D, 3D en 256x192", (unsigned long)rc);
+        return;
+    }
+    LightEvent_Init(&scale_go, RESET_ONESHOT);
+    LightEvent_Init(&scale_more, RESET_ONESHOT);
     s32 prio = 0x30;
     svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
     scale_thread = threadCreate(scale_main, NULL, 0x4000, prio - 1, 1, true);
+    g_hires3d = scale_thread != NULL;   /* the 3D drawn at the screens' size (render3d.c), shown by the thread */
+    if (scale_thread)
+        snprintf(scale_status, sizeof scale_status, "images agrandies par un fil sur le deuxième cœur (%lu %% de son temps), "
+                 "3D à la taille des écrans", (unsigned long)limit);
+    else
+        snprintf(scale_status, sizeof scale_status, "pas de fil sur le deuxième cœur (%lu %% de son temps accordés) : images "
+                 "agrandies par le fil de la 2D, 3D en 256x192", (unsigned long)limit);
 }
+
+static int second_scene = -1;       /* the picture to show after a halfway one */
+static bool second_under, second_wide;
+static volatile u32 shown_at;       /* the refresh count when the last pictures were handed over */
+static unsigned long unseen;        /* pictures replaced before the screens showed them */
+static void draw_notes(u16 *top_fb);
+static void show_pictures(u16 *top_fb, u16 *bot_fb, bool new_3d);
+static void show_composed(u16 *top_fb, u16 *bot_fb, bool new_3d);
+static bool showing_second;       /* these are the second pictures of a frame */
 
 /* From the 2D thread (gpu2d.c), before the first line of a frame for the screens: the frame
  * before was shown (or replaced: it was late). */
 void platform_pictures_begin(int top_engine) {
     frame_scaled = false;
-    if (!scale_thread || show_log || !video_on || full_clears > 0) return;
+    if (!(scale_thread || g_direct3d) || show_log || !video_on || full_clears > 0) return;
     LightLock_Lock(&scale_lock);
-    int state = scale_wait_locked(SC_WORKING, SC_SHOWING, svcGetSystemTick() + (u64)(TICKS_PER_SECOND / 20));
-    if (state == SC_IDLE || state == SC_DONE) {
+    /* until the scaler has read the lines of the frame before (it reads them as they are drawn);
+     * a frame enlarged and not shown yet stays for the next VBlank: this one is then not enlarged
+     * (taken over, the frames finished late were never shown) */
+    int state = scale_wait_locked(SC_WORKING, SC_WORKING, svcGetSystemTick() + (u64)(TICKS_PER_SECOND / 20));
+    if (state == SC_IDLE) {
         scale_state = SC_WORKING;
         scale_engine = top_engine;
         __atomic_store_n(&lines_done, 0, __ATOMIC_RELEASE);
         frame_scaled = true;
     }
     LightLock_Unlock(&scale_lock);
-    if (frame_scaled) LightEvent_Signal(&scale_go);
+    if (frame_scaled && scale_thread) LightEvent_Signal(&scale_go);
+}
+
+/* The GPU puts the screens together (g_direct3d, pica3d.c), into the back buffers. */
+static void compose_screens(int top_engine) {
+    /* engine B's picture, for the GPU: only when it changed */
+    static bool pending = true;
+    const u16 *b = g_screen[1];
+    if (g_overlay.other_first < g_overlay.other_end) {
+        const u32 *src = (const u32 *)(const void *)b;   /* (two pixels at a time) */
+        u32 *dst = (u32 *)(void *)g_overlay.other;
+        for (int i = g_overlay.other_first * 128; i < g_overlay.other_end * 128; i++) {
+            u32 c = src[i], g = (c >> 5) & 0x001F001F;
+            dst[i] = (c & 0x001F001F) << 11 | g << 6 | ((g >> 4) & 0x00010001) << 5 | ((c >> 10) & 0x001F001F);
+        }
+        pending = true;
+        g_overlay.other_first = 192;
+        g_overlay.other_end = 0;
+    }
+    if (!frame_scaled) return;
+    g_overlay.other_changed = pending;
+    pending = false;
+    g_overlay.over_first &= ~3;   /* (whole groups of 4 lines: 5 on the screen) */
+    g_overlay.over_end = (g_overlay.over_end + 3) & ~3;
+    u16 *top_fb = screen_back(0);
+    u16 *bot_fb = screen_back(1);
+    bool see_under, wide;
+    int scene = render3d_scene(&see_under, &wide), mid = render3d_mid_scene();
+    /* the picture halfway from the frame before goes on first, this frame's at the next VBlank
+     * (platform_pictures_second) */
+    second_scene = -1;
+    if (mid >= 0 && scene >= 0) {
+        second_scene = scene;
+        second_under = see_under;
+        second_wide = wide;
+        scene = mid;
+    }
+    g_overlay.again = !g_overlay.over_new;
+    g_overlay.over_new = false;
+    pica3d_compose(scene, see_under, wide, top_engine, top_fb, bot_fb);
+    show_composed(top_fb, bot_fb, gpu2d_drawing_new_3d());
+}
+
+/* Pictures put together by the GPU go to the screens from here, not from the game's thread: that one
+ * reaches its own VBlank within a millisecond of the refresh, now before it, now after. Never before
+ * the pictures handed over last were seen (they would replace them): right after that refresh.
+ * Without a halfway picture (a menu, a cut), a game that draws its 3D every other frame gets one
+ * picture every two refreshes: ready now before a refresh, now after it, they would last one to three. */
+static void show_composed(u16 *top_fb, u16 *bot_fb, bool new_3d) {
+    static bool single;             /* the pictures before were alone too */
+    static u64 list_frame;
+    const u64 frame = render3d_last_list_frame();
+    const bool alone = new_3d && second_scene < 0 && !showing_second, slow = frame - list_frame == 2;
+    const u32 apart = alone && single && slow ? 2 : 1;
+    single = alone;
+    list_frame = frame;
+    draw_notes(top_fb);
+    u64 until = svcGetSystemTick() + (u64)(TICKS_PER_SECOND / 25);
+    while (pica3d_refreshes() - shown_at < apart && svcGetSystemTick() < until) svcSleepThread(300000);
+    shown_at = pica3d_refreshes();
+    show_pictures(top_fb, bot_fb, new_3d);
+    scale_set(SC_IDLE);
+}
+
+void platform_pictures_second(int top_engine) {
+    if (!g_direct3d || second_scene < 0) return;
+    int scene = second_scene;
+    second_scene = -1;
+    LightLock_Lock(&scale_lock);   /* until the first one is on its way to the screens */
+    u64 until = svcGetSystemTick() + (u64)(TICKS_PER_SECOND / 25);
+    while (scale_state != SC_IDLE && svcGetSystemTick() < until) {
+        LightLock_Unlock(&scale_lock);
+        svcSleepThread(200000);
+        LightLock_Lock(&scale_lock);
+    }
+    bool go = scale_state == SC_IDLE && !show_log && video_on && full_clears == 0;
+    if (go) scale_state = SC_WORKING;
+    LightLock_Unlock(&scale_lock);
+    if (!go) return;
+    g_overlay.again = true;
+    g_overlay.other_changed = false;
+    u16 *top_fb = screen_back(0), *bot_fb = screen_back(1);
+    pica3d_compose(scene, second_under, second_wide, top_engine, top_fb, bot_fb);
+    showing_second = true;
+    show_composed(top_fb, bot_fb, true);
+    showing_second = false;
 }
 
 /* ... as its lines are drawn: `done` of them. */
 void platform_lines(int done) {
-    if (!frame_scaled) return;
+    if (!frame_scaled || !scale_thread) return;
     __atomic_store_n(&lines_done, done, __ATOMIC_RELEASE);
     LightEvent_Signal(&scale_more);
 }
@@ -424,14 +825,17 @@ void platform_lines(int done) {
 /* ... once it has drawn the frame. The game's thread is then waiting at the VBlank, and changes
  * none of this before present(). */
 void platform_pictures(int top_engine) {
+    if (g_direct3d) {
+        compose_screens(top_engine);
+        return;
+    }
     if (scale_thread) {
         platform_lines(192);
         return;
     }
     if (show_log || !video_on || full_clears > 0) return;
-    u16 w, h;
-    u16 *top_fb = (u16 *)gfxGetFramebuffer(GFX_TOP, GFX_LEFT, &w, &h);
-    u16 *bot_fb = (u16 *)gfxGetFramebuffer(GFX_BOTTOM, GFX_LEFT, &w, &h);
+    u16 *top_fb = screen_back(0);
+    u16 *bot_fb = screen_back(1);
     if (scaled_view) {
         scale_top(top_fb, g_screen[top_engine]);
         scale_picture(bot_fb, 0, g_screen[top_engine ^ 1]);
@@ -549,11 +953,114 @@ static void jolt_check(u64 now) {
 /* Puts the pictures on the screens, with the text: false if there was nothing new to show (the
  * scaler late: present_owed, it is done at the next VBlank). */
 static bool present_owed;
+#ifdef DQIX_DEBUG
+volatile int g_burst;
+static bool grab_screens;
+#endif
 static bool pending_new_3d;   /* the pictures to show bring a new 3D picture */
+/* The text over the top screen's picture. */
+static void draw_notes(u16 *top_fb) {
+    if (speed) draw_text(top_fb, 400 - 8 * (int)strlen(speed_names[speed]), 0, speed_names[speed], YELLOW);
+#ifdef DQIX_DEBUG
+    draw_text(top_fb, 0, 0, title_line, GREY);
+    draw_text(top_fb, 0, 8, status_text, WHITE);
+    draw_text(top_fb, 0, 16, g_prof_summary, GREY);
+#endif
+    for (int i = 0; i < 3; i++)
+        if (error_text[i][0]) draw_text(top_fb, 0, 216 + 8 * i, error_text[i], i == 0 && error_red ? RED : WHITE);
+    if (!error_text[0][0] && notice_text[0] && g_frame < notice_frame) draw_text(top_fb, 0, 224, notice_text, YELLOW);
+#ifdef DQIX_DEBUG
+    if (!error_text[0][0]) {   /* the link with the PC (net_3ds.c) */
+        int color;
+        const char *net = net_status(&color);
+        draw_text(top_fb, 0, 232, net, color == 1 ? GREEN : color == 2 ? RED : GREY);
+    }
+#endif
+}
+
+/* The buffers just filled go to the screens; `new_3d`: they bring a new 3D picture. */
+static void show_pictures(u16 *top_fb, u16 *bot_fb, bool new_3d) {
+    (void)top_fb;
+    (void)bot_fb;
+#ifdef DQIX_DEBUG
+    {   /* consecutive pictures of the bottom screen, kept in memory, sent once the last is there */
+        static u8 *kept;
+        static int want, have;
+        static u32 at[16];
+        const size_t bs = 320 * 240 * 2;
+        if (g_burst && !want && (kept = malloc((size_t)g_burst * bs))) want = g_burst;
+        g_burst = 0;
+        if (want) {
+            at[have] = (u32)g_frame;
+            memcpy(kept + (size_t)have * bs, bot_fb, bs);
+            if (++have == want) {
+                for (int i = 0; i < want; i++) {
+                    char name[48];
+                    snprintf(name, sizeof name, "rafale_%06lu_%02d.raw", (unsigned long)at[i], i);
+                    live_whole(name, kept + (size_t)i * bs, bs);
+                }
+                free(kept);
+                want = have = 0;
+            }
+        }
+    }
+#endif
+#ifdef DQIX_DEBUG
+    if (grab_screens) {   /* the screens as they are shown, for a capture (RGB565, column by column) */
+        grab_screens = false;
+        const size_t ts = 400 * 240 * 2, bs = 320 * 240 * 2;
+        u8 *copy = malloc(ts + bs);
+        if (copy) {
+            memcpy(copy, top_fb, ts);
+            memcpy(copy + ts, bot_fb, bs);
+            char name[40];
+            snprintf(name, sizeof name, "ecran_%06llu.raw", (unsigned long long)g_frame);
+            live_whole(name, copy, ts + bs);
+            free(copy);
+        }
+    }
+#endif
+    screens_swap();
+    u64 t = svcGetSystemTick();
+    if (g_direct3d) {
+        /* by the refresh that shows them: a picture replaced before its refresh was never seen */
+        static u32 last;
+        static u64 refreshes;
+        u32 at = pica3d_refreshes();
+        if (at == last) {
+            unseen++;
+            return;
+        }
+        refreshes += at - last;
+        last = at;
+        t = (u64)((double)refreshes * FRAME_TICKS);
+    }
+    /* (a pause longer than 2 s: the HOME menu or the end screen, not the game) */
+    if (last_present && video_on && !show_log && t - last_present < (u64)(2 * TICKS_PER_SECOND)) {
+        smooth_add(&sm_window, t - last_present);
+        smooth_add(&sm_session, t - last_present);
+    }
+    last_present = t;
+    if (new_3d) {
+        if (last_present_3d && video_on && !show_log && t - last_present_3d < (u64)(2 * TICKS_PER_SECOND)) {
+            smooth_add(&sm3d_window, t - last_present_3d);
+            smooth_add(&sm3d_session, t - last_present_3d);
+        }
+        last_present_3d = t;
+    }
+    stat_shown++;
+    if (new_3d) stat_shown_3d++;
+}
+
 static bool present(void) {
     bool full = full_clears > 0 || show_log || !video_on;
     bool ready;
-    if (scale_thread) {
+    if (g_direct3d && !full) {   /* (show_composed) */
+        if (g_frame >= 600) direct_proved();
+        present_owed = false;
+        return false;
+    }
+    if (scale_thread || g_direct3d) {
         /* the scaler: until the time the screens need (platform_frame_slack_ns), 1 ms at least */
         LightLock_Lock(&scale_lock);
         u64 until = svcGetSystemTick() + (u64)(TICKS_PER_SECOND / 1000)
@@ -578,11 +1085,11 @@ static bool present(void) {
         ready = pictures_ready && !full;   /* drawn by the 2D thread */
         pictures_ready = false;
     }
-    u16 w, h;
-    u16 *top_fb = (u16 *)gfxGetFramebuffer(GFX_TOP, GFX_LEFT, &w, &h);
-    u16 *bot_fb = (u16 *)gfxGetFramebuffer(GFX_BOTTOM, GFX_LEFT, &w, &h);
+    u16 *top_fb = screen_back(0);
+    u16 *bot_fb = screen_back(1);
     int top = gpu2d_top_engine();
     /* the pictures cover their area; only the text bands change otherwise */
+    if (full || !ready) fb_dirty = true;   /* (the scaler's buffers no longer hold what it put there) */
     if (full) {
         memset(top_fb, 0, 400 * 240 * 2);
         memset(bot_fb, 0, 320 * 240 * 2);
@@ -595,21 +1102,8 @@ static bool present(void) {
         if (scaled_view) scale_top(top_fb, g_screen[top]);
         else draw_picture(top_fb, TOP_X, g_screen[top]);
     }
-    if (speed) draw_text(top_fb, 400 - 8 * (int)strlen(speed_names[speed]), 0, speed_names[speed], YELLOW);
+    draw_notes(top_fb);
 #ifdef DQIX_DEBUG
-    draw_text(top_fb, 0, 0, title_line, GREY);
-    draw_text(top_fb, 0, 8, status_text, WHITE);
-    draw_text(top_fb, 0, 16, g_prof_summary, GREY);
-#endif
-    for (int i = 0; i < 3; i++)
-        if (error_text[i][0]) draw_text(top_fb, 0, 216 + 8 * i, error_text[i], i == 0 && error_red ? RED : WHITE);
-    if (!error_text[0][0] && notice_text[0] && g_frame < notice_frame) draw_text(top_fb, 0, 224, notice_text, YELLOW);
-#ifdef DQIX_DEBUG
-    if (!error_text[0][0]) {   /* the link with the PC (net_3ds.c) */
-        int color;
-        const char *net = net_status(&color);
-        draw_text(top_fb, 0, 232, net, color == 1 ? GREEN : color == 2 ? RED : GREY);
-    }
     const bool log_shown = show_log || !video_on;
 #else
     const bool log_shown = show_log;   /* (the error screen) */
@@ -631,23 +1125,12 @@ static bool present(void) {
         }
 #endif
     }
-    gfxFlushBuffers();
-    gfxSwapBuffers();
-    if (scale_thread) scale_set(SC_IDLE);
-    u64 t = svcGetSystemTick();
-    /* (a pause longer than 2 s: the HOME menu or the end screen, not the game) */
-    if (last_present && video_on && !show_log && t - last_present < (u64)(2 * TICKS_PER_SECOND)) {
-        smooth_add(&sm_window, t - last_present);
-        smooth_add(&sm_session, t - last_present);
-    }
-    last_present = t;
-    if (pending_new_3d) {
-        if (last_present_3d && video_on && !show_log && t - last_present_3d < (u64)(2 * TICKS_PER_SECOND)) {
-            smooth_add(&sm3d_window, t - last_present_3d);
-            smooth_add(&sm3d_session, t - last_present_3d);
-        }
-        last_present_3d = t;
-    }
+#ifdef DQIX_DEBUG
+#endif
+    shown_at = pica3d_refreshes();
+    show_pictures(top_fb, bot_fb, pending_new_3d);
+    pending_new_3d = false;
+    if (scale_thread || g_direct3d) scale_set(SC_IDLE);
     return true;
 }
 
@@ -660,7 +1143,7 @@ static void refresh_screens(void) {
  * (net_3ds.c) before leaving. The normal build has it only after an error, with the error. */
 static void end_screen(bool error) {
     show_log = true;
-    full_clears = 2;
+    full_clears = 3;
     error_red = error;
 #ifndef DQIX_DEBUG
     snprintf(error_text[0], sizeof error_text[0], "Erreur : le jeu s'est arrete.");
@@ -678,6 +1161,11 @@ static void end_screen(bool error) {
     log_flush();
     while (aptMainLoop()) {
         live_frame();   /* the live copy gets the final report */
+        if (pilot_take_action() == PILOT_RESTART) {
+            aptSetChainloaderToSelf();
+            live_flush(60);
+            break;
+        }
         hidScanInput();
         u32 down = hidKeysDown();
         if (down & KEY_START) {
@@ -686,12 +1174,12 @@ static void end_screen(bool error) {
         }
         if (down & KEY_A) {
             snprintf(error_text[2], sizeof error_text[2], "Envoi des rapports... (B : annuler)");
-            full_clears = 2;
+            full_clears = 3;
             refresh_screens();
             bool ok = reports_send(diag_dir, diag_session_name(), refresh_screens);
             snprintf(error_text[2], sizeof error_text[2], ok ? "Rapports envoyes.   START : quitter"
                                                              : "Pas envoyes.  A : reessayer   START : quitter");
-            full_clears = 2;
+            full_clears = 3;
         }
         refresh_screens();
     }
@@ -699,6 +1187,8 @@ static void end_screen(bool error) {
 }
 
 void platform_exit(int code) {
+    arm7_save_now();
+    if (!code) direct_proved();
     diag_close(code ? "arrêt sur erreur" : "fin normale");
 #ifdef DQIX_DEBUG
     if (!closing) end_screen(code != 0);
@@ -768,10 +1258,10 @@ void platform_vblank(void) {
         if (n) snprintf(notice_text, sizeof notice_text, "Capture %d enregistree (image %llu)", n, (unsigned long long)g_frame);
         else snprintf(notice_text, sizeof notice_text, "Capture impossible");
         notice_frame = g_frame + 120;
-        full_clears = 2;
+        full_clears = 3;
     } else if (switch_log) {   /* any touch leaves the log */
         show_log = !show_log;
-        full_clears = 2;
+        full_clears = 3;
     }
 #endif
     bool touching = (held & KEY_TOUCH) && inside && !show_log;
@@ -786,10 +1276,14 @@ void platform_vblank(void) {
     live_frame();
     switch (pilot_take_action()) {
     case PILOT_CAPTURE: {
+        grab_screens = true;
         int n = diag_capture("pilotage");
         LOGI("pilotage", n ? "capture %d faite" : "capture impossible", n);
         break;
     }
+    case PILOT_VIEW:   /* the screens only: a whole capture holds the game for some 5 seconds */
+        grab_screens = true;
+        break;
     case PILOT_RESTART:
         LOGI("pilotage", "relance demandée par le PC");
         aptSetChainloaderToSelf();
@@ -850,11 +1344,24 @@ void platform_vblank(void) {
                 smooth_text(&sm3d_window, text, sizeof text);
                 LOGI("fluidité", "3D : %s", text);
             }
+            if (g_direct3d) {
+                char mid[400];
+                render3d_mid_describe(mid, sizeof mid);
+                LOGI("fluidité", "%s", mid);
+                LOGI("fluidité", "%lu images remplacées avant d'être vues", unseen);
+                unseen = 0;
+                pica3d_describe(mid, sizeof mid);
+                LOGI("fluidité", "%s", mid);
+            }
             if (scale_count) {
-                LOGI("fluidité", "images agrandies par le deuxième cœur : %.2f ms par trame, %lu montrées une VBlank plus tard",
-                     ticks_ms(scale_ticks) / scale_count, (unsigned long)scale_late);
-                scale_ticks = 0;
-                scale_count = scale_late = 0;
+                LOGI("fluidité", "images agrandies par le deuxième cœur : %.2f ms par trame, %lu montrées une VBlank plus tard ; "
+                     "%.0f %% de l'écran de la 3D dessinés à sa taille ; %lu trames avec l'écran du haut large ; "
+                     "%.0f %% des blocs de 16 lignes inchangés, laissés tels quels",
+                     ticks_ms(scale_ticks) / scale_count, (unsigned long)scale_late,
+                     (double)native_px * 100.0 / (SCALED_W * 240.0) / scale_count, (unsigned long)scale_wide,
+                     blocks_done ? (double)blocks_kept * 100.0 / (double)blocks_done : 0.0);
+                scale_ticks = native_px = blocks_done = blocks_kept = 0;
+                scale_count = scale_late = scale_wide = 0;
             }
             memset(&sm_window, 0, sizeof sm_window);
             memset(&sm3d_window, 0, sizeof sm3d_window);
@@ -869,7 +1376,7 @@ void platform_vblank(void) {
     bool drawn = gpu2d_shown_drawn();
     if (drawn || present_owed) {   /* (owed: the pictures of a frame before, late) */
         if (drawn) {
-            if (!video_on) full_clears = 2;
+            if (!video_on) full_clears = 3;
             video_on = true;
             pending_new_3d |= gpu2d_shown_new_3d();
         }
@@ -881,11 +1388,7 @@ void platform_vblank(void) {
 #ifdef DQIX_DEBUG
         jolt_present += spent;
 #endif
-        if (shown) {
-            stat_shown++;
-            if (pending_new_3d) stat_shown_3d++;
-            pending_new_3d = false;
-        }
+        (void)shown;
     }
     gpu2d_after_present();
 
@@ -920,11 +1423,15 @@ void platform_vblank(void) {
 
 int main(void) {
     gfxInit(GSP_RGB565_OES, GSP_RGB565_OES, false);
+    screens_init();
     /* New 3DS: 804 MHz and the L2 cache. No effect on the other models. */
     osSetSpeedupEnable(true);
     APT_CheckNew3DS(&new3ds);
 
     data_paths_init();
+#ifdef DQIX_DEBUG
+    platform_note_exceptions();
+#endif
     if (new3ds) scale_start();   /* (before the writer thread of diag.c, on the same core) */
     mkdir("sdmc:/3ds", 0777);
     mkdir(data_dir, 0777);
@@ -960,6 +1467,8 @@ int main(void) {
     snprintf(log_path, sizeof log_path, "%s/journal.log", session ? session : data_dir);
     log_open(log_path);
     LOGI("console", "%s", new3ds ? "New 3DS (804 MHz)" : "3DS (268 MHz)");
+    LOGI("écran", "%s", scale_status);
+    stop_report();
     net_init();   /* listens for the PC, for the live copy of the session */
     if (new3ds) sampler_console_start();
 #endif

@@ -3,20 +3,32 @@
  *
  * Polygons are already clipped to the view volume: their vertices are in clip coordinates
  * (-w <= x, y, z <= w, 20.12 fixed point), with their colour and texture coordinates. The
- * renderer maps them to the screen with the polygon's viewport. */
+ * renderer maps them to the screen with the polygon's viewport. In a list for a wide picture
+ * (GxList.wide), the polygons of the scene are clipped further out: -1.25 w <= x <= 1.25 w. */
 #pragma once
 
 #include "runtime.h"
 
 #define GX_MAX_POLYS 2048                 /* the DS's polygon memory */
 #define GX_MAX_VERTS (GX_MAX_POLYS * 10)  /* a polygon has up to 10 vertices once clipped */
+#define GX_LIST_POLYS (GX_MAX_POLYS * 3 / 2)   /* kept: the DS's, and those only a wide picture shows */
 
 typedef struct {
     s32 x, y, z, w;      /* clip coordinates, 20.12 */
     s32 s, t;            /* texture coordinates, in 1/16 texel */
     u8 r, g, b;          /* colour, 0-63 */
     u8 pad;
+    u32 group;           /* GxList.g: the vertices sent under the same matrices */
 } GxVertex;
+
+/* Vertices sent one after the other under one clip matrix: what moves as a whole. Two frames of the
+ * game are matched group by group for the pictures in between (render3d.c, mid_list). */
+#define GX_GROUPS 1024
+typedef struct {
+    s32 m[16];           /* the clip matrix, 20.12 */
+    u32 key;             /* of the vertices as the game sent them: the same thing has the same one */
+    u32 verts;
+} GxGroup;
 
 typedef struct {
     u32 attr;            /* POLYGON_ATTR (latched at BEGIN_VTXS) */
@@ -31,8 +43,13 @@ typedef struct {
 
 typedef struct GxList {
     GxVertex v[GX_MAX_VERTS];
-    GxPolygon p[GX_MAX_POLYS];
-    u32 nv, np;
+    GxPolygon p[GX_LIST_POLYS];
+    GxGroup g[GX_GROUPS];
+    u32 ng;
+    u64 frame;           /* g_frame when it was handed over */
+    u32 nv, np;          /* kept */
+    u32 ds_nv, ds_np;    /* the DS's, which the game reads: without those only a wide picture shows */
+    bool wide;           /* built for a wide picture (g_wide3d): the scene goes on beyond the DS's edges */
     u32 swap;            /* SWAP_BUFFERS: bit 0 translucent order as sent, bit 1 W-buffer */
     /* rendering registers and memory mapping, taken at the VBlank that shows the frame */
     u32 disp3dcnt;
@@ -77,6 +94,28 @@ void render3d_wait_drawn(u32 seq, long long max_ns);   /* 2D thread: until list 
 /* The 3D picture of a line, for the 2D compositor: colour (bit 15 set where something is drawn)
  * and alpha (0-31). NULL before the first 3D frame. */
 const u16 *render3d_line(int line, const u8 **alpha);
+/* The 3D at the size of the 3DS's screens (New 3DS, pictures enlarged by main_3ds.c): the GPU
+ * draws it at 320x240, the outlines and the fog are worked out at that size, and the compositor's
+ * 256x192 picture is taken from it (4 pixels of every 5, in both directions). Set before
+ * render3d_init. */
+#define HIRES_W 320
+#define HIRES_H 240
+extern bool g_hires3d;
+/* Wide pictures (with g_hires3d): when the 3D shows on the top screen (POWCNT1 bit 15), its
+ * frames are drawn 400 pixels wide, the whole screen: the DS's view in the middle 320 columns, and
+ * the scene beyond its left and right edges on 40 columns on each side, the height and the
+ * camera unchanged. The game's text and windows (orthographic projection) and the polygons of a
+ * smaller viewport keep the DS's edges. What the game reads (the polygon and vertex counts) stays
+ * the DS's. Set by render3d_init. */
+#define WIDE_W 400
+#define WIDE_X ((WIDE_W - HIRES_W) / 2)   /* the DS's view begins at that column */
+extern bool g_wide3d;
+/* The picture of the frame being drawn (render3d_begin_frame) at that size: RGB565, rows from the
+ * top, *w (HIRES_W, or WIDE_W) pixels wide; NULL when there is none (software 3D, no 3D yet). */
+const u16 *render3d_hires(int *w);
+/* The pixels of a line of that frame's 3D where the screens show the DS picture enlarged instead:
+ * flat polygons, the game's text, icons and windows (1); NULL when the line has none. */
+const u8 *render3d_flat_line(int line);
 void render3d_describe(char *out, size_t size);   /* for the report */
 /* Time spent drawing, frames drawn and the longest one since the last call (any thread). */
 /* Drawing time since the last call (host ticks), for the reports; prep/gpu/after split it when
@@ -112,6 +151,7 @@ typedef struct {
     const u32 *color;   /* RGBA8 words, red in the top byte */
     const u32 *depth;   /* depth (24 bits) and stencil (8 bits: 0x80 opaque pixel that can get an
                          * outline, 0x40 fog, 0-0x3F polygon ID) words; NULL if not read back */
+    int w, h;           /* the picture's size: 256x192, or HIRES_W (WIDE_W) x HIRES_H */
     bool rows_flip;     /* the bottom row comes first */
     bool stencil_low;   /* depth << 8 | stencil, else stencil << 24 | depth */
     u64 prep_ticks;     /* host ticks: polygons and textures made ready for the GPU */
@@ -126,4 +166,47 @@ typedef struct {
  * `depth`, for the outlines and the fog); false when the GPU cannot draw (then render3d.c draws
  * in software). */
 bool pica3d_draw(const GxList *l, bool depth, GpuPicture *out);
+/* The whole picture made by the GPU (New 3DS, g_direct3d): each 3D frame stays in the video memory
+ * (a scene, 0-2) with its outlines and its fog, and pica3d_compose puts the screens together from
+ * it and the 2D, straight into the back framebuffers: nothing is read back.
+ * The 2D gives, for engine A, what lies over the 3D (Overlay.over: RGBA8 words, red in the top
+ * byte, colour times alpha; the 3D shows through by 1 - alpha) and under it (Overlay.under, seen
+ * where the scene is transparent), and engine B's picture. */
+extern bool g_direct3d;
+#define OVER_ROWS 208          /* 192 lines, then one row for each side of a wide screen: what lies over the
+                                * 3D beyond the DS's left (row 192) and right (row 193) edges, line by line */
+typedef struct {
+    u32 *over;                 /* 256 x OVER_ROWS, linear memory */
+    u16 *under, *other;        /* 256 x 192, RGB565, linear memory: under the 3D; engine B */
+    int over_first, over_end;  /* the lines of `over` that hold something (none: first >= end) */
+    bool sees_3d;              /* some pixel lets the 3D through */
+    bool blends_3d;            /* the 3D's own alpha mixes it with what is under (a second target of BLDCNT);
+                                * otherwise any pixel of it that is not wholly transparent hides that */
+    bool again;                /* the same 2D as the call before, over another scene */
+    bool other_changed;        /* engine B's picture is not the one of the frame before */
+    bool over_new;             /* lines of engine A were drawn since the last call */
+    int other_first, other_end;   /* the lines of engine B drawn since then (none: first >= end) */
+} Overlay;
+extern Overlay g_overlay;
+void pica3d_state(char *out, size_t size);           /* where it is, for the note of a sudden stop */
+bool pica3d_direct_init(void);                       /* once, at the start: sets g_direct3d */
+/* A vertex of the list in the halfway picture: its clip coordinates there, 20.12. */
+typedef struct { float x, y, z, w; } GxPoint;
+/* The list's picture into `scene` and, `mid` not NULL, the halfway one into `mid_scene`. */
+bool pica3d_draw_scenes(const GxList *l, int scene, const GxPoint *mid, int mid_scene, GpuPicture *out);
+/* `scene`: -1 for none; `see_under`: it has transparent pixels; `wide`: drawn WIDE_W pixels wide. */
+void pica3d_compose(int scene, bool see_under, bool wide, int top_engine, u16 *top_fb, u16 *bottom_fb);
+/* render3d.c: the scene of the frame being drawn (render3d_begin_frame), as pica3d_compose takes it */
+int render3d_scene(bool *see_under, bool *wide);
+/* The scene of the moment halfway between the frame before and that one, or -1: shown first, it makes
+ * 60 pictures a second of the game's 30. */
+#define MID_SCENE 3   /* and the next one, in turn: one is drawn while the other may still be shown */
+int render3d_mid_scene(void);
+/* One texel per DS pixel, not turned, no perspective: the game's text, icons and windows drawn with
+ * the 3D, which are enlarged like the 2D. */
+bool render3d_is_flat(const GxList *l, const GxPolygon *p);
+/* The fog's density (0-128) by depth (24 bits) >> 14. */
+void render3d_fog_densities(const GxList *l, u8 density_of[0x8000 >> 5]);
+u32 pica3d_refreshes(void);              /* refreshes of the screens so far */
 void pica3d_describe(char *out, size_t size);
+void render3d_mid_describe(char *out, size_t size);   /* the halfway pictures, for the log */

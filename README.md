@@ -62,8 +62,9 @@ credits, title screen, menus and character creation are displayed and respond to
 the opening video plays. 3D has been drawn since 2026-12-20 (characters, scenery, battles: the
 DS geometry engine; on the console, polygons drawn by the 3DS graphics chip, software rendering
 as a fallback and on PC). On New 3DS, 2D is drawn on the third core while the game keeps
-running. **No sound yet.** On New 3DS, both DS pictures are enlarged to the height of the
-screens (320×240: the whole bottom screen, the middle of the top one). In the debug build, the
+running. **No sound yet.** On New 3DS, the pictures fill the height of the screens (320×240: the
+whole bottom screen, the middle of the top one), with the 3D drawn at that size; when the 3D is on
+the top screen (battles), it fills its whole width (400×240). In the debug build, the
 frames per second are shown over the top of the picture, and L+R+Y shows the log. See
 [docs/ROADMAP.md](docs/ROADMAP.md) for the milestones and
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the design.
@@ -160,12 +161,19 @@ x3, x4 (New 3DS, or a Circle Pad Pro; the speed shows at the top right while it 
 game goes as fast as the console allows: a step the console cannot reach gives its top speed.
 L+R+START+SELECT quits.
 
-On New 3DS, the DS pictures (256×192) are enlarged by 1.25 to the height of the screens: they
-fill the bottom screen (320×240), and the middle of the top one, with a black band on each side
-(the DS's 4:3, not stretched to the full width). Each group of 4 pixels gives 5: the pixels
-themselves stay sharp, and the ones in between mix their two neighbours, so the text stays
-legible without uneven columns. A thread on the second core does this as the 2D lines are
-drawn. On the other models, the pictures stay at their DS size, in the middle of the screens.
+On New 3DS, the pictures fill the height of the screens: the bottom screen whole (320×240), and
+the middle of the top one, with a black band on each side (the DS's 4:3, not stretched to the
+full width). The 3D (characters, scenery, monsters) is drawn by the 3DS's graphics chip directly
+at 320×240, with its outlines and fog worked out at that size: finer edges and details, not an
+enlarged picture. When the 3D is on the top screen (battles), it is drawn 400 pixels wide and
+fills the whole screen: the DS's view in the middle, and on each side the scene beyond its edges,
+with the same camera. Some scenes may show the background colour on the sides, where the game
+draws nothing beyond what a DS shows. What the game only has at the DS's size is enlarged by 1.25: the 2D (menus,
+map, sprites) and the text and icons the game draws with its 3D. Each group of 4 pixels gives
+5: the pixels themselves stay sharp, and the ones in between mix their two neighbours, so the
+text stays legible without uneven columns. The graphics chip puts the two together. The game draws its
+3D 30 times a second; a picture halfway between two of them makes it 60. On the other models, the pictures stay at their DS size, in the middle
+of the screens.
 
 ### Reporting a problem
 
@@ -267,6 +275,8 @@ Environment variables for testing:
 | `DQIX_SELFTEST=interp` | compares the interpreter with the recompiled code on functions of the game, then stops |
 | `DQIX_2D_COPY=1` | draws the 2D at the VBlank from a copy of the graphics memory, as the New 3DS does |
 | `DQIX_3D_LATE=1` | draws the 3D one frame late, as the New 3DS does (`2`: without copying the textures the game replaces meanwhile) |
+| `DQIX_CHECK_HIRES=18975` | at that frame, checks the 3D finishing at the screens' size (New 3DS) on the software picture enlarged, and writes it out (`hires_<frame>.bin`, 320×240 RGB565, 400×240 with `DQIX_WIDE`); with `DQIX_SHOTS`, `pure3d_<frame>.bin` tells where the screens would show that 3D |
+| `DQIX_WIDE=1` | builds the 3D frames of the top screen for a wide picture, as the New 3DS does (the game must play the same); `2`: draws them squeezed into the DS's 256 columns, to see their sides |
 | `DQIX_DUMP_POLYS=1200` | writes the polygons of the first 3D frame from that frame on to stderr (`DQIX_DUMP_VERTS=1`: with their vertices) |
 | `DQIX_PROFILE=profil.bin` | records 4,000 times per second where the program is; `python tools/profile.py dqix3ds.exe profil.bin --frames 1700-3400` lists the functions where the time goes (Windows) |
 

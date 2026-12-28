@@ -27,6 +27,7 @@
 
 #include <SDL3/SDL.h>
 
+#include "gx.h"
 #include "platform.h"
 #include "sampler.h"
 
@@ -49,6 +50,7 @@ void live_file(const char *name) { (void)name; }
 void live_whole(const char *name, const void *data, size_t size) { (void)name, (void)data, (void)size; }
 
 void platform_exit(int code) {
+    arm7_save_now();
     diag_close(code ? "arrêt sur erreur" : "fin normale");
     fflush(stderr);
     log_flush();
@@ -157,6 +159,16 @@ static void save_shot(void) {
     }
     if (png_write_screens(name)) LOGI("image", "capture %s", name);
     else LOGE("image", "impossible d'écrire %s", name);
+    if (g_hires3d) {   /* (DQIX_CHECK_HIRES: where the screen would show the 3D at its size) */
+        snprintf(name, sizeof name, "pure3d_%06llu.bin", (unsigned long long)g_frame);
+        FILE *f = fopen(name, "wb");
+        if (f) {
+            fwrite(g_pure3d, 1, sizeof g_pure3d, f);
+            fwrite(g_pure3d_line, 1, sizeof g_pure3d_line, f);
+            if (g_wide3d) fwrite(g_side3d, 1, sizeof g_side3d, f);
+            fclose(f);
+        }
+    }
 }
 
 static void shots_from_env(void) {
@@ -342,3 +354,4 @@ int main(int argc, char **argv) {
     }
     runtime_run(&opt);
 }
+

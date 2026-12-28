@@ -1,6 +1,8 @@
 /* The DS 3D renderer on the 3DS's GPU (PICA200, through citro3d): the polygons of a frame
- * (gx.h) are drawn by the GPU into a 256x192 picture, read back into the arrays render3d.c works
- * on; render3d.c then adds the outlines and the fog and hands the picture to the 2D compositor.
+ * (gx.h) are drawn by the GPU into a 256x192 picture, or 320x240 when the screens show the 3D at
+ * their own size (g_hires3d), 400x240 for the top screen (g_wide3d: the DS's view in the middle,
+ * the scene beyond its edges on the sides), read back into the arrays render3d.c works on; render3d.c then adds
+ * the outlines and the fog and hands the picture to the 2D compositor (and to the screens).
  *
  * The vertices come transformed and clipped (gpu3d.c): here they only get their place on the
  * screen, their depth (Z or W, as the DS's), their colour and texture coordinates. Textures are
@@ -22,6 +24,7 @@
 
 #include <3ds.h>
 #include <citro3d.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -29,8 +32,10 @@
 #include "gx.h"
 #include "gx_shbin.h"   /* the vertex shader (runtime/shaders/gx.v.pica), built by CMake */
 
-#define W 256
-#define H 192
+static int W = 256, H = 192;   /* the picture's size: the DS's, or HIRES_W (WIDE_W) x HIRES_H */
+/* DS pixels (x, from the left) to the GPU's x over w: the picture spans the DS's 256 columns, or
+ * 320 for a wide one (32 beyond each edge) */
+static float x_scale = 1.0f / 128.0f, x_off = -1.0f;
 
 typedef struct {
     float x, y, z, w;   /* clip coordinates for the GPU */
@@ -38,26 +43,36 @@ typedef struct {
     float u, v;
 } Vtx;
 
-#define MAX_INDICES (GX_MAX_POLYS * 8 * 3 + 16384)   /* a polygon has 10 vertices at most: 8 triangles; */
+#define MAX_INDICES (GX_LIST_POLYS * 8 * 3 + 16384)   /* a polygon has 10 vertices at most: 8 triangles; */
+#define SCENES_MAX 2   /* in one go: the frame's own picture and the halfway one (render3d.c) */
 #define MAX_VERTS (GX_MAX_VERTS + 8192)              /* and room for the edge rings (render3d_inset) */
 
 static enum { G_OFF, G_READY, G_BROKEN } gstate;
 static DVLB_s *dvlb;
 static shaderProgram_s prog;
 static C3D_RenderTarget *target;
+static C3D_RenderTarget *target_n, *target_wide;   /* the pictures' targets: the screens' size, and wide (g_wide3d) */
 static u32 *rb_color, *rb_depth;   /* the picture and the depth-stencil, read back (linear memory) */
 static Vtx *vbuf;
 static u16 *ibuf;
-static u32 nv, ni;
+static u32 nv, ni;                  /* in use; the halfway picture's vertices are MAX_VERTS further, for the same indices */
+/* The rectangles (the screens' pieces, the outlines' pass) have their own: the 3D's thread fills the
+ * others while the 2D's thread has the GPU put the screens together. */
+#define MAX_QUADS 64
+static Vtx *qvbuf;
+static u16 *qibuf;
+static u32 nq;
 static bool in_frame;
 /* found by the test */
 static bool rows_flip;             /* the picture comes back bottom row first */
 static bool tex_flip;              /* textures go to the GPU bottom row first */
 static bool stencil_low;           /* depth-stencil words are depth << 8 | stencil */
-static C3D_TexEnv env_color, env_tex, env_decal;
+static C3D_TexEnv env_color, env_tex, env_decal, env_none, env_alpha;
+static int u_near1, u_near2;       /* the shader's */
+static bool direct_frame;          /* the scene being drawn stays in the video memory (pica3d_draw_scene) */
 
 /* statistics, for the report */
-static u64 frames, polys_drawn, batches, uploads, upload_bytes, evictions, wait_ticks, wait_max;
+static u64 frames, frames_wide, polys_drawn, batches, uploads, upload_bytes, evictions, wait_ticks, wait_max;
 static u64 tex_no_slot, tex_init_failed, edge_splits;
 static bool rgba8_broken;   /* found by the test: translucent textures then go as RGBA5551 */
 static float cmdbuf_peak;
@@ -71,6 +86,7 @@ typedef struct {
     u32 last;         /* frame it was last used in */
     bool used;
     bool opaque;      /* every texel fully opaque: no holes (no need to draw in two parts) */
+    bool flat;        /* for flat polygons: twice as large, smoothed, colour times alpha */
     C3D_Tex tex;
 } GTex;
 
@@ -129,15 +145,30 @@ static void tex_trim(void) {
         if (gtex[i].used && gtex[i].last + 1 < frames) tex_free(&gtex[i]);
 }
 
-static GTex *texture(const GxList *l, u32 tex, u32 pal, u32 w, u32 h) {
+/* A decoded texture (w x h) to twice its size in place, each texel four times, its colour times
+ * its alpha: smoothed by the GPU it enlarges the game's text as the 2D is (crisp, even). */
+static void double_texels(u32 *t, u32 w, u32 h) {
+    for (u32 y = h; y-- > 0;)
+        for (u32 x = w; x-- > 0;) {
+            u32 c = t[y * w + x], a = c >> 24;
+            if (a < 31) {
+                u32 f = a + (a > 0);
+                c = a << 24 | (((c >> 16) & 0xFF) * f >> 5) << 16 | (((c >> 8) & 0xFF) * f >> 5) << 8 | ((c & 0xFF) * f >> 5);
+            }
+            u32 *d = &t[2 * y * 2 * w + 2 * x];
+            d[0] = d[1] = d[2 * w] = d[2 * w + 1] = c;
+        }
+}
+
+static GTex *texture(const GxList *l, u32 tex, u32 pal, u32 w, u32 h, bool flat) {
     u32 fmt = (tex >> 26) & 7;
     u32 key = tex & 0x3FF0FFFFu;   /* address, size, format, colour 0 */
     if (fmt == 7) pal = 0;
-    u32 hash = (key * 2654435761u ^ pal * 40503u) % GTEX_N;
+    u32 hash = (key * 2654435761u ^ pal * 40503u ^ (flat ? 0x9E37u : 0)) % GTEX_N;
     GTex *slot = NULL;
     for (int probe = 0; probe < 8; probe++) {
         GTex *e = &gtex[(hash + probe) % GTEX_N];
-        if (e->used && e->key == key && e->pal == pal) {
+        if (e->used && e->key == key && e->pal == pal && e->flat == flat) {
             slot = e;
             break;
         }
@@ -147,35 +178,39 @@ static GTex *texture(const GxList *l, u32 tex, u32 pal, u32 w, u32 h) {
         if (tex_no_slot++ < 3) LOGW("3d", "texture %08lX sans place dans le cache : dessinée sans", (unsigned long)tex);
         return NULL;
     }
-    bool fresh = !(slot->used && slot->key == key && slot->pal == pal);
+    bool fresh = !(slot->used && slot->key == key && slot->pal == pal && slot->flat == flat);
+    const u32 k = flat ? 2 : 1;
     if (fresh) {
         if (slot->used) tex_free(slot);
         bool rgba8 = (fmt == 1 || fmt == 6) && !rgba8_broken;
-        if (!C3D_TexInit(&slot->tex, (u16)w, (u16)h, rgba8 ? GPU_RGBA8 : GPU_RGBA5551)) {
+        if (!C3D_TexInit(&slot->tex, (u16)(w * k), (u16)(h * k), rgba8 ? GPU_RGBA8 : GPU_RGBA5551)) {
             if (tex_init_failed++ < 3)
                 LOGW("3d", "texture %08lX (%lux%lu) refusée par citro3d, mémoire linéaire libre %lu Kio : dessinée sans",
                      (unsigned long)tex, (unsigned long)w, (unsigned long)h, (unsigned long)(linearSpaceFree() >> 10));
             return NULL;
         }
-        C3D_TexSetFilter(&slot->tex, GPU_NEAREST, GPU_NEAREST);
+        C3D_TexSetFilter(&slot->tex, flat ? GPU_LINEAR : GPU_NEAREST, flat ? GPU_LINEAR : GPU_NEAREST);
         slot->used = true;
+        slot->flat = flat;
         slot->key = key;
         slot->pal = pal;
         gtex_bytes += slot->tex.size;
     }
     slot->last = (u32)frames;
     if (render3d_texture_changed(l, tex, pal, w, h, fresh, &slot->stamp, &slot->hash)) {
-        if (scratch_size < w * h) {
+        const u32 need = w * h * k * k;
+        if (scratch_size < need) {
             free(scratch);
-            scratch = malloc((size_t)w * h * 4);
-            scratch_size = scratch ? w * h : 0;
+            scratch = malloc((size_t)need * 4);
+            scratch_size = scratch ? need : 0;
             if (!scratch) return NULL;
         }
         render3d_decode_texture(l, scratch, tex, pal, w, h);
         u32 all = 0xFFFFFFFFu;
         for (u32 i = 0; i < w * h; i++) all &= scratch[i];
         slot->opaque = (all >> 24) == 31;
-        tex_store(&slot->tex, scratch, w, h, slot->tex.fmt == GPU_RGBA8);
+        if (flat) double_texels(scratch, w, h);
+        tex_store(&slot->tex, scratch, w * k, h * k, slot->tex.fmt == GPU_RGBA8);
         uploads++;
         upload_bytes += slot->tex.size;
     }
@@ -195,6 +230,8 @@ typedef struct {
     u8 ref;            /* stencil: 0x80 (opaque pixel) | fog << 6 | polygon ID */
     u8 depth_write;    /* of the translucent pixels */
     u8 equal;          /* depth test "equal" */
+    u8 flat;           /* smoothed texture, colour times alpha (texture()) */
+    u8 fog;            /* fogged by the GPU (g_direct3d) */
 } State;
 
 static u32 alpha_ref8;   /* alpha test: kept above this */
@@ -204,12 +241,18 @@ static u32 alpha_ref8;   /* alpha test: kept above this */
 static bool sent_valid;
 static C3D_Tex *sent_tex;
 static u32 sent_wrap, sent_depth, sent_alpha, sent_stencil;
-static u8 sent_env;
+static u8 sent_env, sent_flat, sent_fog;
+static void set_blend(bool blend);
+static bool blend_on;   /* this frame's (DISP3DCNT bit 3) */
 
 static void apply(const State *s, int pass) {
     if (!sent_valid || s->tex != sent_tex || (s->tex && s->wrap != sent_wrap)) {
         if (s->tex) {
             s->tex->param = (s->tex->param & ~(GPU_TEXTURE_WRAP_S(3) | GPU_TEXTURE_WRAP_T(3))) | s->wrap;
+            if (!s->flat) {   /* (g_tune[2]: smoothed textures, to compare on the console) */
+                GPU_TEXTURE_FILTER_PARAM f = g_tune[2] ? GPU_LINEAR : GPU_NEAREST;
+                C3D_TexSetFilter(s->tex, f, f);
+            }
             C3D_TexBind(0, s->tex);
         } else {
             C3D_TexBind(0, NULL);
@@ -221,13 +264,23 @@ static void apply(const State *s, int pass) {
         C3D_SetTexEnv(0, s->env == ENV_TEX ? &env_tex : s->env == ENV_DECAL ? &env_decal : &env_color);
         sent_env = s->env;
     }
+    if (direct_frame && (!sent_valid || s->flat != sent_flat)) {
+        C3D_SetTexEnv(1, s->flat ? &env_alpha : &env_none);
+        if (s->flat) C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_MAX, GPU_ONE, GPU_ONE_MINUS_SRC_ALPHA, GPU_ONE, GPU_ONE);
+        else set_blend(blend_on);
+        sent_flat = s->flat;
+    }
+    if (direct_frame && (!sent_valid || s->fog != sent_fog)) {
+        C3D_FogGasMode(s->fog ? GPU_FOG : GPU_NO_FOG, GPU_PLAIN_DENSITY, false);
+        sent_fog = s->fog;
+    }
     GPU_TESTFUNC func = s->equal ? GPU_EQUAL : GPU_LESS;
     bool trans = pass == PASS_TRANS;
     GPU_WRITEMASK write = !trans || s->depth_write ? GPU_WRITE_ALL : GPU_WRITE_COLOR;
     u32 depth = (u32)func | (u32)write << 8;
     u32 alpha = trans || pass != PASS_SOLID ? alpha_ref8 : 254;
     /* stencil: 1 = left alone (fog kept), 2 = fog bit cleared, else 0x100 | the reference */
-    u32 stencil = !trans ? 0x100u | s->ref : (s->ref & 0x40) ? 1u : 2u;
+    u32 stencil = !trans ? 0x100u | s->ref : direct_frame || (s->ref & 0x40) ? 1u : 2u;
     if (!sent_valid || depth != sent_depth) {
         C3D_DepthTest(true, func, write);
         sent_depth = depth;
@@ -251,9 +304,14 @@ static void apply(const State *s, int pass) {
     sent_valid = true;
 }
 
-static State batch;
-static u32 batch_first;
-static bool batch_open;
+/* What the polygons give: worked out without the GPU, handed over afterwards (send_batches), once
+ * for each picture made of them. */
+typedef struct {
+    State s;
+    u32 first;         /* its first index; the next one's ends it */
+} Batch;
+static Batch rec[2 * GX_LIST_POLYS + 1];
+static u32 nrec;
 static u32 frame_batches, frame_splits;   /* this frame's, for GpuPicture */
 static u64 frame_draw_ticks, frame_split_ticks;
 
@@ -262,66 +320,217 @@ static void draw(const State *s, int pass, u32 first, u32 count) {
     C3D_DrawElements(GPU_TRIANGLES, (int)count, C3D_UNSIGNED_SHORT, ibuf + first);
 }
 
-static void batch_flush(void) {
-    if (!batch_open) return;
-    batch_open = false;
-    u32 count = ni - batch_first;
-    if (!count) return;
-    batches++;
-    frame_batches++;
+/* The vertices the next drawing takes. */
+static void use_vertices(const Vtx *v) {
+    C3D_BufInfo bi;
+    BufInfo_Init(&bi);
+    BufInfo_Add(&bi, v, sizeof(Vtx), 3, 0x210);
+    C3D_SetBufInfo(&bi);
+}
+
+static void send_batches(const Vtx *v) {
     u64 t0 = svcGetSystemTick();
-    if (batch.pass == PASS_BOTH) {
-        /* the opaque pixels of translucent polygons, as opaque ones, then the others */
-        draw(&batch, PASS_SOLID, batch_first, count);
-        draw(&batch, PASS_TRANS, batch_first, count);
-    } else {
-        draw(&batch, batch.pass, batch_first, count);
+    use_vertices(v);
+    sent_valid = false;
+    for (u32 i = 0; i < nrec; i++) {
+        const Batch *b = &rec[i];
+        const u32 count = (i + 1 < nrec ? b[1].first : ni) - b->first;
+        if (!count) continue;
+        batches++;
+        frame_batches++;
+        if (b->s.pass == PASS_BOTH) {
+            /* the opaque pixels of translucent polygons, as opaque ones, then the others */
+            draw(&b->s, PASS_SOLID, b->first, count);
+            draw(&b->s, PASS_TRANS, b->first, count);
+        } else {
+            draw(&b->s, b->s.pass, b->first, count);
+        }
     }
     frame_draw_ticks += svcGetSystemTick() - t0;
 }
 
 /* The polygons that follow are drawn with state s. */
 static void use_state(const State *s) {
-    if (!batch_open || memcmp(s, &batch, sizeof *s) != 0) {
-        batch_flush();
-        batch = *s;
-        batch_first = ni;
-        batch_open = true;
+    if (nrec) {
+        Batch *b = &rec[nrec - 1];
+        if (memcmp(s, &b->s, sizeof *s) == 0) return;
+        if (b->first == ni) {
+            memcpy(&b->s, s, sizeof *s);
+            return;
+        }
     }
+    memcpy(&rec[nrec].s, s, sizeof *s);
+    rec[nrec++].first = ni;
 }
 
 /* ---------------------------------------------------------------------------------------------
  * Polygons */
 
-static bool wbuffer, highlight;
+static bool wbuffer, highlight, fog_on;
+
+/* The stencil of a pixel that can get an outline (g_direct3d); 0 for one that cannot: a pixel is on
+ * an outline when a neighbour's is another one, neither being 0 (outlines()). */
+static inline u8 outline_ref(u32 id) { return (u8)(0x80 | id << 1); }
 
 static inline float clamp01(float v) { return v < 0.0f ? 0.0f : v > 1.0f ? 1.0f : v; }
 
-/* A convex polygon given on the screen (gx.h), as triangles: for the two parts of a polygon with
- * holes. */
-static void emit_screen(const GxSV *v, int n, u8 va, float tw, float th) {
-    u32 base = nv;
+/* From the clip coordinates (20.12) to the GPU's: the same for all the polygons of a viewport. */
+typedef struct {
+    u32 vp;
+    bool ready;
+    float ax, bx, ay, by;     /* x and y: a * x + b * w */
+    float hw, hh, x1, y1;     /* DS pixels, from the left and from the bottom */
+} View;
+static View view;
+
+static void set_view(u32 vp) {
+    if (view.ready && view.vp == vp) return;
+    view.ready = true;
+    view.vp = vp;
+    view.x1 = (float)(vp & 0xFF);
+    view.y1 = (float)((vp >> 8) & 0xFF);
+    view.hw = 0.5f * (float)((int)((vp >> 16) & 0xFF) - (int)(vp & 0xFF) + 1);
+    view.hh = 0.5f * (float)((int)(vp >> 24) - (int)((vp >> 8) & 0xFF) + 1);
+    view.ax = view.hw * x_scale * (1.0f / 4096.0f);
+    view.bx = ((view.hw + view.x1) * x_scale + x_off) * (1.0f / 4096.0f);
+    view.ay = view.hh * (1.0f / 96.0f / 4096.0f);
+    view.by = ((view.hh + view.y1) * (1.0f / 96.0f) - 1.0f) * (1.0f / 4096.0f);
+}
+
+static inline void place(Vtx *o, float x, float y, float z, float w) {
+    if (w <= 0.0f) w = 1.0f;
+    const float wc = w * (1.0f / 4096.0f);
+    o->x = x * view.ax + w * view.bx;
+    o->y = y * view.ay + w * view.by;
+    o->w = wc;
+    if (wbuffer) {   /* the depth is w, interpolated by the GPU as it is (C3D_DepthMap) */
+        const float d = w * (1.0f / 16777215.0f);
+        o->z = -(d > 1.0f ? 1.0f : d);
+    } else {         /* ((z/w) * 0x4000 + 0x3FFF) * 0x200, as a fraction of 24 bits (times w) */
+        const float d = (z * 16384.0f + w * 16383.0f) * (512.0f / 16777215.0f / 4096.0f);
+        o->z = -(d < 0.0f ? 0.0f : d > wc ? wc : d);
+    }
+}
+
+/* The corners of the inside of a polygon with holes (render3d_inset), each as a mix of the polygon's
+ * vertices: the same mix places it in the halfway picture. x, y: DS pixels; iw: 1 / w. False when
+ * there is no inside. */
+static bool inset(const float *x, const float *y, const float *iw, int n, float mix[10][10]) {
+    float cx = 0, cy = 0, area2 = 0;
     for (int k = 0; k < n; k++) {
-        Vtx *o = &vbuf[nv++];
-        float wr = 1.0f / v[k].iw, wc = wr * (1.0f / 4096.0f);
-        o->x = (v[k].x * (1.0f / 128.0f) - 1.0f) * wc;
-        o->y = ((192.0f - v[k].y) * (1.0f / 96.0f) - 1.0f) * wc;
-        o->w = wc;
-        if (wbuffer) o->z = -clamp01(wr * (1.0f / 16777215.0f));
-        else o->z = -clamp01(v[k].z * (1.0f / 16777215.0f)) * wc;
-        float k8 = wr * (255.0f / 63.0f / 65536.0f);
-        o->r = (u8)(clamp01(v[k].r * k8 * (1.0f / 255.0f)) * 255.0f + 0.5f);
-        o->g = (u8)(clamp01(v[k].g * k8 * (1.0f / 255.0f)) * 255.0f + 0.5f);
-        o->b = (u8)(clamp01(v[k].b * k8 * (1.0f / 255.0f)) * 255.0f + 0.5f);
-        o->a = va;
-        o->u = v[k].s * wr * (1.0f / 65536.0f) / tw;
-        o->v = v[k].t * wr * (1.0f / 65536.0f) / th;
+        const int j = k + 1 < n ? k + 1 : 0;
+        cx += x[k];
+        cy += y[k];
+        area2 += x[k] * y[j] - x[j] * y[k];
     }
-    for (int k = 1; k + 1 < n; k++) {
-        ibuf[ni++] = (u16)base;
-        ibuf[ni++] = (u16)(base + k);
-        ibuf[ni++] = (u16)(base + k + 1);
+    if (area2 > -8.0f && area2 < 8.0f) return false;   /* (less than 4 pixels) */
+    const float in = 1.0f / (float)n;
+    cx *= in;
+    cy *= in;
+    float nx[10], ny[10], c[10];
+    for (int k = 0; k < n; k++) {
+        const int j = k + 1 < n ? k + 1 : 0;
+        const float dx = x[j] - x[k], dy = y[j] - y[k], len = sqrtf(dx * dx + dy * dy);
+        if (len < 1e-3f) return false;
+        const float il = 1.0f / len;
+        float ux = -dy * il, uy = dx * il;
+        if (ux * (cx - x[k]) + uy * (cy - y[k]) < 0) {   /* inwards */
+            ux = -ux;
+            uy = -uy;
+        }
+        const float ax = fabsf(ux), ay = fabsf(uy);
+        nx[k] = ux;
+        ny[k] = uy;
+        c[k] = ux * x[k] + uy * y[k] + (ax > ay ? ax : ay);
     }
+    for (int k = 0; k < n; k++) {
+        const int a = k ? k - 1 : n - 1;
+        const float det = nx[a] * ny[k] - ny[a] * nx[k];
+        if (det > -1e-3f && det < 1e-3f) return false;   /* (edges in a line) */
+        const float id = 1.0f / det, px = (c[a] * ny[k] - ny[a] * c[k]) * id, py = (nx[a] * c[k] - c[a] * nx[k]) * id;
+        for (int j = 0; j < n; j++)
+            if (nx[j] * px + ny[j] * py < c[j] - 1e-3f) return false;   /* the inside folded over: none */
+        /* the point along the edges, then along its row */
+        int la = 0, lb = 0, ra = 0, rb = 0, found = 0;
+        float lx = 0, lf = 0, rx = 0, rf = 0;
+        for (int i = 0; i < n; i++) {
+            int p = i, q = i + 1 < n ? i + 1 : 0;
+            if (y[p] > y[q]) {
+                const int t = p;
+                p = q;
+                q = t;
+            }
+            const float h = y[q] - y[p];
+            if (py < y[p] || py > y[q] || h < 1e-6f) continue;
+            const float f = (py - y[p]) / h, ex = x[p] + (x[q] - x[p]) * f;
+            if (!found || ex < lx) la = p, lb = q, lf = f, lx = ex;
+            if (!found || ex > rx) ra = p, rb = q, rf = f, rx = ex;
+            found++;
+        }
+        if (found < 2) return false;
+        const float w = rx - lx, f = w > 1e-6f ? (px - lx) / w : 0.0f;
+        float *m = mix[k];
+        for (int i = 0; i < n; i++) m[i] = 0;
+        m[la] += (1.0f - f) * (1.0f - lf);
+        m[lb] += (1.0f - f) * lf;
+        m[ra] += f * (1.0f - rf);
+        m[rb] += f * rf;
+        float sum = 0;   /* (on the screen the mix is of values over w) */
+        for (int i = 0; i < n; i++) sum += m[i] *= iw[i];
+        sum = 1.0f / sum;
+        for (int i = 0; i < n; i++) m[i] *= sum;
+    }
+    return true;
+}
+
+static void mix_position(Vtx *o, const Vtx *v, const float *m, int n) {
+    float x = 0, y = 0, z = 0, w = 0;
+    for (int i = 0; i < n; i++) {
+        if (m[i] == 0.0f) continue;
+        x += v[i].x * m[i];
+        y += v[i].y * m[i];
+        z += v[i].z * m[i];
+        w += v[i].w * m[i];
+    }
+    o->x = x;
+    o->y = y;
+    o->z = z;
+    o->w = w;
+}
+
+static void mix_colour(Vtx *o, const Vtx *v, const float *m, int n) {
+    float r = 0.5f, g = 0.5f, b = 0.5f, s = 0, t = 0;
+    for (int i = 0; i < n; i++) {
+        if (m[i] == 0.0f) continue;
+        r += (float)v[i].r * m[i];
+        g += (float)v[i].g * m[i];
+        b += (float)v[i].b * m[i];
+        s += v[i].u * m[i];
+        t += v[i].v * m[i];
+    }
+    o->r = r >= 255.0f ? 255 : r > 0 ? (u8)r : 0;
+    o->g = g >= 255.0f ? 255 : g > 0 ? (u8)g : 0;
+    o->b = b >= 255.0f ? 255 : b > 0 ? (u8)b : 0;
+    o->a = v[0].a;
+    o->u = s;
+    o->v = t;
+}
+
+static inline void same_colour(Vtx *o, const Vtx *from) {
+    o->r = from->r;
+    o->g = from->g;
+    o->b = from->b;
+    o->a = from->a;
+    o->u = from->u;
+    o->v = from->v;
+}
+
+static inline void triangle(u32 a, u32 b, u32 c) {
+    u16 *i = &ibuf[ni];
+    i[0] = (u16)a;
+    i[1] = (u16)b;
+    i[2] = (u16)c;
+    ni += 3;
 }
 
 static GPU_TEXTURE_WRAP_PARAM wrap_mode(u32 tex, int axis) {
@@ -331,7 +540,8 @@ static GPU_TEXTURE_WRAP_PARAM wrap_mode(u32 tex, int axis) {
 
 static inline u8 to8(u32 v6) { return (u8)(v6 << 2 | v6 >> 4); }   /* 0-63 to 0-255 */
 
-static void polygon(const GxList *l, const GxPolygon *p) {
+/* A polygon of the list; `mid`: where its vertices are in the halfway picture (NULL: none wanted). */
+static void polygon(const GxList *l, const GxPolygon *p, const GxPoint *mid) {
     u32 attr = p->attr, alpha = (attr >> 16) & 31, mode = (attr >> 4) & 3;
     if (alpha == 0 || mode == 3 || p->count < 3) return;   /* wireframe, shadows: not drawn */
     State s;
@@ -341,7 +551,8 @@ static void polygon(const GxList *l, const GxPolygon *p) {
     if ((l->disp3dcnt & 1) && fmt) {
         tw = 8u << ((p->tex >> 20) & 7);
         th = 8u << ((p->tex >> 23) & 7);
-        GTex *t = texture(l, p->tex, p->pal, tw, th);
+        s.flat = direct_frame && !((attr >> 15) & 1) && tw <= 256 && th <= 256 && mode != 1 && render3d_is_flat(l, p);
+        GTex *t = texture(l, p->tex, p->pal, tw, th, s.flat);
         if (t) {
             s.tex = &t->tex;
             s.wrap = GPU_TEXTURE_WRAP_S(wrap_mode(p->tex, 0)) | GPU_TEXTURE_WRAP_T(wrap_mode(p->tex, 1));
@@ -350,9 +561,14 @@ static void polygon(const GxList *l, const GxPolygon *p) {
     }
     s.env = !s.tex ? ENV_COLOR : mode == 1 ? ENV_DECAL : ENV_TEX;
     s.ref = (u8)(0x80 | ((attr >> 15) & 1) << 6 | ((attr >> 24) & 0x3F));
+    if (direct_frame) {
+        s.ref = s.flat ? 0 : outline_ref((attr >> 24) & 0x3F);
+        s.fog = fog_on && ((attr >> 15) & 1);
+    }
+    if (!s.tex) s.flat = 0;
     s.equal = (attr >> 14) & 1;
     if (p->translucent) {
-        s.pass = alpha == 31 ? PASS_BOTH : PASS_TRANS;
+        s.pass = alpha == 31 && !s.flat ? PASS_BOTH : PASS_TRANS;
         s.depth_write = (attr >> 11) & 1;
     } else {
         s.pass = PASS_OPAQUE;
@@ -360,38 +576,17 @@ static void polygon(const GxList *l, const GxPolygon *p) {
     /* a polygon with holes: the ring of its edge pixels, which may get an outline, then its inside
      * (stencil without 0x80), which may not (render3d_inset) */
     /* (a texture whose format allows holes but that has none is drawn whole: same outlines) */
-    bool split = !opaque_tex && render3d_has_holes(l, p) && nv + 5u * p->count <= MAX_VERTS &&
-                 ni + 9u * p->count <= MAX_INDICES;
-    GxSV sv[10], in[10];
-    if (!split) use_state(&s);
-
-    u32 vp = p->viewport;
-    float x1 = (float)(vp & 0xFF), y1 = (float)((vp >> 8) & 0xFF);
-    float hw = 0.5f * (float)((int)((vp >> 16) & 0xFF) - (int)(vp & 0xFF) + 1);
-    float hh = 0.5f * (float)((int)(vp >> 24) - (int)((vp >> 8) & 0xFF) + 1);
-    float su = 1.0f / (16.0f * (float)tw), sv_ = 1.0f / (16.0f * (float)th);
-    u8 va = (u8)a8(alpha);
-    u32 base = nv;
-    for (u32 k = 0; k < p->count; k++) {
-        const GxVertex *v = &l->v[p->first + k];
-        Vtx *o = &vbuf[nv++];
-        float wr = (float)(v->w > 0 ? v->w : 1);
-        float iw = 1.0f / wr;
-        float sx = ((float)v->x * iw + 1.0f) * hw + x1;   /* DS pixels, from the left */
-        float sy = ((float)v->y * iw + 1.0f) * hh + y1;   /* and from the bottom */
-        float wc = wr * (1.0f / 4096.0f);
-        o->x = (sx * (1.0f / 128.0f) - 1.0f) * wc;
-        o->y = (sy * (1.0f / 96.0f) - 1.0f) * wc;
-        o->w = wc;
-        float d;
-        if (wbuffer) {   /* the depth is w, interpolated by the GPU as it is (C3D_DepthMap) */
-            d = wr * (1.0f / 16777215.0f);
-            o->z = -(d > 1.0f ? 1.0f : d);
-        } else {         /* ((z/w) * 0x4000 + 0x3FFF) * 0x200, as a fraction of 24 bits */
-            d = ((float)v->z * iw * 16384.0f + 16383.0f) * (512.0f / 16777215.0f);
-            o->z = -(d < 0.0f ? 0.0f : d > 1.0f ? 1.0f : d) * wc;
-        }
-        u32 r = v->r, g = v->g, b = v->b;
+    const u32 n = p->count, base = nv;
+    const bool split = !opaque_tex && !s.flat && render3d_has_holes(l, p) && nv + 2u * n <= MAX_VERTS - 64 &&
+                       ni + 9u * n <= MAX_INDICES - 64;
+    set_view(p->viewport);
+    const float su = 1.0f / (16.0f * (float)tw), sv = 1.0f / (16.0f * (float)th);
+    const u8 va = (u8)a8(alpha);
+    const GxVertex *v = &l->v[p->first];
+    Vtx *o = &vbuf[base], *m = &vbuf[MAX_VERTS + base];
+    for (u32 k = 0; k < n; k++) {
+        place(&o[k], (float)v[k].x, (float)v[k].y, (float)v[k].z, (float)v[k].w);
+        u32 r = v[k].r, g = v[k].g, b = v[k].b;
         if (mode == 2) {   /* toon or highlight shading, from the red of the vertex */
             u16 t = l->toon[r >> 1];
             u32 tr = (t & 31) * 2 + ((t & 31) ? 1 : 0), tg = ((t >> 5) & 31) * 2 + (((t >> 5) & 31) ? 1 : 0),
@@ -409,62 +604,66 @@ static void polygon(const GxList *l, const GxPolygon *p) {
                 b = tb;
             }
         }
-        o->r = to8(r);
-        o->g = to8(g);
-        o->b = to8(b);
-        o->a = va;
-        o->u = (float)v->s * su;
-        o->v = (float)v->t * sv_;
-        if (split) {   /* the same vertex on the screen, for render3d_inset */
-            GxSV *q = &sv[k];
-            q->x = sx;
-            q->y = 192.0f - sy;
-            q->z = ((float)v->z * iw * 16384.0f + 16383.0f) * 512.0f;
-            q->iw = iw;
-            q->r = (float)r * 65536.0f * iw;
-            q->g = (float)g * 65536.0f * iw;
-            q->b = (float)b * 65536.0f * iw;
-            q->s = (float)v->s * 4096.0f * iw;
-            q->t = (float)v->t * 4096.0f * iw;
+        o[k].r = to8(r);
+        o[k].g = to8(g);
+        o[k].b = to8(b);
+        o[k].a = va;
+        o[k].u = (float)v[k].s * su;
+        o[k].v = (float)v[k].t * sv;
+    }
+    if (mid) {
+        mid += p->first;
+        for (u32 k = 0; k < n; k++) {
+            place(&m[k], mid[k].x, mid[k].y, mid[k].z, mid[k].w);
+            same_colour(&m[k], &o[k]);
         }
     }
+    nv += n;
+    polys_drawn++;
     if (split) {
         u64 t_split = svcGetSystemTick();
-        int n = (int)p->count;
-        nv = base;   /* (drawn from sv[] instead) */
-        if (render3d_inset(sv, n, in) == n) {
+        float x[10], y[10], iw[10], mix[10][10];
+        for (u32 k = 0; k < n; k++) {
+            iw[k] = 1.0f / (float)(v[k].w > 0 ? v[k].w : 1);
+            x[k] = ((float)v[k].x * iw[k] + 1.0f) * view.hw + view.x1;
+            y[k] = 192.0f - (((float)v[k].y * iw[k] + 1.0f) * view.hh + view.y1);
+        }
+        const bool has_inside = inset(x, y, iw, (int)n, mix);
+        if (has_inside) {
             edge_splits++;
             frame_splits++;
+            for (u32 k = 0; k < n; k++) {
+                mix_position(&o[n + k], o, mix[k], (int)n);
+                mix_colour(&o[n + k], o, mix[k], (int)n);
+                if (!mid) continue;
+                mix_position(&m[n + k], m, mix[k], (int)n);
+                same_colour(&m[n + k], &o[n + k]);
+            }
+            nv += n;
             State inside = s;
-            inside.ref &= (u8)~0x80;
+            inside.ref = direct_frame ? 0 : inside.ref & (u8)~0x80;
             /* every other polygon starts with its inside: consecutive ones share their batches */
             bool inside_first = (edge_splits & 1) != 0;
             for (int part = 0; part < 2; part++) {
                 if ((part == 0) == inside_first) {
                     use_state(&inside);
-                    emit_screen(in, n, va, (float)tw, (float)th);
+                    for (u32 k = 1; k + 1 < n; k++) triangle(base + n, base + n + k, base + n + k + 1);
                 } else {
                     use_state(&s);
-                    for (int k = 0; k < n; k++) {
-                        GxSV ring[4] = {sv[k], sv[(k + 1) % n], in[(k + 1) % n], in[k]};
-                        emit_screen(ring, 4, va, (float)tw, (float)th);
+                    for (u32 k = 0; k < n; k++) {
+                        const u32 j = k + 1 < n ? k + 1 : 0;
+                        triangle(base + k, base + j, base + n + j);
+                        triangle(base + k, base + n + j, base + n + k);
                     }
                 }
             }
-        } else {   /* all edge */
-            use_state(&s);
-            emit_screen(sv, n, va, (float)tw, (float)th);
         }
-        polys_drawn++;
-        frame_split_ticks += svcGetSystemTick() - t_split;   /* (with the batches it flushed) */
-        return;
+        frame_split_ticks += svcGetSystemTick() - t_split;
+        if (has_inside) return;
+        /* (none: all edge) */
     }
-    for (u32 k = 1; k + 1 < p->count; k++) {
-        ibuf[ni++] = (u16)base;
-        ibuf[ni++] = (u16)(base + k);
-        ibuf[ni++] = (u16)(base + k + 1);
-    }
-    polys_drawn++;
+    use_state(&s);
+    for (u32 k = 1; k + 1 < n; k++) triangle(base, base + k, base + k + 1);
 }
 
 /* ---------------------------------------------------------------------------------------------
@@ -591,8 +790,8 @@ static bool self_test(void) {
     else ok = false;
     u32 depth = stencil_low ? ds >> 8 : ds & 0xFFFFFF;
     ok = ok && depth > 0x700000 && depth < 0x900000 && ds_clear == 0xFFFFFFFFu;
-    LOGI("3d", "test de la puce graphique %s : image %s, textures %s, profondeur %08lX (fond %08lX), couleurs %08lX %08lX",
-         ok ? "réussi" : "raté", rows_flip ? "à l'envers" : "à l'endroit", tex_flip ? "à l'envers" : "à l'endroit",
+    LOGI("3d", "test de la puce graphique %s (image de %dx%d) : image %s, textures %s, profondeur %08lX (fond %08lX), couleurs %08lX %08lX",
+         ok ? "réussi" : "raté", W, H, rows_flip ? "à l'envers" : "à l'endroit", tex_flip ? "à l'envers" : "à l'endroit",
          (unsigned long)ds, (unsigned long)ds_clear, (unsigned long)near, (unsigned long)far);
     if (ok) {
         /* the translucent formats (A3I5, A5I3) go as RGBA8: the same square with such a texture */
@@ -628,12 +827,41 @@ static bool init(void) {
         LOGW("3d", "citro3d ne démarre pas : 3D en logiciel");
         return false;
     }
-    target = C3D_RenderTargetCreate(W, H, GPU_RB_RGBA8, GPU_RB_DEPTH24_STENCIL8);
-    rb_color = linearAlloc(W * H * 4);
-    rb_depth = linearAlloc(W * H * 4);
-    vbuf = linearAlloc(MAX_VERTS * sizeof(Vtx));
+    if (g_hires3d) {   /* (the vertices are in the DS's clip space: any size of picture takes them) */
+        W = HIRES_W;
+        H = HIRES_H;
+        target = C3D_RenderTargetCreate(W, H, GPU_RB_RGBA8, GPU_RB_DEPTH24_STENCIL8);
+        int rw = g_wide3d ? WIDE_W : W;   /* (the read-backs: as large as the widest picture) */
+        rb_color = linearAlloc(rw * H * 4);
+        rb_depth = linearAlloc(rw * H * 4);
+        if (target && g_wide3d && !(target_wide = C3D_RenderTargetCreate(WIDE_W, H, GPU_RB_RGBA8, GPU_RB_DEPTH24_STENCIL8))) {
+            LOGW("3d", "pas assez de mémoire pour la 3D en %dx%d : écran du haut en %dx%d", WIDE_W, H, W, H);
+            g_wide3d = false;
+        }
+        if (!target || !rb_color || !rb_depth) {
+            LOGW("3d", "pas assez de mémoire pour la 3D en %dx%d : dessinée en 256x192", W, H);
+            if (target) C3D_RenderTargetDelete(target);
+            if (rb_color) linearFree(rb_color);
+            if (rb_depth) linearFree(rb_depth);
+            if (target_wide) C3D_RenderTargetDelete(target_wide);
+            target = target_wide = NULL;
+            rb_color = rb_depth = NULL;
+            g_wide3d = false;
+        }
+    }
+    target_n = target;
+    if (!target) {
+        W = 256;
+        H = 192;
+        target = target_n = C3D_RenderTargetCreate(W, H, GPU_RB_RGBA8, GPU_RB_DEPTH24_STENCIL8);
+        rb_color = linearAlloc(W * H * 4);
+        rb_depth = linearAlloc(W * H * 4);
+    }
+    vbuf = linearAlloc(SCENES_MAX * MAX_VERTS * sizeof(Vtx));   /* (indices: 16 bits) */
     ibuf = linearAlloc(MAX_INDICES * sizeof(u16));
-    if (!target || !rb_color || !rb_depth || !vbuf || !ibuf) {
+    qvbuf = linearAlloc(MAX_QUADS * 4 * sizeof(Vtx));
+    qibuf = linearAlloc(MAX_QUADS * 6 * sizeof(u16));
+    if (!target || !rb_color || !rb_depth || !vbuf || !ibuf || !qvbuf || !qibuf) {
         LOGW("3d", "pas assez de mémoire pour la puce graphique : 3D en logiciel");
         return false;
     }
@@ -665,6 +893,13 @@ static bool init(void) {
     C3D_TexEnvSrc(&env_decal, C3D_Alpha, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
     C3D_TexEnvFunc(&env_decal, C3D_Alpha, GPU_REPLACE);
     for (int i = 1; i < 6; i++) C3D_TexEnvInit(C3D_GetTexEnv(i));
+    C3D_TexEnvInit(&env_none);
+    C3D_TexEnvInit(&env_alpha);   /* colour times the polygon's alpha (flat polygons) */
+    C3D_TexEnvSrc(&env_alpha, C3D_RGB, GPU_PREVIOUS, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
+    C3D_TexEnvOpRgb(&env_alpha, GPU_TEVOP_RGB_SRC_COLOR, GPU_TEVOP_RGB_SRC_ALPHA, GPU_TEVOP_RGB_SRC_COLOR);
+    C3D_TexEnvFunc(&env_alpha, C3D_RGB, GPU_MODULATE);
+    u_near1 = shaderInstanceGetUniformLocation(prog.vertexShader, "near1");
+    u_near2 = shaderInstanceGetUniformLocation(prog.vertexShader, "near2");
     C3D_CullFace(GPU_CULL_NONE);
 
     if (!self_test()) {
@@ -680,16 +915,43 @@ static u32 clear_depth24(const GxList *l) {
     return d * 0x200 + ((d + 1) / 0x8000) * 0x1FF;
 }
 
+/* The polygons of a list, in the DS's order, made ready: nothing is asked of the GPU. */
+static void scene_polygons(const GxList *l, const GxPoint *mid) {
+    wbuffer = (l->swap >> 1) & 1;
+    highlight = (l->disp3dcnt >> 1) & 1;
+    blend_on = (l->disp3dcnt >> 3) & 1;
+    alpha_ref8 = (l->disp3dcnt >> 2) & 1 ? a8(l->alpha_ref & 31) : 0;
+    view.ready = false;   /* (x_scale) */
+    nv = ni = nrec = 0;
+    for (u32 k = 0; k < l->np; k++)
+        if (!l->p[k].translucent) polygon(l, &l->p[k], mid);
+    static const GxPolygon *order[GX_LIST_POLYS];
+    u32 nt = render3d_translucent_order(l, order);
+    for (u32 k = 0; k < nt; k++) polygon(l, order[k], mid);
+}
+
+static void scene_state(void) {
+    C3D_DepthMap(!wbuffer, -1.0f, 0.0f);
+    set_blend(blend_on);
+}
+
 bool pica3d_draw(const GxList *l, bool depth, GpuPicture *out) {
     if (gstate == G_OFF) init();
     if (gstate != G_READY) return false;
     if (!begin()) return false;
     u64 t0 = svcGetSystemTick();
     frames++;
+    /* the picture: wide for a list built for one (the top screen), else the screens' size */
+    const bool wide = l->wide && target_wide;
+    target = wide ? target_wide : target_n;
+    W = wide ? WIDE_W : target_n->frameBuf.width;
+    x_scale = wide ? 2.0f / (float)(WIDE_W * 256 / HIRES_W) : 1.0f / 128.0f;
+    x_off = wide ? (float)((WIDE_W - HIRES_W) * 256 / HIRES_W / 2) * x_scale - 1.0f : -1.0f;
+    frames_wide += wide;
     frame_batches = frame_splits = 0;
     frame_draw_ticks = frame_split_ticks = 0;
-    sent_valid = false;
     tex_trim();
+    scene_polygons(l, NULL);
 
     /* the rear plane */
     u32 cc = l->clear_color;
@@ -699,24 +961,13 @@ bool pica3d_draw(const GxList *l, bool depth, GpuPicture *out) {
     u32 cs = ((cc >> 24) & 0x3F) | ((cc & 0x8000) ? 0x40 : 0);
     C3D_RenderTargetClear(target, C3D_CLEAR_ALL, clear, stencil_low ? cz << 8 | cs : cs << 24 | cz);
     C3D_FrameDrawOn(target);
-
-    wbuffer = (l->swap >> 1) & 1;
-    highlight = (l->disp3dcnt >> 1) & 1;
-    C3D_DepthMap(!wbuffer, -1.0f, 0.0f);
-    set_blend((l->disp3dcnt >> 3) & 1);
-    alpha_ref8 = (l->disp3dcnt >> 2) & 1 ? a8(l->alpha_ref & 31) : 0;
-
-    nv = ni = 0;
-    batch_open = false;
-    for (u32 k = 0; k < l->np; k++)
-        if (!l->p[k].translucent) polygon(l, &l->p[k]);
-    static const GxPolygon *order[GX_MAX_POLYS];
-    u32 nt = render3d_translucent_order(l, order);
-    for (u32 k = 0; k < nt; k++) polygon(l, order[k]);
-    batch_flush();
+    scene_state();
+    send_batches(vbuf);
     u64 wait = finish(depth);
     out->color = rb_color;
     out->depth = depth ? rb_depth : NULL;
+    out->w = W;
+    out->h = H;
     out->rows_flip = rows_flip;
     out->stencil_low = stencil_low;
     out->gpu_ticks = wait;
@@ -728,16 +979,518 @@ bool pica3d_draw(const GxList *l, bool depth, GpuPicture *out) {
     return true;
 }
 
+/* ---------------------------------------------------------------------------------------------
+ * The whole picture on the GPU (g_direct3d, New 3DS)
+ *
+ * Each 3D frame is drawn into a texture of the video memory (a scene): the fog by the GPU as the
+ * polygons are drawn, then the outlines, by a pass that reads the stencil (the polygon IDs) as a
+ * texture. pica3d_compose then draws both screens: the scene at its size, the 2D over it, enlarged
+ * from 256x192 to 320x240 (each pixel doubled, then smoothed: crisp and even), and copies them
+ * into the screens' framebuffers. The processor neither reads nor writes a pixel of the 3D.
+ *
+ * What differs from the read-back way (finish_gpu): an outline goes to the left or upper pixel of
+ * a border between two polygon IDs, not to the nearer one (both polygons must be able to have one,
+ * so none appears around the holes of a texture); the outlines take the fog in four steps.
+ *
+ * In memory, a texture's first row is its top one, at v = 1. */
+
+int g_tune[8] = {[3] = 1};
+Overlay g_overlay;
+
+#define SCENES 5   /* render3d.c's three pictures, and the two from MID_SCENE */
+#define TEX_W 512
+#define TEX_H 256
+static LightLock gpu_lock;          /* the GPU's state: the 3D's thread and the 2D's take turns */
+static C3D_Tex blank_tex;           /* 8x8, for the texture units that are not used */
+static C3D_Tex scene_tex[SCENES], ids_tex;   /* ids_tex: the depth-stencil buffer seen as a texture */
+static C3D_FrameBuf scene_fb[SCENES];
+static C3D_Tex over_tex, under_tex, other_tex, over2_tex, other2_tex;
+static C3D_FrameBuf over2_fb, other2_fb, top_fbuf, bottom_fbuf;
+static C3D_FogLut fog_lut;
+static u8 fog_table_sent[32];
+static u32 fog_sent = ~0u;
+static u8 density[0x8000 >> 5];
+static u64 direct_scenes, direct_wide, composed, compose_wait, compose_ticks, scene_wait;
+
+static const char *volatile step = "rien";
+void pica3d_state(char *out, size_t size) {
+    snprintf(out, size, "etape %s, %llu scenes, %llu compositions, image ouverte %d, %lu sommets, %lu indices, %lu lots, commandes %.3f",
+             step, (unsigned long long)direct_scenes, (unsigned long long)composed, in_frame, (unsigned long)nv,
+             (unsigned long)ni, (unsigned long)frame_batches, (double)C3D_GetCmdBufUsage());
+}
+
+static bool target_tex(C3D_Tex *t, C3D_FrameBuf *fb, u16 w, u16 h, GPU_TEXCOLOR fmt, GPU_TEXTURE_FILTER_PARAM filter) {
+    if (!C3D_TexInitVRAM(t, w, h, fmt)) return false;
+    C3D_TexSetFilter(t, filter, filter);
+    C3D_TexSetWrap(t, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
+    if (fb) {
+        memset(fb, 0, sizeof *fb);
+        C3D_FrameBufTex(fb, t, GPU_TEXFACE_2D, 0);
+        C3D_FrameBufDepth(fb, NULL, GPU_RB_DEPTH24_STENCIL8);
+    }
+    return true;
+}
+
+static bool screen_buf(C3D_FrameBuf *fb, u16 h) {
+    memset(fb, 0, sizeof *fb);
+    void *c = vramAlloc(C3D_CalcColorBufSize(240, h, GPU_RB_RGBA8));
+    if (!c) return false;
+    C3D_FrameBufAttrib(fb, 240, h, false);
+    C3D_FrameBufColor(fb, c, GPU_RB_RGBA8);
+    C3D_FrameBufDepth(fb, NULL, GPU_RB_DEPTH24_STENCIL8);
+    return true;
+}
+
+bool pica3d_direct_init(void) {
+    step = "test";
+    if (!init() || stencil_low || rows_flip || !tex_flip || rgba8_broken) return false;
+    step = "liberation";
+    /* the read-back way's targets give their place (the self-test leaves a frame open, and
+     * citro3d stops the program when a target is deleted during one) */
+    if (in_frame) C3D_FrameEnd(0);
+    in_frame = false;
+    C3D_RenderTargetDelete(target);
+    if (target_wide) C3D_RenderTargetDelete(target_wide);
+    target_wide = NULL;
+    linearFree(rb_color);
+    linearFree(rb_depth);
+    target = target_n = NULL;
+    rb_color = rb_depth = NULL;
+    LightLock_Init(&gpu_lock);
+    step = "allocation";
+    void *depth = vramAlloc(TEX_W * TEX_H * 4);
+    bool ok = depth && target_tex(&over2_tex, &over2_fb, 512, 512, GPU_RGBA8, GPU_LINEAR);
+    for (int i = 0; ok && i < SCENES; i++) {
+        ok = target_tex(&scene_tex[i], &scene_fb[i], TEX_W, TEX_H, GPU_RGBA8, GPU_NEAREST);
+        if (ok) C3D_FrameBufDepth(&scene_fb[i], depth, GPU_RB_DEPTH24_STENCIL8);
+    }
+    ok = ok && target_tex(&other2_tex, &other2_fb, 512, 512, GPU_RGB565, GPU_LINEAR) &&
+         target_tex(&over_tex, NULL, 256, 256, GPU_RGBA8, GPU_NEAREST) &&
+         target_tex(&other_tex, NULL, 256, 256, GPU_RGB565, GPU_NEAREST) &&
+         target_tex(&under_tex, NULL, 256, 256, GPU_RGB565, GPU_LINEAR) && screen_buf(&top_fbuf, 400) &&
+         screen_buf(&bottom_fbuf, 320);
+    Overlay *o = &g_overlay;
+    ok = ok && C3D_TexInit(&blank_tex, 8, 8, GPU_RGBA8);
+    ok = ok && (o->over = linearAlloc(256 * 256 * 4)) && (o->under = linearAlloc(256 * 192 * 2)) &&
+         (o->other = linearAlloc(256 * 192 * 2));
+    if (!ok) {
+        LOGW("3d", "pas assez de mémoire pour composer les écrans par la puce graphique (vidéo libre : %lu Kio)",
+             (unsigned long)(vramSpaceFree() >> 10));
+        gstate = G_BROKEN;
+        return false;
+    }
+    memset(blank_tex.data, 0, blank_tex.size);
+    C3D_TexFlush(&blank_tex);
+    ids_tex = scene_tex[0];
+    ids_tex.data = depth;
+    memset(o->over, 0, 256 * 256 * 4);
+    memset(o->under, 0, 256 * 192 * 2);
+    memset(o->other, 0, 256 * 192 * 2);
+    o->other_changed = true;
+    LOGI("3d", "écrans composés par la puce graphique (mémoire vidéo libre : %lu Kio)", (unsigned long)(vramSpaceFree() >> 10));
+    step = "pret";
+    return g_direct3d = true;
+}
+
+/* An axis-aligned rectangle; u0, v0 at its (x0, y0) corner, clip coordinates. */
+static u32 quad_at(float x0, float y0, float x1, float y1, float z, const float uv[4][2], u32 rgba) {
+    const float px[4] = {x0, x1, x1, x0}, py[4] = {y0, y0, y1, y1};
+    if (nq == MAX_QUADS) nq = 0;   /* (never: some 20 between two waits for the GPU) */
+    const u32 base = nq * 4, first = nq * 6;
+    nq++;
+    Vtx *o = &qvbuf[base];
+    for (int k = 0; k < 4; k++)
+        o[k] = (Vtx){px[k], py[k], z, 1.0f, (u8)(rgba >> 24), (u8)(rgba >> 16), (u8)(rgba >> 8), (u8)rgba, uv[k][0], uv[k][1]};
+    static const u8 six[6] = {0, 1, 2, 0, 2, 3};
+    for (int k = 0; k < 6; k++) qibuf[first + k] = (u16)(base + six[k]);
+    return first;
+}
+
+/* (after use_vertices(qvbuf)) */
+static void draw_quad(u32 first) { C3D_DrawElements(GPU_TRIANGLES, 6, C3D_UNSIGNED_SHORT, qibuf + first); }
+
+static void send_quads(void) {
+    GSPGPU_FlushDataCache(qvbuf, nq * 4 * sizeof(Vtx));
+    GSPGPU_FlushDataCache(qibuf, nq * 6 * sizeof(u16));
+}
+
+static void plain_state(void) {
+    C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
+    C3D_StencilTest(false, GPU_ALWAYS, 0, 0, 0);
+    C3D_AlphaTest(false, GPU_ALWAYS, 0);
+    C3D_DepthMap(true, -1.0f, 0.0f);
+    C3D_FogGasMode(GPU_NO_FOG, GPU_PLAIN_DENSITY, false);
+    C3D_TexEnvBufUpdate(C3D_Both, 0);
+    for (int i = 1; i < 6; i++) C3D_SetTexEnv(i, &env_none);
+    C3D_TexBind(1, &blank_tex);   /* (these two cannot be let go: citro3d reads what it is given) */
+    C3D_TexBind(2, &blank_tex);
+    set_blend(false);
+}
+
+static u32 lerp_rgb(u32 a, u32 b, u32 f) {   /* DS colours (15 bits); f: 0-128; RGBA8 */
+    u32 out = 0;
+    for (int k = 0; k < 3; k++) {
+        u32 x = (a >> (5 * k)) & 31, y = (b >> (5 * k)) & 31;
+        x = x << 3 | x >> 2;
+        y = y << 3 | y >> 2;
+        out = out << 8 | (x * (128 - f) + y * f) >> 7;
+    }
+    return out << 8 | 0xFF;
+}
+
+/* The outlines (DISP3DCNT bit 5): each pixel's stencil is compared with its right and lower
+ * neighbours', read as the red of ids_tex. */
+static void outlines(const GxList *l, int w, bool fogged_too) {
+    static C3D_TexEnv e[5];
+    static bool ready;
+    if (!ready) {
+        for (int i = 0; i < 5; i++) C3D_TexEnvInit(&e[i]);
+        for (int i = 0; i < 2; i++) {   /* neighbour - pixel, then pixel - neighbour (0 when negative): right in the colour, lower in the alpha */
+            C3D_TexEnvSrc(&e[i], C3D_RGB, i ? GPU_TEXTURE0 : GPU_TEXTURE1, i ? GPU_TEXTURE1 : GPU_TEXTURE0, GPU_PRIMARY_COLOR);
+            C3D_TexEnvSrc(&e[i], C3D_Alpha, i ? GPU_TEXTURE0 : GPU_TEXTURE2, i ? GPU_TEXTURE2 : GPU_TEXTURE0, GPU_PRIMARY_COLOR);
+            C3D_TexEnvOpRgb(&e[i], GPU_TEVOP_RGB_SRC_R, GPU_TEVOP_RGB_SRC_R, GPU_TEVOP_RGB_SRC_COLOR);
+            C3D_TexEnvOpAlpha(&e[i], GPU_TEVOP_A_SRC_R, GPU_TEVOP_A_SRC_R, GPU_TEVOP_A_SRC_ALPHA);
+            C3D_TexEnvFunc(&e[i], C3D_Both, GPU_SUBTRACT);
+            C3D_TexEnvScale(&e[i], C3D_Both, GPU_TEVSCALE_4);
+        }
+        C3D_TexEnvSrc(&e[2], C3D_Both, GPU_PREVIOUS, GPU_PREVIOUS_BUFFER, GPU_PRIMARY_COLOR);   /* the difference */
+        C3D_TexEnvFunc(&e[2], C3D_Both, GPU_ADD);
+        C3D_TexEnvSrc(&e[3], C3D_RGB, GPU_PREVIOUS, GPU_TEXTURE1, GPU_PRIMARY_COLOR);   /* times the neighbour's (0: cannot have one) */
+        C3D_TexEnvSrc(&e[3], C3D_Alpha, GPU_PREVIOUS, GPU_TEXTURE2, GPU_PRIMARY_COLOR);
+        C3D_TexEnvOpRgb(&e[3], GPU_TEVOP_RGB_SRC_COLOR, GPU_TEVOP_RGB_SRC_R, GPU_TEVOP_RGB_SRC_COLOR);
+        C3D_TexEnvOpAlpha(&e[3], GPU_TEVOP_A_SRC_ALPHA, GPU_TEVOP_A_SRC_R, GPU_TEVOP_A_SRC_ALPHA);
+        C3D_TexEnvFunc(&e[3], C3D_Both, GPU_MODULATE);
+        C3D_TexEnvScale(&e[3], C3D_Both, GPU_TEVSCALE_4);
+        C3D_TexEnvSrc(&e[4], C3D_RGB, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);   /* either of them */
+        C3D_TexEnvSrc(&e[4], C3D_Alpha, GPU_PREVIOUS, GPU_PREVIOUS, GPU_PRIMARY_COLOR);
+        C3D_TexEnvOpAlpha(&e[4], GPU_TEVOP_A_SRC_R, GPU_TEVOP_A_SRC_ALPHA, GPU_TEVOP_A_SRC_ALPHA);
+        C3D_TexEnvFunc(&e[4], C3D_Alpha, GPU_ADD);
+        ready = true;
+    }
+    plain_state();
+    use_vertices(qvbuf);
+    for (int i = 0; i < 5; i++) C3D_SetTexEnv(i, &e[i]);
+    C3D_TexEnvBufUpdate(C3D_Both, 1);
+    for (int i = 0; i < 3; i++) C3D_TexBind(i, &ids_tex);
+    C3D_FVUnifSet(GPU_VERTEX_SHADER, u_near1, 1.0f / TEX_W, 0, 0, 0);
+    C3D_FVUnifSet(GPU_VERTEX_SHADER, u_near2, 0, -1.0f / TEX_H, 0, 0);
+    C3D_AlphaTest(true, GPU_GREATER, 0);
+    C3D_StencilTest(true, GPU_EQUAL, 0x80, 0x80, 0);
+    C3D_StencilOp(GPU_STENCIL_KEEP, GPU_STENCIL_KEEP, GPU_STENCIL_KEEP);
+    /* (not the last column nor the bottom row: beyond them, nothing was drawn) */
+    const float x1 = 1.0f - 2.0f / (float)w, y0 = -1.0f + 2.0f / 240.0f;
+    const float u1 = (float)(w - 1) / TEX_W, v0 = 1.0f / TEX_H, v1 = 240.0f / TEX_H;
+    const float uv[4][2] = {{0, v0}, {u1, v0}, {u1, v1}, {0, v1}};
+    /* from the farthest polygons' colour to the nearest's: where the fog is thicker, over */
+    u32 z = 0, done = 0;
+    for (int step = 0; step < 4; step++) {
+        static const u8 from[4] = {0, 20, 60, 100}, mid[4] = {0, 40, 80, 118};
+        if (step) {
+            if (!fogged_too) break;
+            while (z < 0x400 && density[z] < from[step]) z++;
+            if (z == 0x400) break;
+        }
+        const GPU_WRITEMASK rgb = (GPU_WRITEMASK)(GPU_WRITE_RED | GPU_WRITE_GREEN | GPU_WRITE_BLUE);
+        C3D_DepthTest(step != 0, GPU_LEQUAL, rgb);
+        draw_quad(quad_at(-1.0f, y0, x1, 1.0f, -(float)z / 1024.0f, uv, lerp_rgb(l->edge_color[0], l->fog_color & 0x7FFF, mid[step])));
+        done++;
+    }
+    (void)done;
+    C3D_FVUnifSet(GPU_VERTEX_SHADER, u_near1, 0, 0, 0, 0);
+    C3D_FVUnifSet(GPU_VERTEX_SHADER, u_near2, 0, 0, 0, 0);
+    C3D_TexEnvBufUpdate(C3D_Both, 0);
+}
+
+/* Until the GPU has finished what it was given: a new frame can begin. */
+static volatile bool scenes_sent;   /* the GPU may still be at the last scenes: their vertices and textures are its own */
+static u64 gpu_wait(void) {
+    u64 t0 = svcGetSystemTick();
+    while (!in_frame && !(in_frame = C3D_FrameBegin(C3D_FRAME_NONBLOCK))) svcSleepThread(100000);
+    scenes_sent = false;
+    nq = 0;
+    return svcGetSystemTick() - t0;
+}
+
+/* One picture of the list made ready, into a scene. */
+static void send_scene(const GxList *l, int scene, const Vtx *v) {
+    frame_batches = 0;
+    direct_scenes++;
+    direct_wide += l->wide;
+    u32 cc = l->clear_color, cz = clear_depth24(l);
+    u32 clear = (lerp_rgb(cc & 0x7FFF, l->fog_color & 0x7FFF, fog_on && (cc & 0x8000) ? density[cz >> 14] : 0) & ~0xFFu) | a8((cc >> 16) & 31);
+    C3D_FrameBufClear(&scene_fb[scene], C3D_CLEAR_ALL, clear, (u32)outline_ref((cc >> 24) & 0x3F) << 24 | cz);
+    C3D_SetFrameBuf(&scene_fb[scene]);
+    C3D_SetViewport(0, 0, (u32)W, HIRES_H);
+    plain_state();
+    if (fog_on) {
+        u32 f = lerp_rgb(l->fog_color & 0x7FFF, 0, 0);
+        C3D_FogColor(f >> 24 | ((f >> 16) & 0xFF) << 8 | ((f >> 8) & 0xFF) << 16);
+        C3D_FogLutBind(&fog_lut);
+    }
+    scene_state();
+    send_batches(v);
+    if ((l->disp3dcnt & (1 << 5)) && !g_tune[0]) {
+        C3D_SetFrameBuf(&scene_fb[scene]);   /* (what was drawn is written out: the pass reads it) */
+        C3D_SetViewport(0, 0, (u32)W, HIRES_H);
+        outlines(l, W, fog_on);
+    }
+}
+
+/* The pictures of one list: its own into `scene`, and with `mid` the halfway one into `mid_scene`. The
+ * polygons are gone through once, for both, and the GPU is taken only to hand them over: meanwhile
+ * the 2D's thread can put together the screens of the frame before (kept waiting, its second picture
+ * missed its refresh when a list took long). */
+bool pica3d_draw_scenes(const GxList *l, int scene, const GxPoint *mid, int mid_scene, GpuPicture *out) {
+    if (scenes_sent) {   /* (nearly always over: the screens were put together from them) */
+        LightLock_Lock(&gpu_lock);
+        g_core2_3d = C2_3D_GPU;
+        gpu_wait();
+        LightLock_Unlock(&gpu_lock);
+    }
+    g_core2_3d = C2_3D_POLYGONS;
+    u64 t0 = svcGetSystemTick();
+    frames++;
+    W = l->wide ? WIDE_W : HIRES_W;
+    H = HIRES_H;
+    x_scale = l->wide ? 2.0f / (float)(WIDE_W * 256 / HIRES_W) : 1.0f / 128.0f;
+    x_off = l->wide ? (float)((WIDE_W - HIRES_W) * 256 / HIRES_W / 2) * x_scale - 1.0f : -1.0f;
+    frame_batches = frame_splits = 0;
+    frame_draw_ticks = frame_split_ticks = 0;
+    tex_trim();
+
+    /* the fog: the DS's table as the GPU's 128 steps by depth */
+    fog_on = (l->disp3dcnt & (1 << 7)) && !(l->disp3dcnt & (1 << 6)) && !g_tune[1];
+    if (fog_on) {
+        u32 how = l->fog_offset | (l->disp3dcnt & 0xF00) << 8;
+        if (how != fog_sent || memcmp(fog_table_sent, l->fog_table, 32)) {
+            fog_sent = how;
+            memcpy(fog_table_sent, l->fog_table, 32);
+            render3d_fog_densities(l, density);
+            float lut[256];
+            for (int i = 0; i < 128; i++) {
+                float a = 1.0f - density[i * 8] / 128.0f, b = 1.0f - density[i < 127 ? i * 8 + 8 : 1023] / 128.0f;
+                lut[i] = a;
+                lut[i + 128] = b - a;
+            }
+            FogLut_FromArray(&fog_lut, lut);
+        }
+        bool any = false;
+        for (int i = 0; i < 32; i++) any |= l->fog_table[i] != 0;
+        fog_on = any;
+    }
+
+    direct_frame = true;
+    scene_polygons(l, mid);
+    GSPGPU_FlushDataCache(vbuf, nv * sizeof(Vtx) + 32);
+    if (mid) GSPGPU_FlushDataCache(vbuf + MAX_VERTS, nv * sizeof(Vtx) + 32);
+    GSPGPU_FlushDataCache(ibuf, ni * sizeof(u16) + 32);
+    const u64 t1 = svcGetSystemTick();
+
+    LightLock_Lock(&gpu_lock);
+    step = "scene : attente";
+    g_core2_3d = C2_3D_GPU;
+    gpu_wait();
+    const u64 t2 = svcGetSystemTick(), wait = t2 - t1;
+    step = "scene : envoi";
+    g_core2_3d = C2_3D_POLYGONS;
+    if (mid) {
+        send_scene(l, mid_scene, vbuf + MAX_VERTS);
+        send_quads();
+        /* (the clearing of the second one, queued at once, must come after the drawing of the first) */
+        C3D_FrameSplit(GX_CMDLIST_FLUSH);
+    }
+    send_scene(l, scene, vbuf);
+    send_quads();
+    direct_frame = false;
+    float usage = C3D_GetCmdBufUsage();
+    if (usage > cmdbuf_peak) cmdbuf_peak = usage;
+    C3D_FrameEnd(GX_CMDLIST_FLUSH);
+    in_frame = false;
+    scenes_sent = true;
+    step = "scene : fin";
+    LightLock_Unlock(&gpu_lock);
+    wait_ticks += wait;
+    scene_wait += wait;
+    out->w = W;
+    out->h = H;
+    out->gpu_ticks = wait;
+    out->prep_ticks = svcGetSystemTick() - t0 - wait;
+    out->batches = frame_batches;
+    out->splits = frame_splits;
+    out->draw_ticks = frame_draw_ticks;
+    out->split_ticks = frame_split_ticks;
+    return true;
+}
+
+/* A rectangle of a screen (pixels from its top left corner; the framebuffers are turned: a row of
+ * memory is a column of the screen), showing the texture from (u0, v0) to (u1, v1); `turn`: u goes
+ * down the screen. */
+static void screen_quad(int screen_w, float x0, float y0, float x1, float y1, float u0, float v0, float u1, float v1, bool turn) {
+    const float cx0 = 1.0f - y1 / 120.0f, cx1 = 1.0f - y0 / 120.0f;
+    const float cy0 = 1.0f - 2.0f * x0 / (float)screen_w, cy1 = 1.0f - 2.0f * x1 / (float)screen_w;
+    /* corners: bottom left, top left, top right, bottom right of the rectangle on the screen */
+    const float uv[4][2] = {{u0, v1}, {u0, v0}, {u1, v0}, {u1, v1}};
+    const float uvt[4][2] = {{u1, v0}, {u0, v0}, {u0, v1}, {u1, v1}};
+    draw_quad(quad_at(cx0, cy0, cx1, cy1, -0.5f, turn ? uvt : uv, 0xFFFFFFFFu));
+}
+
+static void bind_plain(C3D_Tex *t) {
+    static C3D_TexEnv env;
+    static bool ready;
+    if (!ready) {
+        C3D_TexEnvInit(&env);
+        C3D_TexEnvSrc(&env, C3D_Both, GPU_TEXTURE0, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
+        ready = true;
+    }
+    C3D_SetTexEnv(0, &env);
+    C3D_TexBind(0, t);
+}
+
+#define UPLOAD(in, out)                                                                        \
+    (GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(1) | GX_TRANSFER_RAW_COPY(0) |          \
+     GX_TRANSFER_IN_FORMAT(in) | GX_TRANSFER_OUT_FORMAT(out) | GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO))
+
+/* A 256-pixel wide texture (its rows y0 to y1), each pixel four times, into one twice as large. */
+static void doubled(C3D_Tex *t, C3D_FrameBuf *fb, float y0, float y1) {
+    C3D_SetFrameBuf(fb);
+    C3D_SetViewport(0, 0, 512, 512);
+    bind_plain(t);
+    const float a = 1.0f - y1 / 256.0f, b = 1.0f - y0 / 256.0f;
+    const float uv[4][2] = {{0, a}, {1, a}, {1, b}, {0, b}};
+    draw_quad(quad_at(-1.0f, 2.0f * a - 1.0f, 1.0f, 2.0f * b - 1.0f, -0.5f, uv, 0xFFFFFFFFu));
+}
+
+void pica3d_compose(int scene, bool see_under, bool wide, int top_engine, u16 *top_out, u16 *bottom_out) {
+    Overlay *o = &g_overlay;
+    LightLock_Lock(&gpu_lock);
+    step = "composition : attente";
+    u64 waited = gpu_wait(), t0 = svcGetSystemTick();
+    step = "composition : textures";
+    if (scene >= MID_SCENE && render3d_mid_scene() != scene) scene = render3d_scene(&see_under, &wide);   /* (drawn over) */
+    if (scene < 0 || !o->sees_3d) scene = -1;
+    see_under = see_under && scene >= 0;
+    const bool over = o->over_first < o->over_end;
+    const int first = o->over_first, end = o->over_end;
+    wide = wide && scene >= 0 && top_engine == 0;
+    static bool over_sent, under_sent;   /* the textures hold the 2D as it is */
+    if (!o->again) over_sent = under_sent = false;
+    const bool send_over = over && !over_sent;
+    if (send_over) {
+        over_sent = true;
+        GSPGPU_FlushDataCache(o->over, 256 * OVER_ROWS * 4);
+        C3D_SyncDisplayTransfer(o->over, GX_BUFFER_DIM(256, OVER_ROWS), over_tex.data, GX_BUFFER_DIM(256, OVER_ROWS),
+                                UPLOAD(GX_TRANSFER_FMT_RGBA8, GX_TRANSFER_FMT_RGBA8));
+    }
+    if (see_under && !under_sent) {
+        under_sent = true;
+        GSPGPU_FlushDataCache(o->under, 256 * 192 * 2);
+        C3D_SyncDisplayTransfer((u32 *)(void *)o->under, GX_BUFFER_DIM(256, 192), under_tex.data, GX_BUFFER_DIM(256, 192),
+                                UPLOAD(GX_TRANSFER_FMT_RGB565, GX_TRANSFER_FMT_RGB565));
+    }
+    if (o->other_changed) {
+        GSPGPU_FlushDataCache(o->other, 256 * 192 * 2);
+        C3D_SyncDisplayTransfer((u32 *)(void *)o->other, GX_BUFFER_DIM(256, 192), other_tex.data, GX_BUFFER_DIM(256, 192),
+                                UPLOAD(GX_TRANSFER_FMT_RGB565, GX_TRANSFER_FMT_RGB565));
+    }
+    step = "composition : dessin";
+    plain_state();
+    use_vertices(qvbuf);
+    if (o->other_changed) doubled(&other_tex, &other2_fb, 0, 192);
+    if (send_over) doubled(&over_tex, &over2_fb, (float)first, (float)end);
+    for (int s = 0; s < 2; s++) {
+        const int sw = s ? 320 : 400, x0 = s ? 0 : 40;
+        const bool is_a = (s == 0) == (top_engine == 0);
+        C3D_FrameBuf *fb = s ? &bottom_fbuf : &top_fbuf;
+        if (!s || is_a) C3D_FrameBufClear(fb, C3D_CLEAR_COLOR, 0x000000FF, 0);
+        C3D_SetFrameBuf(fb);
+        C3D_SetViewport(0, 0, 240, (u32)sw);
+        set_blend(false);
+        if (!is_a) {
+            bind_plain(&other2_tex);
+            screen_quad(sw, (float)x0, 0, (float)(x0 + 320), 240, 0, 1, 1, 1 - 384.0f / 512, false);
+            continue;
+        }
+        if (scene >= 0) {
+            if (see_under) {
+                bind_plain(&under_tex);
+                screen_quad(sw, (float)x0, 0, (float)(x0 + 320), 240, 0, 1, 1, 1 - 192.0f / 256, false);
+                if (o->blends_3d) C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA, GPU_ONE, GPU_ONE);
+                else C3D_AlphaTest(true, GPU_GREATER, 0);
+            }
+            bind_plain(&scene_tex[scene]);
+            const int w = wide ? WIDE_W : HIRES_W;
+            screen_quad(sw, wide ? 0 : (float)x0, 0, wide ? (float)sw : (float)(x0 + 320), 240, 0, 240.0f / TEX_H,
+                        (float)w / TEX_W, 0, false);
+            C3D_AlphaTest(false, GPU_ALWAYS, 0);
+        }
+        if (over) {
+            C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ONE_MINUS_SRC_ALPHA, GPU_ONE, GPU_ONE);
+            bind_plain(&over2_tex);
+            screen_quad(sw, (float)x0, (float)first * 1.25f, (float)(x0 + 320), (float)end * 1.25f, 0,
+                        1 - (float)first / 256, 1, 1 - (float)end / 256, false);
+            if (wide) {
+                bind_plain(&over_tex);
+                for (int k = 0; k < 2; k++) {
+                    const float v = 1 - ((float)(192 + k) + 0.5f) / 256;
+                    screen_quad(sw, k ? 360 : 0, 0, k ? 400 : 40, 240, 0, v, 192.0f / 256, v, true);
+                }
+            }
+        }
+    }
+    step = "composition : envoi";
+    send_quads();
+    C3D_FrameSplit(GX_CMDLIST_FLUSH);
+    for (int s = 0; s < 2; s++)
+        GX_DisplayTransfer((s ? &bottom_fbuf : &top_fbuf)->colorBuf, GX_BUFFER_DIM(240, s ? 320 : 400),
+                           (u32 *)(void *)(s ? bottom_out : top_out), GX_BUFFER_DIM(240, s ? 320 : 400),
+                           GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(0) | GX_TRANSFER_RAW_COPY(0) |
+                               GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) | GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB565) |
+                               GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO));
+    C3D_FrameEnd(GX_CMDLIST_FLUSH);
+    in_frame = false;
+    compose_ticks += svcGetSystemTick() - t0;
+    step = "composition : fin";
+    waited += gpu_wait();
+    compose_wait += waited;
+    composed++;
+    GSPGPU_InvalidateDataCache(top_out, 400 * 240 * 2);
+    GSPGPU_InvalidateDataCache(bottom_out, 320 * 240 * 2);
+    LightLock_Unlock(&gpu_lock);
+}
+
+static void direct_describe(char *out, size_t size) {
+    const double ms = 1000.0 / SYSCLOCK_ARM11;
+    snprintf(out, size, "écrans composés par la puce graphique : %llu images 3D (%llu larges), attente avant chacune %.2f ms ; "
+             "%llu compositions, %.2f ms de préparation et %.2f ms d'attente ; %llu polygones, %llu lots, %llu à trous ; "
+             "textures : %llu envois (%llu Kio), %llu retirées, %lu Kio gardés, %llu sans place, %llu refusées ; "
+             "commandes %.0f %% au plus",
+             (unsigned long long)direct_scenes, (unsigned long long)direct_wide,
+             direct_scenes ? (double)scene_wait * ms / (double)direct_scenes : 0, (unsigned long long)composed,
+             composed ? (double)compose_ticks * ms / (double)composed : 0, composed ? (double)compose_wait * ms / (double)composed : 0,
+             (unsigned long long)polys_drawn, (unsigned long long)batches, (unsigned long long)edge_splits,
+             (unsigned long long)uploads, (unsigned long long)(upload_bytes >> 10), (unsigned long long)evictions,
+             (unsigned long)(gtex_bytes >> 10), (unsigned long long)tex_no_slot, (unsigned long long)tex_init_failed,
+             (double)cmdbuf_peak * 100.0);
+}
+
+u32 pica3d_refreshes(void) { return C3D_FrameCounter(0); }
+
 void pica3d_describe(char *out, size_t size) {
     if (gstate != G_READY) {
         snprintf(out, size, "%s", gstate == G_OFF ? "puce graphique pas encore utilisée" : "puce graphique hors service (3D en logiciel)");
         return;
     }
+    if (g_direct3d) {
+        direct_describe(out, size);
+        return;
+    }
     double wait = frames ? (double)wait_ticks * 1000.0 / SYSCLOCK_ARM11 / (double)frames : 0;
-    snprintf(out, size, "puce graphique : %llu images, %llu polygones, %llu lots ; attente du dessin %.2f ms par image "
+    snprintf(out, size, "puce graphique : %llu images de %dx%d (%llu de %dx%d, larges, pour l'écran du haut), %llu polygones, "
+             "%llu lots ; attente du dessin %.2f ms par image "
              "(pire %.2f ms) ; textures : %llu envois (%llu Kio), %llu retirées, %lu Kio gardés, %llu sans place, "
              "%llu refusées ; commandes %.0f %% au plus ; %llu polygones à trous en deux parties (bord, intérieur)",
-             (unsigned long long)frames, (unsigned long long)polys_drawn, (unsigned long long)batches, wait,
+             (unsigned long long)frames, target_n ? target_n->frameBuf.width : W, H, (unsigned long long)frames_wide,
+             WIDE_W, H, (unsigned long long)polys_drawn, (unsigned long long)batches, wait,
              (double)wait_max * 1000.0 / SYSCLOCK_ARM11, (unsigned long long)uploads,
              (unsigned long long)(upload_bytes >> 10), (unsigned long long)evictions, (unsigned long)(gtex_bytes >> 10),
              (unsigned long long)tex_no_slot, (unsigned long long)tex_init_failed, (double)cmdbuf_peak * 100.0,

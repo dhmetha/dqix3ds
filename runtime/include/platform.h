@@ -38,7 +38,7 @@ bool live_flush(int max_frames);
 bool reports_send(const char *diag_dir, const char *current, void (*refresh)(void));
 /* Remote control by the PC over the live link (net_3ds.c): pilot_input adds the keys the PC
  * sent for this frame (true if it did); pilot_take_action gives what the PC asked for. */
-enum { PILOT_NONE, PILOT_CAPTURE, PILOT_RESTART, PILOT_QUIT };
+enum { PILOT_NONE, PILOT_CAPTURE, PILOT_VIEW, PILOT_RESTART, PILOT_QUIT };
 bool pilot_input(u32 *buttons, bool *touch, int *tx, int *ty, int *stick);
 int pilot_take_action(void);
 /* The 2D thread (gpu2d.c, New 3DS) draws a frame for the screens: platform_pictures_begin before
@@ -48,6 +48,7 @@ int pilot_take_action(void);
 void platform_pictures_begin(int top_engine);
 void platform_lines(int done);
 void platform_pictures(int top_engine);
+void platform_pictures_second(int top_engine);   /* 3DS: after a halfway picture, the frame's own */
 /* 3DS: how evenly the pictures reached the screens over the session (the "1 % low"), for the
  * report. */
 void platform_smoothness(char *out, size_t size);

@@ -99,12 +99,22 @@ void io_math_restore(const u32 params[6], u16 divcnt, u16 sqrtcnt);
 /* ---- gpu2d.c ---- */
 /* Pictures of the two 2D engines (A, B), 256x192, DS colours (15 bits, red in the low bits). */
 extern u16 g_screen[2][192 * 256];
+/* Where engine A's picture is the 3D as it is (no 2D over it, no effect on it): 1. By line: 0 none
+ * of the line, 1 some, 2 all of it. Kept with g_hires3d: there the screens get the 3D drawn at
+ * their size (main_3ds.c). */
+extern u8 g_pure3d[192 * 256], g_pure3d_line[192];
+/* With g_wide3d, by line of engine A: how its first and last pixels show the 3D, for the sides of a
+ * wide top screen. Bits 0-1 the first, 2-3 the last: 0 not the 3D, 1 as it is, 2 with the
+ * brightness effect of bits 8-9 (1 up, 2 down) and 10-14 (factor /16). Bits 16-17 and 18-22: the
+ * master brightness of the line, the same way. */
+extern u32 g_side3d[192];
 void gpu2d_init(void);                   /* the drawing thread, on the New 3DS */
 void gpu2d_line(int line);               /* HBlank of a visible line: drawn now or by the thread */
 void gpu2d_vblank(void);                 /* VBlank: copies what the frame is drawn from (New 3DS) */
 void gpu2d_after_present(void);          /* the screens are updated: the thread draws the next frame */
 bool gpu2d_shown_drawn(void);            /* the frame the screens get at this VBlank was drawn */
 bool gpu2d_shown_new_3d(void);           /* ... and shows a 3D picture not shown before */
+bool gpu2d_drawing_new_3d(void);
 u64 gpu2d_busy_drops(void);              /* frames not drawn because the 2D thread was busy */
 u64 gpu2d_sync_skips(void);              /* frames not drawn: no new 3D picture in them */
 bool gpu2d_may_skip(void);               /* the next frame may go undrawn */
@@ -112,6 +122,9 @@ void gpu2d_copy_stats(double *ms, double *kib);   /* the copy at each VBlank: ti
 bool gpu2d_async(void);                  /* lines drawn by the thread */
 bool gpu2d_skip_helps(void);             /* not drawing a frame would let the game catch up */
 u64 gpu2d_take_worker_ticks(void);       /* the thread's drawing time since the last call */
+void platform_note_exceptions(void);   /* debug build, 3DS: for the calling thread */
+extern volatile int g_burst;           /* debug build: so many of the next shown pictures go to the PC ("rafale n") */
+extern int g_tune[8];                   /* debug build: settings changed live by the PC ("reglage n v") */
 extern bool g_gpu2d_skip;                /* frame not drawn (frame skipping, set by the platform) */
 void gpu2d_affine_written(u32 off);      /* the game wrote a BG reference point */
 int gpu2d_top_engine(void);              /* engine shown on the top screen (POWCNT1 bit 15) */
@@ -280,6 +293,7 @@ extern char g_prof_summary[96];
 
 /* ---- arm7.c ---- */
 void arm7_redirect_save(const char *path);   /* save writes go there from now on */
+void arm7_save_now(void);                    /* writes the save file if the game changed it (before stopping) */
 
 /* ---- cart.c ---- */
 bool cart_open(const char *rom_path);

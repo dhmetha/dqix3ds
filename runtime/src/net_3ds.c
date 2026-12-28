@@ -434,6 +434,7 @@ static bool live_send_some(int s, bool idle_wait) {
  *     touches <steps>     keys for some frames: "A:5 _:30 DOWN+B:4 T128,96:3" (_ none,
  *                         T<x>,<y> a touch of the lower screen; up to 6000 frames a step)
  *     capture             a capture of both screens
+ *     vue                 the screens as they are, alone (the game hardly stops)
  *     relancer            quit and start again (a new session)
  *     quitter             quit
  *     installer <size> <sha256 hex>   then <size> bytes: a .cia, installed, then a restart
@@ -470,7 +471,7 @@ static volatile bool pilot_used;      /* the PC sent a command this session */
 static u32 last_counter;
 static char in_buf[4096];
 static size_t in_len;
-static u8 net_buf[64 << 10];
+static u8 net_buf[128 << 10];
 static bool am_ready;
 
 static void pilot_msg(const char *fmt, ...) {
@@ -600,6 +601,11 @@ static void pilot_keys(char *spec) {
     }
     LightLock_Lock(&p_lock);
     if (steps_pos == steps_n) steps_n = steps_pos = step_done = 0;
+    if (steps_pos) {   /* (the steps already played give their place) */
+        steps_n -= steps_pos;
+        memmove(steps, steps + steps_pos, (size_t)steps_n * sizeof steps[0]);
+        steps_pos = 0;
+    }
     int room = STEPS_MAX - steps_n;
     if (n > room) n = room;
     memcpy(&steps[steps_n], parsed, (size_t)n * sizeof parsed[0]);
@@ -625,6 +631,8 @@ static bool pilot_install(int s, u32 size, const char *sha_hex) {
     bool writing = am_ready && R_SUCCEEDED(r);
     if (writing) pilot_msg("installation d'une nouvelle version (%lu Kio)...", (unsigned long)(size >> 10));
     else pilot_msg("installation impossible (AM %08lX) : la version reçue est ignorée", (unsigned long)r);
+    int window = 256 << 10;   /* (the service's default lets little on its way at a time) */
+    setsockopt(s, SOL_SOCKET, SO_RCVBUF, &window, sizeof window);
     Sha256 c;
     sha256_init(&c);
     u32 off = 0, tenth = 0;
@@ -704,6 +712,14 @@ static bool pilot_run(int s, unsigned long counter, char *cmd) {
         pilot_keys(cmd + 8);
     } else if (strcmp(cmd, "capture") == 0) {
         pilot_action = PILOT_CAPTURE;
+    } else if (strcmp(cmd, "vue") == 0) {
+        pilot_action = PILOT_VIEW;
+    } else if (strncmp(cmd, "rafale ", 7) == 0) {
+        int n = atoi(cmd + 7);
+        if (n > 0 && n <= 16) g_burst = n;
+    } else if (strncmp(cmd, "reglage ", 8) == 0) {
+        int n, v;
+        if (sscanf(cmd + 8, "%d %d", &n, &v) == 2 && n >= 0 && n < 8) g_tune[n] = v;
     } else if (strcmp(cmd, "relancer") == 0) {
         pilot_action = PILOT_RESTART;
     } else if (strcmp(cmd, "quitter") == 0) {

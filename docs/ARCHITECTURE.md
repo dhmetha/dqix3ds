@@ -130,14 +130,53 @@ changes nothing lets time advance to the next interrupt.
   using depth and stencil; toon shading, transparency and shadow polygons follow the DS. As on
   a DS, only pixels on the edge of their polygon can be outlined: the stencil's top bit marks
   them, and a polygon with transparent texels is drawn as an edge ring and an inside.
-- Screens (`main_3ds.c`): on New 3DS, each 256×192 DS picture is enlarged to 320×240, the height
-  of the 3DS screens (the whole bottom screen; on top, a band of 40 columns on each side keeps
-  the 4:3). Every 4 pixels give 5, in both directions: the first and last are the pixels
-  themselves, the three others mix two neighbours (weights 3/32, 16/32, 29/32), as a picture
-  doubled and then smoothed would. A thread on the second core does it, following the 2D thread
-  line by line; at VBlank the game waits for it only within the time left in the frame,
-  otherwise the pictures go to the screens at the next VBlank. On the other models, the
-  pictures are copied at their size.
+- Screens put together by the PICA200 (`g_direct3d`, `pica3d_compose`), the usual way on New 3DS:
+  - Nothing is read back. The 3D is drawn at the screens' size into a texture, its outlines worked
+    out by the GPU from the polygon numbers in the stencil, its fog from a table. The compositor
+    gives, for engine A, what lies over the 3D (colour and how much of the 3D shows through) and
+    what lies under it; the GPU enlarges them by 1.25 and puts the three together.
+  - Only the 2D lines that changed are drawn again (`find_dirty`): their registers, the sprites on
+    them, or their engine's memory and palettes, compared while they are copied at the VBlank.
+  - 60 pictures a second from a game that draws its 3D 30 times: between two lists, a picture
+    halfway (`mid_list`, render3d.c). `gpu3d.c` notes each group of vertices sent under one matrix;
+    the same group in the list before gives its movement, and half of it moves its vertices. A
+    group not found, or that jumped, stays where it is. The halfway picture is shown first, the
+    list's own at the next refresh, each handed over just after a refresh so that none is replaced
+    before it was seen.
+    The polygons are gone through once for both pictures (`pica3d_draw_scenes`), without holding the
+    GPU, so the 2D's thread can put the screens together meanwhile.
+  - If a start with this way stops within its first seconds, the next one uses the way below.
+- Screens without that (`main_3ds.c`): on New 3DS, the pictures are 320×240, the height of the 3DS screens
+  (the whole bottom screen; on top, a band of 40 columns on each side keeps the 4:3).
+  - The 3D is drawn at that size (`g_hires3d`): the PICA200 draws the polygons into a 320×240
+    picture (the vertices are in the DS's clip space, so only the viewport changes), and the
+    outlines and the fog are worked out on it as on the DS's (`finish_rows_hr`, one pixel wide at
+    that size). The compositor's 256×192 picture is taken from it, 4 pixels of every 5 in each
+    direction (those nearest each DS pixel's middle; an outline on a row or column left out goes
+    to the next DS pixel). On PC, with that picture enlarged as input, the result is the DS
+    finishing to the pixel (`DQIX_CHECK_HIRES`).
+  - The rest is enlarged: every 4 pixels give 5, in both directions, the first and last being
+    the pixels themselves and the three others mixing two neighbours (weights 3/32, 16/32,
+    29/32), as a picture doubled and then smoothed would.
+  - The compositor notes the pixels of engine A that show the 3D as it is (`g_pure3d`: 3D on top,
+    no blending, no fade, no master brightness): there the screens take the 3D drawn at their
+    size, elsewhere the enlarged picture. Flat polygons are left to the enlarged picture:
+    textured, one w for all vertices, one texel per DS pixel, not turned (the game's text, icons
+    and some characters drawn as sprites), only where their texture is not transparent; drawn at
+    1.25 pixels per texel they would be uneven.
+  - Wide top screen (`g_wide3d`): when the 3D is on the top screen (POWCNT1 bit 15), its frames
+    are drawn 400×240, the DS's view in the middle 320 columns. The geometry engine (`gpu3d.c`)
+    clips the polygons of the scene (perspective projection, whole-width viewport) at
+    x = ±1.25 w instead of ±w, and keeps those only visible there; the polygon and vertex
+    counts the game reads stay the DS's (`ds_np`, `ds_nv`). An orthographic polygon across the
+    DS's whole width (a backdrop, a fade over the screen) is carried on to the new edges, its
+    colour and texture coordinates extrapolated; the game's text and windows stay in the middle.
+    The sides show that 3D as the DS picture shows the 3D at its first and last pixel of the
+    line (`g_side3d`): as it is, with the same brightness effects, or black. What the game
+    itself leaves out (objects out of the DS's view) is missing there.
+  - A thread on the second core does it, following the 2D thread line by line; at VBlank the
+    game waits for it only within the time left in the frame, otherwise the pictures go to the
+    screens at the next VBlank. On the other models, the pictures are copied at their size.
 
 **Sound.** The ARM7 is recompiled like the ARM9. Its 16 sound channels are mixed by the runtime
 and then played by the 3DS DSP. All of this runs on a core separate from the game.
@@ -174,11 +213,10 @@ tell how far we can go.
 ## What will come on top
 
 Once the game is faithful to the original:
-- top screen at 400×240 (widened 3D camera, repositioned interface);
+- on the wide top screen, the objects the game leaves out beyond the DS's view (its own culling);
 - 60 fps as an option: the game's speed depends on the number of frames, so the game logic has
   to be modified, as DQ9Recompiled did;
-- 3D drawn at the resolution of the enlarged pictures (the DS's 2D, text and menus only exist at
-  256×192; the 3D could be drawn by the PICA200 at 320×240 and combined with them);
+- outlines and fog by the PICA200 instead of the processor (the 3D's finishing costs the most);
 - choice of rendering: sharp 1:1 pixels or enlarged;
 - possibly stereoscopic 3D.
 
