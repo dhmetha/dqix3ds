@@ -205,10 +205,10 @@ void rt_unimplemented(u32 addr, u32 raw);
 
 /* Backward branches: when the budget runs out, the runtime catches up (timers, display,
  * interrupts) while the CPU state is exact. */
-#define TICK(n, addr) do { if ((g_budget -= (n)) <= 0) { S(); rt_tick(addr); L(); } } while (0)
+#define TICK(n, addr, save) do { if (UNLIKELY((g_budget -= (n)) <= 0)) { save; rt_tick(addr); L(); } } while (0)
 
 /* A return goes where the code says; if that is not where the caller expects, follow it. */
-#define RETCHK(v) do { if (UNLIKELY((((v) ^ lr_in) & ~1u) != 0)) { S(); rt_return_elsewhere((v), lr_in); return; } } while (0)
+#define RETCHK(v) do { if (UNLIKELY((((v) ^ lr_in) & ~1u) != 0)) { rt_return_elsewhere((v), lr_in); return; } } while (0)
 
 /* After a jump to another function: if lr was changed before the jump, the callee "returned"
  * there, not to our caller. */

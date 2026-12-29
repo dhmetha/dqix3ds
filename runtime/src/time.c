@@ -23,7 +23,7 @@ static bool in_hblank;
 void io_display_line(u32 line);
 void io_display_hblank(u32 line);
 void io_timers_update(u64 now);
-u64 io_timers_next_event(u64 now);
+u64 io_timers_next_event(void);
 void frontend_vblank(void);
 void frontend_render3d(void);
 void arm7_vblank(void);
@@ -60,8 +60,19 @@ static void display_event(void) {
 
 static u64 next_event(void) {
     u64 next = next_display_event();
-    u64 tn = io_timers_next_event(now_base);
+    u64 tn = io_timers_next_event();
     return tn < next ? tn : next;
+}
+
+/* The timers count when somebody reads them (io.c); here, only an overflow that matters. */
+static void timers_reach(u64 now) {
+    if (now >= io_timers_next_event()) io_timers_update(now);
+}
+
+static void event_at(u64 when) {
+    now_base = when;
+    timers_reach(when);
+    if (when == next_display_event()) display_event();
 }
 
 void time_advance_to(u64 when) {
@@ -70,15 +81,8 @@ void time_advance_to(u64 when) {
     now_base = time_now();
     budget_start = g_budget = 0;
     if (when < now_base) when = now_base;
-    for (;;) {
-        u64 next = next_event();
-        if (next > when) break;
-        now_base = next;
-        io_timers_update(now_base);
-        if (now_base == next_display_event()) display_event();
-    }
+    for (u64 next; (next = next_event()) <= when;) event_at(next);
     now_base = when;
-    io_timers_update(now_base);
     u64 slice = (next_event() - now_base) / CYCLES_PER_INSN;
     if (slice > MAX_SLICE) slice = MAX_SLICE;
     if (slice < 1) slice = 1;
@@ -97,13 +101,18 @@ void time_force_tick(void) {
 
 /* Halt (BIOS) or CP15 wait for interrupt: time runs until an enabled interrupt is requested. */
 void time_halt(void) {
-    for (u32 guard = 0; !io_irq_waiting(); guard++) {
-        if (guard > 10u * LINES_PER_FRAME * 2) fatal("attente d'interruption sans fin (IE=%08X)", io_read32(0x04000210));
-        now_base = time_now();
+    if (!io_irq_waiting()) {
+        PROF_PHASE(PH_EVENTS);
+        time_advance_to(time_now());   /* what is late first */
         budget_start = g_budget = 0;
-        u64 next = next_event();
-        if (next > now_base) g_halted_cycles += next - now_base;
-        time_advance_to(next);
+        const u64 from = now_base;
+        for (u32 guard = 0; !io_irq_waiting(); guard++) {
+            if (guard > 10u * LINES_PER_FRAME * 2) fatal("attente d'interruption sans fin (IE=%08X)", io_read32(0x04000210));
+            event_at(next_event());
+        }
+        g_halted_cycles += now_base - from;
+        time_advance_to(now_base);   /* the budget up to the next event */
+        PROF_END();
     }
     cpu_check_irq();
 }

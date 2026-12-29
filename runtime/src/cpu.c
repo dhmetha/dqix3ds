@@ -176,14 +176,11 @@ void cpu_check_irq(void) {
 static struct { u32 addr, count; } profile[PROFILE_SLOTS];
 
 void rt_tick(u32 loop_addr) {
-    int slot = -1;
-    for (int i = 0; i < PROFILE_SLOTS; i++) {
-        if (profile[i].addr == loop_addr) { slot = i; break; }
-        if (slot < 0 && profile[i].count == 0) slot = i;
-    }
-    if (slot >= 0) {
-        profile[slot].addr = loop_addr;
-        profile[slot].count++;
+    for (u32 n = 0, i = (loop_addr >> 2) % PROFILE_SLOTS; n < PROFILE_SLOTS; n++, i = (i + 1) % PROFILE_SLOTS) {
+        if (profile[i].addr != loop_addr && profile[i].count) continue;
+        profile[i].addr = loop_addr;
+        profile[i].count++;
+        break;
     }
     time_advance_to(time_now());
     cpu_check_irq();

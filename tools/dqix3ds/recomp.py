@@ -173,11 +173,11 @@ class FunctionGen:
 
     def ret(self, value: str | None) -> list[str]:
         """Return to the caller. `value` is the address the code jumps to, checked in debug builds."""
-        out = []
+        out = ["S();"]
         if value is not None:
             self.uses_lr_in = True
             out.append(f"RETCHK({value});")
-        return out + ["S();", "return;"]
+        return out + ["return;"]
 
     def call_to(self, i: Insn, t: Target) -> list[str]:
         ret = i.addr + i.size
@@ -677,26 +677,405 @@ def _call_registers(funcs: dict[str, tuple[list[str], list[int] | None]]) -> dic
     return out
 
 
-def _resolve_calls(name: str, lines: list[str], regs: list[int], touched: dict[str, frozenset | None]) -> list[str]:
-    """Replaces the call markers of a function by the saves and reloads they need."""
-    out = []
-    for line in lines:
-        stripped = line.lstrip()
-        if stripped.startswith(CALL_SAVE) or stripped.startswith(CALL_LOAD):
-            pad = line[:len(line) - len(stripped)]
-            load = stripped.startswith(CALL_LOAD)
-            callee = stripped[len(CALL_LOAD if load else CALL_SAVE):]
-            t = touched.get(callee)
-            rs = regs if t is None else [r for r in regs if r in t]
-            if load:
-                parts = [f"r{r} = cpu.r[{r}]" for r in rs] + ["fn = cpu.fn, fz = cpu.fz, fc = cpu.fc, fv = cpu.fv",
-                                                               f"PROF_FN({name})"]
-            else:
-                parts = [f"cpu.r[{r}] = r{r}" for r in rs] + ["cpu.fn = fn, cpu.fz = fz, cpu.fc = fc, cpu.fv = fv"]
-            out.append(f"{pad}({', '.join(parts)});")
+# What a statement of the generated code writes: a register, by an assignment or a macro whose first
+# argument is its destination, and the flags. Sets of registers and flags are masks: bits 0-14 for
+# r0-r14, then fn, fz, fc, fv.
+REG_WRITE = re.compile(r"(?<![\w.>])r(\d+) = |\b(ADDS|SUBS|RSBS|ADCS|SBCS|RSCS)\(r(\d+),")
+REG = re.compile(r"(?<![\w.>])r(\d+)\b")
+FLAG_WRITE = re.compile(r"\bf([nzcv]) = ")
+FLAG = re.compile(r"\bf([nzcv])\b")
+ALL_FLAGS = re.compile(r"\b(?:ADD_FLAGS|SUB_FLAGS|SET_FLAGS|ADDS|SUBS|RSBS|ADCS|SBCS|RSCS)\(")
+WITH_CARRY = re.compile(r"\b(?:ADCS|SBCS|RSCS)\(")
+LOGIC = re.compile(r"\bLOGIC_FLAGS\(")
+GOTO = re.compile(r"\bgoto (L_[0-9A-F]{8});")
+TICK = re.compile(r"\bTICK\((\d+), (0x[0-9A-F]+u)\);")
+OPPOSITE = {COND[c]: COND[c ^ 1] for c in range(14)}
+FLAG_BIT = {f: 1 << (15 + k) for k, f in enumerate("nzcv")}
+FLAGS = 15 << 15
+ALL = (1 << 19) - 1
+# The registers the runtime's own services look at (the others come out as they went in).
+RUNTIME_READS = (("rt_mcr(", 0), ("rt_mrc(", 0), ("rt_msr(", 3 << 13), ("rt_swi(", 0b110000000001111))
+ENTRY, INDIRECT = "", "?"     # where a value may come from, besides the name of the function called last
+# What the runtime's own C code, or a caller through a pointer, takes back from a function: the result
+# (r0, r1), the registers a function gives back (r4-r11) and the stack.
+FROM_ANY = 0b010111111110011
+SCRATCH = ALL & ~FROM_ANY      # r2, r3, r12, lr and the flags: whatever the function called left there
+
+
+def _mask(regs) -> int:
+    return sum(1 << r for r in regs)
+
+
+class _Op:
+    """A line of a function as both analyses see it."""
+    __slots__ = ("line", "kind", "callee", "reads", "writes", "gotos", "ends", "shape", "cond")
+
+    def __init__(self, lines: list[str], n: int):
+        line = lines[n]
+        text = line.split("/*", 1)[0]
+        body = text.strip()
+        self.line = line
+        self.kind = "plain"
+        self.callee = None
+        self.gotos = GOTO.findall(text)
+        self.ends = (body.startswith(("goto ", "return;")) or body.endswith(" return;") and not body.startswith("if "))
+        # how the line sits in the function: a label, the start of a block (that may be skipped), its end,
+        # one statement that may be skipped, or a plain one
+        head = text.rstrip()
+        top = line.startswith("    ") and not line.startswith("     ")
+        self.shape = ("label" if line.startswith("L_") and line.endswith(":;") else "end" if top and head == "    }" else
+                      "skip" if top and head.endswith("{") and head.startswith("    if (") else
+                      "open" if top and head.endswith("{") else "maybe" if top and head.startswith("    if (") else "")
+        self.cond = next((c for c in OPPOSITE if head.startswith(f"    if ({c}) ")), "") if self.shape in ("skip", "maybe") else ""
+        self.reads = self.writes = 0
+        for marker, kind in ((CALL_SAVE, "call"), (CALL_LOAD, "back")):
+            if body.startswith(marker):
+                self.kind, self.callee = kind, body[len(marker):].strip()
+                return
+        if body == "L();":
+            self.kind = "load"
+        elif body.startswith("S();"):
+            self.store_kind([body[4:].strip()] + [x.split("/*", 1)[0].strip() for x in lines[n + 1:n + 5]])
         else:
-            out.append(line)
-    return out
+            if TICK.search(text):
+                self.kind = "tick"
+            self.reads, self.writes = _accesses(text)
+
+    def store_kind(self, after: list[str]) -> None:
+        """What comes after a save of the registers: a return, a jump to another function (`callee`, or
+        INDIRECT), a call through a pointer, or something else that may look at all of them."""
+        text = " ".join(after)
+        first = next(x for x in after if x)
+        self.kind = "opaque"
+        self.reads = ALL
+        for call, reads in RUNTIME_READS:
+            if call in first:
+                self.reads = self.writes = reads
+        if first.startswith("RETCHK(") or first.startswith("return;"):
+            self.kind = "return"
+        elif first.startswith("rt_call("):     # through a pointer, or into another overlay
+            self.kind = "indirect"
+        elif first.startswith("if (UNLIKELY((r14 ^ lr_in)") or first.startswith("if ((t ^ lr_in)"):
+            m = re.search(r"return; \} (?:(F_\w+)\(\);|rt_call\()", text)
+            self.kind = "leave"
+            self.callee = m.group(1) if m and m.group(1) and first.startswith("if (UNLIKELY") else INDIRECT
+
+
+def _accesses(text: str) -> tuple[int, int]:
+    """Masks of what a statement reads and writes. What it writes first and reads then counts as read. Not the
+    flags mrs copies: code that saves the processor's mode takes them along, and no compiled function asks
+    its caller, or the last function it called, for flags that way."""
+    keeps_carry = "u32 c_ = fc, " in text      # movs, tst...: the carry stays as it is
+    text = text.replace("u32 c_ = fc, ", "")
+    writes = _mask({int(a or c) for a, _, c in REG_WRITE.findall(text)})
+    rest = REG_WRITE.sub(" ", text)
+    reads = _mask({int(r) for r in REG.findall(rest) if int(r) < 15})
+    for f in FLAG_WRITE.findall(text):
+        writes |= FLAG_BIT[f]
+    for f in FLAG.findall(FLAG_WRITE.sub(" ", text)):
+        reads |= FLAG_BIT[f]
+    if ALL_FLAGS.search(text):
+        writes |= FLAGS
+    elif LOGIC.search(text):
+        writes |= FLAGS & ~FLAG_BIT["v"] & ~(FLAG_BIT["c"] if keeps_carry else 0)
+    if WITH_CARRY.search(text):
+        reads |= FLAG_BIT["c"]
+    if "lr_in = cpu.r[14]" in text:
+        reads |= 1 << 14
+    return reads, writes
+
+
+class _Walk:
+    """Follows a function's code from its start, with a state that says what may be true at each point (None:
+    never reached), until the states at the labels no longer change."""
+
+    def __init__(self, ops: list[_Op]):
+        self.ops = ops
+        self.at: dict[str, object] = {}
+
+    def join(self, a, b):
+        return b if a is None else a if b is None else self.both(a, b)
+
+    def walk(self, state) -> list[str]:
+        out = []
+        before = None     # at the start of a block that may be skipped
+        for op in self.ops:
+            if op.shape == "label":
+                label = op.line[:-2]
+                state = self.at[label] = self.join(self.at.get(label), state)
+                self.edge(op, state)
+            elif op.shape == "end":
+                state = self.edge(op, self.join(before, state))
+                before = None
+            elif op.shape in ("skip", "open"):
+                self.edge(op, state)
+                if op.shape == "skip":
+                    before = state
+                    if state is not None:
+                        self.look(op, state)
+            else:
+                was = state
+                line, state = self.step(op, state)
+                for label in op.gotos:
+                    self.at[label] = self.join(self.at.get(label), was if op.kind == "plain" else state)
+                if op.ends:
+                    state = None
+                if op.shape == "maybe":
+                    state = self.edge(op, self.join(was, state))
+                if line:
+                    out.append(line)
+                continue
+            out.append(op.line)
+        return out
+
+    def edge(self, op, state):
+        return state
+
+    def run(self, start) -> list[str]:
+        while True:
+            seen = dict(self.at)
+            out = self.walk(start)
+            if seen == self.at:
+                return out
+
+
+class _Origins(_Walk):
+    """Where the registers and flags a function reads may come from: its caller, or the last function called.
+    The state gives a mask for each origin; what the function wrote itself has none."""
+
+    def __init__(self, ops, touched: dict[str, int]):
+        super().__init__(ops)
+        self.touched = touched
+        self.read: dict[str, int] = {}      # origin -> what is read from it
+        self.cond = ""                      # the condition of the block being walked
+        self.under: dict[str, int] = {}     # condition -> what was written under it since the flags last changed
+        self.edges: list[tuple[str, str, dict]] = []   # (call or return, function, state)
+
+    def both(self, a, b):
+        return a if a == b else {o: a.get(o, 0) | b.get(o, 0) for o in {*a, *b}}
+
+    def look(self, op, state) -> None:
+        """What a statement reads. Two statements under the same condition (movne r2, ... ldrne r0, [r2]) run
+        together or not at all."""
+        reads = op.reads & ~self.under.get(op.cond if op.shape == "maybe" else self.cond, 0)
+        for o, m in state.items():
+            if m & reads:
+                self.read[o] = self.read.get(o, 0) | m & reads
+
+    def after_call(self, callee: str, state: dict) -> dict:
+        t = ALL if callee == INDIRECT else self.touched.get(callee, ALL) | FLAGS
+        out = {o: m & ~t for o, m in state.items() if m & ~t}
+        out[callee] = out.get(callee, 0) | t
+        return out
+
+    def step(self, op, state):
+        if state is None:
+            return op.line, None
+        if op.kind == "call":
+            self.edges.append(("call", op.callee, state))
+        elif op.kind == "indirect":
+            self.edges.append(("call", INDIRECT, state))
+            state = self.after_call(INDIRECT, state)
+        elif op.kind == "back":
+            state = self.after_call(op.callee, state)
+        elif op.kind == "leave":
+            self.edges.append(("call", op.callee, state))
+            self.edges.append(("return", "", self.after_call(op.callee, state)))
+            self.edges.append(("return", "", state))
+        elif op.kind == "return":
+            self.edges.append(("return", "", state))
+        elif op.kind != "load":     # (reloads after a runtime service: the values are still those saved)
+            self.look(op, state)
+            if op.writes:
+                state = {o: m & ~op.writes for o, m in state.items() if m & ~op.writes}
+                cond = op.cond if op.shape == "maybe" else self.cond
+                if op.writes & FLAGS:
+                    self.under.clear()
+                elif cond:
+                    self.under[cond] = self.under.get(cond, 0) | op.writes
+        return op.line, state
+
+    def edge(self, op, state):
+        """A label, or the start or the end of what may be skipped: the state from there."""
+        if op.shape == "label":
+            self.under.clear()
+            self.cond = ""
+        elif op.shape in ("skip", "open"):
+            self.cond = op.cond
+            return state
+        cond = op.cond or self.cond
+        both = self.under.get(cond, 0) & self.under.get(OPPOSITE.get(cond, ""), 0)     # written either way
+        if op.shape == "end":
+            self.cond = ""
+        return state and {o: m & ~both for o, m in state.items() if m & ~both} if both else state
+
+    def run(self, start):
+        while True:
+            seen = dict(self.at)
+            self.edges = []
+            self.walk(start)
+            if seen == self.at:
+                return self
+
+
+class _Needs:
+    """For each function, what it may read of its caller's registers and flags (`enters`), and what its callers
+    may read after it (`leaves`): the rest does not have to be in `cpu` at a call or at a return.
+
+    Both follow the values through the functions that pass them on. By the calling convention, what a function
+    left in a scratch register is no argument of the next call (one that pushes r3 only keeps the stack
+    aligned); read right after it, it counts: the comparisons of floats give their result in the flags. A
+    function reached through a pointer gives back what the convention says (FROM_ANY).
+
+    Functions that use lr as a plain register and jump on (`odd`) have conventions of their own, and a module
+    where some call each other that way (the Mobiclip decoder) too: everything is kept there. `hooks`: the
+    function of the game behind each one the runtime replaces, that the runtime may call in its place."""
+
+    def __init__(self, funcs: dict[str, tuple[list[_Op] | None, bool]], touched: dict[str, int], hooks: dict[str, str]):
+        self.odd = {name for name, (_, odd) in funcs.items() if odd}
+        modules = {_module(name) for name in self.odd if any("rt_lr_call(" in op.line for op in funcs[name][0])}
+        self.free = {name for name in funcs if _module(name) in modules} | self.odd
+        self.enters = {name: ALL if ops is None or odd else 0 for name, (ops, odd) in funcs.items()}
+        self.leaves = {name: ALL if _module(name) in modules else FROM_ANY for name in funcs}
+        self.enters_any = 0
+        self.hooks = hooks
+        edges = []
+        for name, (ops, odd) in funcs.items():
+            if ops is None:
+                continue
+            flow = _Origins(ops, touched).run({ENTRY: ALL})
+            for o, m in flow.read.items():
+                self.add(name, o, m)
+            for what, callee, state in flow.edges:
+                if odd:
+                    for o in state:
+                        self.add(name, o, ALL)
+                edges.append((name, what, callee, list(state.items())))
+        self.changed = True
+        while self.changed:
+            self.changed = False
+            for name, what, callee, state in edges:
+                m = self.at_call(callee) if what == "call" else self.at_return(name)
+                for o, have in state:
+                    if have & m:
+                        passes = o == ENTRY or what == "return" or name in self.free
+                        self.add(name, o, have & m & (ALL if passes else ~SCRATCH))
+
+    def add(self, name: str, origin: str, m: int) -> None:
+        """What `name` reads comes from `origin`."""
+        if origin == ENTRY:
+            if m & ~self.enters[name]:
+                self.enters[name] |= m
+                self.enters_any |= m
+                self.changed = True
+        elif origin != INDIRECT and m & ~self.leaves.get(origin, ALL):
+            self.leaves[origin] |= m
+            if origin in self.hooks:
+                self.leaves[self.hooks[origin]] |= m
+            self.changed = True
+
+    def at_call(self, callee: str) -> int:
+        return self.enters_any if callee == INDIRECT else self.enters.get(callee, ALL)
+
+    def at_return(self, name: str) -> int:
+        return self.leaves[name]
+
+
+def _module(name: str) -> str:
+    return name.rsplit("_", 1)[0]
+
+
+class _Saves(_Walk):
+    """Where a function's locals may differ from `cpu` (the state). A save then stores only those: the others
+    are there already (loaded from it, or saved, and not written since); and of them, only what somebody
+    may read (_Needs)."""
+
+    def __init__(self, name: str, ops: list[_Op], regs: list[int], touched: dict[str, int], needs: _Needs):
+        super().__init__(ops)
+        self.name = name
+        self.regs = _mask(regs)
+        self.touched = touched
+        self.needs = needs
+
+    def both(self, a, b):
+        return a | b
+
+    def look(self, op, state) -> None:
+        pass
+
+    def store(self, have: int, dirty: int, wanted: int = ALL) -> str:
+        """The saves, of `have` (what this place saves) what may differ and is wanted."""
+        m = have & dirty & wanted
+        parts = ([f"cpu.r[{r}] = r{r}" for r in range(15) if m >> r & 1] +
+                 [f"cpu.f{f} = f{f}" for f in "nzcv" if m & FLAG_BIT[f]])
+        return f"({', '.join(parts)});" if parts else ""
+
+    def load(self, have: int) -> str:
+        return "(" + ", ".join([f"r{r} = cpu.r[{r}]" for r in range(15) if have >> r & 1] +
+                               ["fn = cpu.fn, fz = cpu.fz, fc = cpu.fc, fv = cpu.fv", f"PROF_FN({self.name})"]) + ");"
+
+    def step(self, op, state):
+        dirty = state or 0
+        line = op.line
+        pad = line[:len(line) - len(line.lstrip())]
+        if op.kind in ("call", "back"):
+            have = self.regs & self.touched.get(op.callee, ALL) | FLAGS
+            code = self.load(have) if op.kind == "back" else self.store(have, dirty, self.needs.at_call(op.callee))
+            line = pad + code if code else ""
+            if op.kind == "back":
+                dirty &= ~have
+        elif op.kind == "load":
+            dirty = 0
+        elif op.kind in ("return", "indirect", "leave", "opaque"):
+            wanted = ALL
+            if op.kind != "opaque" and self.name not in self.needs.odd:
+                wanted = self.needs.at_return(self.name) if op.kind != "indirect" else 0
+                if op.kind != "return":
+                    wanted |= self.needs.at_call(op.callee or INDIRECT)
+            code = self.store(self.regs | FLAGS, dirty, wanted)
+            line = line.replace("S();", code, 1)
+            if not line.split("/*", 1)[0].strip():
+                line = ""
+        elif op.kind == "tick":
+            m = TICK.search(line)
+            code = self.store(self.regs | FLAGS, dirty) or ";"
+            line = f"{line[:m.start()]}TICK({m[1]}, {m[2]}, {code[:-1]});{line[m.end():]}"
+        else:
+            dirty |= op.writes
+        return line, (None if state is None else dirty)
+
+
+def _odd(lines: list[str]) -> bool:
+    """A function that jumps to another one after using lr as a plain register, or sets it for a call."""
+    text = "\n".join(lines[_body(lines):])
+    if "rt_lr_call(" in text:
+        return True
+    return "rt_tail" in text and any(not re.match(r"0x[0-9A-F]+u;|q_\[\d+\];|RD32A?\(", v)
+                                     for v in re.findall(r"(?<![\w.>])r14 = ([^\n]*)", text))
+
+
+def _body(lines: list[str]) -> int:
+    return next(k for k, line in enumerate(lines) if line == "    L();") + 1
+
+
+class _Resolver:
+    """Replaces the call markers and the saves of the functions by the saves and reloads they need."""
+
+    def __init__(self, funcs: dict[str, tuple[list[str], list[int] | None]], hooks: dict[str, str]):
+        self.funcs = funcs
+        regs = _call_registers(funcs)
+        self.touched = {name: ALL if t is None else _mask(t) for name, t in regs.items()}
+        self.any_register = sum(1 for t in regs.values() if t is None)
+        self.ops = {name: None if r is None else [_Op(lines, n) for n in range(_body(lines), len(lines))]
+                    for name, (lines, r) in funcs.items()}
+        self.needs = _Needs({name: (ops, ops is not None and _odd(funcs[name][0])) for name, ops in self.ops.items()},
+                            self.touched, hooks)
+
+    def resolve(self, name: str) -> list[str]:
+        lines, regs = self.funcs[name]
+        if regs is None:
+            return lines
+        return lines[:_body(lines)] + _Saves(name, self.ops[name], regs, self.touched, self.needs).run(0)
 
 
 def original_name(hook: str) -> str:
@@ -826,16 +1205,15 @@ def generate(an: Analysis, config: dict, out_dir: Path) -> dict:
             generated[cname(fi.fn)] = (gen.generate(cname(fi.fn)), gen.regs)
             order.append((fi, [cname(fi.fn)]))
         stats["unimplemented"] += gen.unimplemented
-    touched = _call_registers(generated)
-    stats["functions_touching_any_register"] = sum(1 for v in touched.values() if v is None)
+    resolver = _Resolver(generated, {f"F_{m}_{a:08X}": original_name(hook) for (m, a), hook in hooks.items()})
+    stats["functions_touching_any_register"] = resolver.any_register
 
     for fi, names in order:
         if fi.fn.module != batch_module or batch_insns >= INSNS_PER_FILE:
             flush()
             batch_module = fi.fn.module
         for name in names:
-            lines, regs = generated[name]
-            batch += lines if regs is None else _resolve_calls(name, lines, regs, touched)
+            batch += resolver.resolve(name)
         batch_insns += len(fi.insns)
         stats["functions"] += 1
         stats["instructions"] += len(fi.insns)

@@ -280,3 +280,130 @@ void cart_describe(char *out, size_t size) {
     (void)n;
 #endif
 }
+
+/* ---------------------------------------------------------------------------------------------
+ * Files by name
+ *
+ * NitroSDK finds a file by its path, or the path of a file by its number, reading the names of the
+ * directories one after the other, a command and two or three reads for each. When the names are in
+ * memory, those that cannot be the one sought are passed over here; the game reads the others, and
+ * decides, as it always does. */
+
+/* NitroVM (NitroSDK's FSFile), NitroHandle (FSArchive) */
+enum { VM_ARCHIVE = 0x08, VM_FLAGS = 0x0C, VM_FILE = 0x20, VM_NEXT_ID = 0x26, VM_NAME_POS = 0x28, VM_NO_NAMES = 0x34, VM_PATH = 0x3C };
+enum { VM_IS_DIRECTORY = 0x20 };
+enum { ARCHIVE_DATA = 0x28, ARCHIVE_READ_NAMES = 0x50 };
+
+void O_FindPath(void);
+void O_GetPath(void);
+void O_NextName(void);
+
+static u32 finding;             /* the NitroVM whose path is being looked for */
+static u32 seeking, sought;     /* the one that goes through the directories for the path of a file, and its number */
+
+static inline u32 lower(u32 c) { return c - 'A' < 26 ? c + 32 : c; }
+
+/* The name of n letters at `name` is one of the path's. */
+static bool in_path(u32 path, u32 name, u32 n) {
+    for (;;) {
+        u32 len = 0, c, same = 0;
+        for (; (c = RD8(path + len)) != 0 && c != '/' && c != '\\'; len++)
+            if (same == len && len < n && lower(c) == lower(RD8(name + len))) same++;
+        if (len == n && same == n) return true;
+        if (!c) return false;
+        path += len + 1;
+    }
+}
+
+/* The archive's names are in memory: position 0 is then at *base. Told by the first instructions of the
+ * function that reads them, NitroSDK's own: from the archive's address (an archive in memory), or from the
+ * position itself (the cartridge's, its tables loaded). */
+static bool names_in_memory(u32 archive, u32 *base) {
+    const u32 read = RD32A(archive + ARCHIVE_READ_NAMES);
+    if (!read || RD32A(read) != 0xE92D4008) return false;       /* push {r3, lr} */
+    if (RD32A(read + 4) == 0xE5900028 && RD32A(read + 8) == 0xE0800002 && RD32A(read + 12) == 0xE1A02003) {
+        *base = RD32A(archive + ARCHIVE_DATA);                   /* ldr r0, [r0, #0x28]; add r0, r0, r2; mov r2, r3 */
+        return true;
+    }
+    *base = 0;
+    return RD32A(read + 4) == 0xE1A00002 && RD32A(read + 8) == 0xE1A02003;   /* mov r0, r2; mov r2, r3 */
+}
+
+void hook_FindPath(void) {
+    finding = cpu.r[0];
+    O_FindPath();
+    finding = 0;
+}
+
+void hook_GetPath(void) {
+    const u32 vm = cpu.r[0];
+    seeking = cpu.r[13] - 40 - 0xE0 + 4;   /* (its own, on its stack: ten registers, then its variables) */
+    sought = RD32A(vm + VM_FLAGS) & VM_IS_DIRECTORY ? ~0u : RD32A(vm + VM_FILE);
+    O_GetPath();
+    seeking = 0;
+}
+
+void hook_NextName(void) {
+    const u32 vm = cpu.r[0];
+    const bool by_id = vm == seeking;
+    u32 base;
+    if ((by_id || (vm == finding && !RD32A(vm + VM_NO_NAMES))) && names_in_memory(RD32A(vm + VM_ARCHIVE), &base)) {
+        const u32 path = RD32A(vm + VM_PATH);
+        u32 pos = RD32A(vm + VM_NAME_POS), id = RD16(vm + VM_NEXT_ID);
+        for (;;) {   /* its length (0: the end), 0x80 for a directory; the letters; a directory's number */
+            const u32 b = RD8(base + pos), n = b & 0x7F, directory = b >> 7;
+            if (!n || (by_id ? directory || id == sought : in_path(path, base + pos + 1, n))) break;
+            pos += 1 + n + directory * 2;
+            if (!directory) id++;
+        }
+        WR32A(vm + VM_NAME_POS, pos);
+        WR16(vm + VM_NEXT_ID, id);
+    }
+    O_NextName();
+}
+
+static inline u32 rd32(u32 a) { return RD16(a) | (u32)RD16(a + 2) << 16; }
+
+/* The number of the file with this path in an archive in memory (NARC), from `start` on; the number of files
+ * if it has none, `start` if the archive is not as expected. */
+static u32 file_in_narc(u32 narc, u32 path, u32 start) {
+    const u32 files = narc + 0x10, names = files + rd32(files + 4), tables = names + 8;
+    if (rd32(narc) != 0x4352414E || rd32(files) != 0x46415442 || rd32(names) != 0x464E5442) return start;
+    const u32 count = RD16(files + 8), directories = RD16(tables + 6);
+    u32 len = 0;
+    while (RD8(path + len)) len++;
+    if (len + 6 > 0x50) return start;   /* (the game's buffer, "arc:/" before the path) */
+    for (u32 directory = 0;;) {
+        u32 n = 0, pos = tables + rd32(tables + directory * 8), id = RD16(tables + directory * 8 + 4), next = 0;
+        while (n < len && RD8(path + n) != '/') n++;
+        const bool last = n == len;
+        for (u32 b; (b = RD8(pos)) != 0;) {
+            const u32 l = b & 0x7F, is_directory = b >> 7;
+            u32 same = 0;
+            if (l == n && is_directory == !last && (is_directory || id >= start))
+                while (same < n && RD8(pos + 1 + same) == RD8(path + same)) same++;
+            if (n && same == n) {
+                if (last) return id;
+                next = (RD8(pos + 1 + l) | RD8(pos + 2 + l) << 8) & 0xFFF;
+                break;
+            }
+            pos += 1 + l + is_directory * 2;
+            if (!is_directory) id++;
+        }
+        if (!next || next >= directories) return count > start ? count : start;
+        directory = next;
+        path += n + 1;
+        len -= n + 1;
+    }
+}
+
+/* The game looks for a file in an archive by trying them all from a number on (its fifth argument): each is
+ * opened, its path worked out and compared, a tenth of a second for the thousand entering a battle. It is
+ * given the number of the one it wants, and checks that one. */
+void O_FileInNarc(void);
+void hook_FileInNarc(void) {
+    const u32 args = cpu.r[13], start = RD32A(args);
+    WR32A(args, file_in_narc(cpu.r[0], cpu.r[1], start));
+    O_FileInNarc();
+    WR32A(args, start);
+}

@@ -159,8 +159,9 @@ static void screens_init(void) {
 
 static u16 *screen_back(int s) { return screen_buf[s][buf_back[s]]; }
 
-static void screens_swap(void) {
+static void screens_swap(unsigned screens) {
     for (int s = 0; s < 2; s++) {
+        if (!((screens >> s) & 1)) continue;   /* (it keeps the picture it shows) */
         const u8 fresh = buf_back[s];
         u16 *fb = screen_buf[s][fresh];
         GSPGPU_FlushDataCache(fb, screen_bytes(s));
@@ -707,8 +708,11 @@ static bool second_under, second_wide;
 static volatile u32 shown_at;       /* the refresh count when the last pictures were handed over */
 static unsigned long unseen;        /* pictures replaced before the screens showed them */
 static void draw_notes(u16 *top_fb);
-static void show_pictures(u16 *top_fb, u16 *bot_fb, bool new_3d);
-static void show_composed(u16 *top_fb, u16 *bot_fb, bool new_3d);
+static void show_pictures(u16 *top_fb, u16 *bot_fb, bool new_3d, unsigned screens);
+static void show_composed(u16 *top_fb, u16 *bot_fb, bool new_3d, unsigned screens);
+static u32 notes_key(void);
+static volatile bool screens_kept;   /* the screens show what the GPU last put together */
+static u64 screens_asked, screens_drawn;   /* for the log */
 static bool showing_second;       /* these are the second pictures of a frame */
 
 /* From the 2D thread (gpu2d.c), before the first line of a frame for the screens: the frame
@@ -729,6 +733,29 @@ void platform_pictures_begin(int top_engine) {
     }
     LightLock_Unlock(&scale_lock);
     if (frame_scaled && scale_thread) LightEvent_Signal(&scale_go);
+}
+
+/* Which screens the next pictures change: the one of engine B when that engine drew something, the one
+ * of engine A when it did or when it shows another 3D picture, the top one also when its text changed. */
+static unsigned screens_changed(int scene, int top_engine, bool new_3d) {
+    static int last_scene = -2, last_top = -1;
+    static bool last_sees;
+    static u32 last_notes;
+    const u32 notes = notes_key();
+    const bool sees = scene >= 0 && g_overlay.sees_3d;
+    unsigned out = 0;
+    if (!screens_kept || top_engine != last_top) out = 3;
+    if (g_overlay.other_changed) out |= top_engine == 0 ? 2 : 1;
+    if (!g_overlay.again || sees != last_sees || (sees && (new_3d || scene != last_scene))) out |= top_engine == 0 ? 1 : 2;
+    if (notes != last_notes) out |= 1;
+    last_scene = scene;
+    last_top = top_engine;
+    last_sees = sees;
+    last_notes = notes;
+    screens_kept = true;
+    screens_asked += 2;
+    screens_drawn += (out & 1) + (out >> 1);
+    return out;
 }
 
 /* The GPU puts the screens together (g_direct3d, pica3d.c), into the back buffers. */
@@ -767,8 +794,9 @@ static void compose_screens(int top_engine) {
     }
     g_overlay.again = !g_overlay.over_new;
     g_overlay.over_new = false;
-    pica3d_compose(scene, see_under, wide, top_engine, top_fb, bot_fb);
-    show_composed(top_fb, bot_fb, gpu2d_drawing_new_3d());
+    const unsigned screens = screens_changed(scene, top_engine, gpu2d_drawing_new_3d());
+    if (screens) pica3d_compose(scene, see_under, wide, top_engine, screens, top_fb, bot_fb);
+    show_composed(top_fb, bot_fb, gpu2d_drawing_new_3d(), screens);
 }
 
 /* Pictures put together by the GPU go to the screens from here, not from the game's thread: that one
@@ -776,7 +804,7 @@ static void compose_screens(int top_engine) {
  * the pictures handed over last were seen (they would replace them): right after that refresh.
  * Without a halfway picture (a menu, a cut), a game that draws its 3D every other frame gets one
  * picture every two refreshes: ready now before a refresh, now after it, they would last one to three. */
-static void show_composed(u16 *top_fb, u16 *bot_fb, bool new_3d) {
+static void show_composed(u16 *top_fb, u16 *bot_fb, bool new_3d, unsigned screens) {
     static bool single;             /* the pictures before were alone too */
     static u64 list_frame;
     const u64 frame = render3d_last_list_frame();
@@ -784,11 +812,20 @@ static void show_composed(u16 *top_fb, u16 *bot_fb, bool new_3d) {
     const u32 apart = alone && single && slow ? 2 : 1;
     single = alone;
     list_frame = frame;
-    draw_notes(top_fb);
-    u64 until = svcGetSystemTick() + (u64)(TICKS_PER_SECOND / 25);
-    while (pica3d_refreshes() - shown_at < apart && svcGetSystemTick() < until) svcSleepThread(300000);
+    if (screens & 1) draw_notes(top_fb);
+    static u64 seen_at;             /* when the last refresh waited for was seen */
+    const u64 until = svcGetSystemTick() + (u64)(TICKS_PER_SECOND / 25);
+    bool first = true;
+    while (pica3d_refreshes() - shown_at < apart && svcGetSystemTick() < until) {
+        const u64 next = seen_at + (u64)FRAME_TICKS, now = svcGetSystemTick(), early = (u64)(TICKS_PER_SECOND / 1500);
+        /* asleep until just before the refresh, then a look every 0.3 ms */
+        if (first && next > now + early && next < now + (u64)FRAME_TICKS) svcSleepThread(ticks_to_ns(next - now - early));
+        else svcSleepThread(300000);
+        first = false;
+    }
     shown_at = pica3d_refreshes();
-    show_pictures(top_fb, bot_fb, new_3d);
+    seen_at = svcGetSystemTick();
+    show_pictures(top_fb, bot_fb, new_3d, screens);
     scale_set(SC_IDLE);
 }
 
@@ -810,9 +847,10 @@ void platform_pictures_second(int top_engine) {
     g_overlay.again = true;
     g_overlay.other_changed = false;
     u16 *top_fb = screen_back(0), *bot_fb = screen_back(1);
-    pica3d_compose(scene, second_under, second_wide, top_engine, top_fb, bot_fb);
+    const unsigned screens = screens_changed(scene, top_engine, true);
+    if (screens) pica3d_compose(scene, second_under, second_wide, top_engine, screens, top_fb, bot_fb);
     showing_second = true;
-    show_composed(top_fb, bot_fb, true);
+    show_composed(top_fb, bot_fb, true, screens);
     showing_second = false;
 }
 
@@ -979,8 +1017,29 @@ static void draw_notes(u16 *top_fb) {
 #endif
 }
 
-/* The buffers just filled go to the screens; `new_3d`: they bring a new 3D picture. */
-static void show_pictures(u16 *top_fb, u16 *bot_fb, bool new_3d) {
+/* Changes with the text over the top screen's picture. */
+static u32 notes_key(void) {
+    u32 h = 0x811C9DC5u;
+    const bool notice = !error_text[0][0] && notice_text[0] && g_frame < notice_frame;
+    const char *texts[] = {speed ? speed_names[speed] : "", error_text[0], error_text[1], error_text[2], notice ? notice_text : "",
+#ifdef DQIX_DEBUG
+                           status_text, g_prof_summary, net_status(&(int){0}),
+#endif
+    };
+    for (unsigned i = 0; i < sizeof texts / sizeof texts[0]; i++)
+        for (const char *t = texts[i];; t++) {
+            h = (h ^ (u8)*t) * 16777619u;
+            if (!*t) break;
+        }
+    return h;
+}
+
+/* The buffers just filled go to the screens (those of `screens`); `new_3d`: they bring a new 3D picture. */
+static void show_pictures(u16 *top_fb, u16 *bot_fb, bool new_3d, unsigned screens) {
+#ifdef DQIX_DEBUG
+    if (!(screens & 1)) top_fb = screen_buf[0][buf_next[0]];   /* (what is seen, for the captures) */
+    if (!(screens & 2)) bot_fb = screen_buf[1][buf_next[1]];
+#endif
     (void)top_fb;
     (void)bot_fb;
 #ifdef DQIX_DEBUG
@@ -1021,7 +1080,7 @@ static void show_pictures(u16 *top_fb, u16 *bot_fb, bool new_3d) {
         }
     }
 #endif
-    screens_swap();
+    screens_swap(screens);
     u64 t = svcGetSystemTick();
     if (g_direct3d) {
         /* by the refresh that shows them: a picture replaced before its refresh was never seen */
@@ -1129,7 +1188,8 @@ static bool present(void) {
 #ifdef DQIX_DEBUG
 #endif
     shown_at = pica3d_refreshes();
-    show_pictures(top_fb, bot_fb, pending_new_3d);
+    screens_kept = false;
+    show_pictures(top_fb, bot_fb, pending_new_3d, 3);
     pending_new_3d = false;
     if (scale_thread || g_direct3d) scale_set(SC_IDLE);
     return true;
@@ -1207,6 +1267,57 @@ void platform_exit(int code) {
     gfxExit();
     exit(code);
 }
+
+#ifdef DQIX_DEBUG
+/* Every 300 frames, what they cost (log lines "mesure", read by the PC's tools): the game core's work per
+ * frame, without its waits; the samples by phase; the third core's; the GPU's; the battery. */
+#define MS_BUCKETS 400   /* 0.25 ms each */
+static void measure_frame(u64 spent) {
+    static u32 n[MS_BUCKETS], frames;
+    static u64 sum, worst, wait_2d, waited, asked, drawn;
+    static signed char mcu = -1;
+    const u64 w = g_total_ticks[HT_WAIT_2D] - wait_2d;
+    wait_2d += w;
+    waited += w;
+    spent = spent > w ? spent - w : 0;
+    const u64 b = spent * 4000 / (u64)TICKS_PER_SECOND;
+    n[b < MS_BUCKETS ? b : MS_BUCKETS - 1]++;
+    sum += spent;
+    if (spent > worst) worst = spent;
+    if (++frames < 300) return;
+    u32 late = 0, k = MS_BUCKETS;
+    while (k > 0 && late < 3) late += n[--k];   /* the 1 % longest */
+    u32 k90 = k, late90 = late;
+    while (k90 > 0 && late90 < 30) late90 += n[--k90];
+    float share[PH_COUNT], scenes, screens;
+    sampler_window(share);
+    pica3d_take_times(&scenes, &screens);
+    R3dStats *r = diag_r3d_window();
+    if (mcu < 0) mcu = R_SUCCEEDED(mcuHwcInit());
+    u8 level[2] = {0, 0}, volt = 0, charge = 0;
+    if (mcu) {
+        MCUHWC_ReadRegister(0x0B, level, 2);
+        MCUHWC_GetBatteryVoltage(&volt);
+    }
+    static bool ptmu;
+    if (!ptmu) ptmu = R_SUCCEEDED(ptmuInit());
+    if (ptmu) PTMU_GetBatteryChargeState(&charge);
+    LOGI("mesure", "travail %.2f p90 %.2f p99 %.2f pire %.2f attente2d %.2f | code %.1f geo %.1f lignes %.1f vblank %.1f evt %.1f | geo mat %.1f som %.1f pol %.1f lum %.1f att %.1f | coeur3 3d %.2f 2d %.2f | "
+         "puce scenes %.2f ecrans %.2f dessines %llu/%llu | batterie %.3f tension %u charge %u",
+         ticks_ms(sum) / frames, k90 * 0.25, k * 0.25, ticks_ms(worst), ticks_ms(waited) / frames, share[0],
+         share[PH_GPU3D] + share[PH_GEO_MATRIX] + share[PH_GEO_VERTEX] + share[PH_GEO_POLYGON] + share[PH_GEO_LIGHT], share[PH_GPU2D],
+         share[PH_VBLANK], share[PH_EVENTS], share[PH_GEO_MATRIX], share[PH_GEO_VERTEX], share[PH_GEO_POLYGON],
+         share[PH_GEO_LIGHT], share[PH_WAIT_GEO], ticks_ms(r->prep) / frames, ticks_ms(gpu2d_lines_ticks()) / frames, scenes / frames,
+         screens / frames, (unsigned long long)(screens_drawn - drawn), (unsigned long long)(screens_asked - asked), level[0] + level[1] / 256.0,
+         volt * 20u, charge);
+    memset(r, 0, sizeof *r);
+    drawn = screens_drawn;
+    asked = screens_asked;
+    memset(n, 0, sizeof n);
+    frames = 0;
+    sum = worst = waited = 0;
+}
+#endif
 
 /* The circle pad (about -156 to 156 on each axis) is at rest closer than this to its centre. */
 #define STICK_DEAD_ZONE 20
@@ -1398,6 +1509,9 @@ void platform_vblank(void) {
      * drawing is what holds the game back (gpu2d_skip_helps); far behind, give up catching up.
      * Faster than the DS, the frames that do not end at a VBlank go on at once. */
     now = svcGetSystemTick();
+#ifdef DQIX_DEBUG
+    measure_frame(now - run_start);
+#endif
     speed_credit += 2;
     bool at_vblank = speed_credit >= speed_halves[speed];
     if (at_vblank) speed_credit -= speed_halves[speed];

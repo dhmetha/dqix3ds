@@ -252,6 +252,24 @@ of its time is spent in the interpreter (see the lead in phase 2).
       second (42.4 before the last two changes), 1 % low 60 (20 before); in the field 59.8;
       in battle 58 to 59; no slowdown when saving. Left: a pause of about 0.1 s when a battle
       starts, 0.1 to 0.2 s at doors and changes of area.
+      Since then, less work for the same pictures (2026-12-29):
+      - a call or a return puts back only the registers that changed and that somebody may read
+        (3.6 words instead of 17);
+      - 3D commands sent in blocks are decoded where they are, and a model sent by DMA in pieces
+        goes at once, without an interrupt for each;
+      - the timers are counted when they are read, no longer at each event;
+      - a search in an archive in memory starts at the right file: entering a battle, the game
+        opened 1,176 of them one after the other;
+      - on the third core, polygons with holes are drawn together while they share their settings,
+        and a screen whose picture did not change is left as it is.
+      Measured on New 3DS on 2026-12-29, the game core's work per frame (16.7 ms at most on
+      average): church 5.2 ms (8.3 before), field 9.7 to 10.2 (16.0 to 16.2), its slowest 1 % 20 to
+      21 (39); in the field 59.8 pictures a second, none late. In battle, the 3D pictures are as
+      many as on PC, where the game's work takes no time: the longer ones are the game's own
+      pace. The longest frame when a battle starts: 74 ms (87 to 95 before), and its loading remains.
+      Tried without gain, and not kept: the game's code compiled for size, its most used functions
+      side by side, vertices shared between polygons, the processor at 268 MHz (same battery use
+      as at 804 MHz).
       PC profiler: `DQIX_PROFILE=<file>`, then `tools/profile.py`
 - [x] `.cia` with icon and title taken from your ROM (banner: the top of the title screen,
       logo in the game's 5 languages), installed and launched on New 3DS; since 2026-12-19,

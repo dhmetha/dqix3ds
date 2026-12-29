@@ -10,6 +10,8 @@ void sampler_start(const char *path, const volatile unsigned long long *frame_co
 #include <stdio.h>
 void sampler_console_start(void);
 void sampler_report(FILE *f);
+/* The share of the last window's samples in each phase (PH_*; 0: the game's code), in %, since the last call. */
+void sampler_window(float *share);
 /* The three keys sampled most often in frame `seq` of g_frame_seq (main_3ds.c counts the
  * frames), with their share: "name 40 %, ...", empty without samples. */
 #include <stdint.h>

@@ -32,6 +32,7 @@ static u16 ring_seq[RING];
 static volatile u32 ring_pos;
 volatile u32 g_frame_seq;
 static u32 core2[C2_COUNT];
+static volatile u32 by_phase[PH_COUNT];
 static Thread thread;
 
 static void sampler_main(void *arg) {
@@ -45,6 +46,7 @@ static void sampler_main(void *arg) {
         u32 k = (u32)(uintptr_t)g_prof_fn;
         u32 rp = ring_pos;
         ring_key[rp & (RING - 1)] = k;
+        by_phase[k < PH_COUNT ? k : 0]++;
         ring_seq[rp & (RING - 1)] = (u16)g_frame_seq;
         __atomic_store_n(&ring_pos, rp + 1, __ATOMIC_RELEASE);
         u32 h = (k * 2654435761u) >> 18;
@@ -81,7 +83,23 @@ static const char *const phase_names[PH_COUNT] = {
     [PH_INTERP] = "interpréteur",
     [PH_EVENTS] = "événements du DS (lignes, timers, DMA)",
     [PH_WAIT_GEO] = "attente de la géométrie 3D du troisième cœur",
+    [PH_GEO_MATRIX] = "géométrie 3D : matrices",
+    [PH_GEO_VERTEX] = "géométrie 3D : sommets",
+    [PH_GEO_POLYGON] = "géométrie 3D : polygones",
+    [PH_GEO_LIGHT] = "géométrie 3D : éclairage",
 };
+
+void sampler_window(float *share) {
+    static u32 last[PH_COUNT];
+    u32 d[PH_COUNT], all = 0;
+    for (int i = 0; i < PH_COUNT; i++) {
+        const u32 n = by_phase[i];
+        d[i] = n - last[i];
+        last[i] = n;
+        all += d[i];
+    }
+    for (int i = 0; i < PH_COUNT; i++) share[i] = all ? 100.0f * (float)d[i] / (float)all : 0;
+}
 
 #define TOP 60
 

@@ -121,6 +121,7 @@ bool gpu2d_may_skip(void);               /* the next frame may go undrawn */
 void gpu2d_copy_stats(double *ms, double *kib);   /* the copy at each VBlank: time, size */
 bool gpu2d_async(void);                  /* lines drawn by the thread */
 bool gpu2d_skip_helps(void);             /* not drawing a frame would let the game catch up */
+u64 gpu2d_lines_ticks(void);             /* spent on the lines only, since the last call */
 u64 gpu2d_take_worker_ticks(void);       /* the thread's drawing time since the last call */
 void platform_note_exceptions(void);   /* debug build, 3DS: for the calling thread */
 extern volatile int g_burst;           /* debug build: so many of the next shown pictures go to the PC ("rafale n") */
@@ -273,7 +274,8 @@ enum { PROF_GPU2D, PROF_GPU3D, PROF_INTERP, PROF_PRESENT, PROF_COUNT };
 
 /* Phases of the runtime for the sampling profiler (g_prof_fn holds the number instead of a
  * function while in them; sampler_3ds.c names them). */
-enum { PH_GPU3D = 1, PH_GPU2D, PH_WAIT_2D, PH_VBLANK, PH_WAIT_VBLANK, PH_INTERP, PH_EVENTS, PH_WAIT_GEO, PH_COUNT };
+enum { PH_GPU3D = 1, PH_GPU2D, PH_WAIT_2D, PH_VBLANK, PH_WAIT_VBLANK, PH_INTERP, PH_EVENTS, PH_WAIT_GEO,
+       PH_GEO_MATRIX, PH_GEO_VERTEX, PH_GEO_POLYGON, PH_GEO_LIGHT, PH_COUNT };
 /* What the two threads of the New 3DS's third core are doing, for the sampler (sampler_3ds.c):
  * the 3D's (render3d.c, pica3d.c) goes first, the 2D's (gpu2d.c) runs when it waits. */
 enum { C2_IDLE, C2_2D_LINES, C2_2D_PICTURES, C2_3D_POLYGONS, C2_3D_GPU, C2_3D_AFTER,

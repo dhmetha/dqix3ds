@@ -1533,7 +1533,7 @@ static void render(GxList *l, Picture *out) {
         check_hires(l, out);
 #endif
     }
-    if (g_hires3d) find_flat(l, out);
+    if (g_hires3d && !g_direct3d) find_flat(l, out);   /* (g_direct3d: the 2D is a layer of its own) */
     if (l->wide) {
         wide_lists++;
         wide_polys += l->np - l->ds_np;

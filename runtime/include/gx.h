@@ -126,6 +126,7 @@ typedef struct {
     u32 frames, gpu_frames;
 } R3dStats;
 void render3d_take_stats(R3dStats *s);
+R3dStats *diag_r3d_window(void);   /* diag.c: their sum since the caller last cleared it */
 /* A texture decoded as render3d.c keeps them: red, green, blue 0-63 in bytes 0-2, alpha 0-31 in
  * byte 3, rows from the top. */
 void render3d_decode_texture(const GxList *l, u32 *out, u32 tex, u32 pal, u32 w, u32 h);
@@ -195,7 +196,10 @@ typedef struct { float x, y, z, w; } GxPoint;
 /* The list's picture into `scene` and, `mid` not NULL, the halfway one into `mid_scene`. */
 bool pica3d_draw_scenes(const GxList *l, int scene, const GxPoint *mid, int mid_scene, GpuPicture *out);
 /* `scene`: -1 for none; `see_under`: it has transparent pixels; `wide`: drawn WIDE_W pixels wide. */
-void pica3d_compose(int scene, bool see_under, bool wide, int top_engine, u16 *top_fb, u16 *bottom_fb);
+/* `screens`: those to put together (bit 0 the top one, bit 1 the bottom one); the other keeps its picture. */
+void pica3d_compose(int scene, bool see_under, bool wide, int top_engine, unsigned screens, u16 *top_fb, u16 *bottom_fb);
+/* The GPU's time since the last call (ms): the scenes', the screens'. */
+void pica3d_take_times(float *scenes, float *screens);
 /* render3d.c: the scene of the frame being drawn (render3d_begin_frame), as pica3d_compose takes it */
 int render3d_scene(bool *see_under, bool *wide);
 /* The scene of the moment halfway between the frame before and that one, or -1: shown first, it makes

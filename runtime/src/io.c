@@ -225,6 +225,10 @@ typedef struct {
 } Timer;
 static Timer timers[4];
 static const u32 prescale_shift[4] = {0, 6, 8, 10};
+/* The next overflow that matters: it only moves when a timer overflows or is set again (counting brings `counter`
+ * and `last` forward together). */
+static u64 timer_next;
+static bool timer_next_known;
 
 static bool timer_running(int i) { return (timers[i].ctl & 0x80) && !(i > 0 && (timers[i].ctl & 4)); }
 
@@ -232,6 +236,7 @@ static void timer_add(int i, u64 ticks) {
     Timer *t = &timers[i];
     u64 c = t->counter + ticks;
     while (c >= 0x10000) {
+        timer_next_known = false;
         u64 period = 0x10000 - t->reload;
         u64 extra = (c - 0x10000) / period;   /* overflows beyond the first */
         c = t->reload + (c - 0x10000) % period;
@@ -257,8 +262,8 @@ void io_timers_update(u64 now) {
 }
 
 /* Next time a timer overflow matters (it raises an interrupt, maybe through a cascade). */
-u64 io_timers_next_event(u64 now) {
-    (void)now;
+u64 io_timers_next_event(void) {
+    if (LIKELY(timer_next_known)) return timer_next;
     u64 best = UINT64_MAX;
     for (int i = 0; i < 4; i++) {
         if (!timer_running(i)) continue;
@@ -272,6 +277,8 @@ u64 io_timers_next_event(u64 now) {
         u64 when = timers[i].last + ((u64)(0x10000 - timers[i].counter) << shift);
         if (when < best) best = when;
     }
+    timer_next = best;
+    timer_next_known = true;
     return best;
 }
 
@@ -284,6 +291,7 @@ static void timer_write_ctl(int i, u16 value) {
     io_timers_update(time_now());
     Timer *t = &timers[i];
     bool was = t->ctl & 0x80;
+    timer_next_known = false;
     t->ctl = value & 0xC7;
     if (!was && (t->ctl & 0x80)) {
         t->counter = t->reload;
@@ -447,36 +455,60 @@ static void card_dma_pump(void) {
 
 static bool div_dirty, sqrt_dirty;
 
+/* The 3DS has no division instruction, but its floating-point unit divides and takes square roots:
+ * near enough, then put right in whole numbers. */
+static inline double wide_double(u64 v) { return (double)(u32)(v >> 32) * 4294967296.0 + (double)(u32)v; }
+
+static u32 root64(u64 v) {
+    const double r = __builtin_sqrt(wide_double(v));
+    u64 q = r >= 4294967295.0 ? 0xFFFFFFFFu : (u32)r;
+    while (q * q > v) q--;
+    while (q < 0xFFFFFFFFu && (q + 1) * (q + 1) <= v) q++;
+    return (u32)q;
+}
+
+static u64 divide64(u64 n, u64 d, u64 *rest) {   /* d: not 0 */
+    u64 q = 0;
+    if ((n | d) >> 32) {
+        const double dd = wide_double(d);
+        while (n >= d) {
+            const double e = wide_double(n) / dd * (1.0 - 0x1p-50);   /* (never too much) */
+            const u32 high = (u32)(e * 0x1p-32);
+            u64 k = (u64)high << 32 | (u32)(e - (double)high * 4294967296.0);
+            if (!k) k = 1;
+            q += k;
+            n -= k * d;
+        }
+    } else {
+        q = (u32)n / (u32)d;
+        n = (u32)n % (u32)d;
+    }
+    *rest = n;
+    return q;
+}
+
 static void math_div(void) {
-    u32 cnt = REG16(0x280);
-    s64 num, den;
+    const u32 mode = REG16(0x280) & 3;   /* 0: 32 bits by 32; 1, 3: 64 by 32; 2: 64 by 64 */
+    s64 num, den, q, r;
     memcpy(&num, &regs[0x290], 8);
     memcpy(&den, &regs[0x298], 8);
-    s64 q, r;
-    switch (cnt & 3) {
-    case 0: {
-        s32 n = (s32)num, d = (s32)den;
-        if (d == 0) { q = n < 0 ? 1 : -1; q = (s64)(u32)(s32)q | ((s64)(n < 0 ? -1 : 1) << 32); r = n; }
-        else if (n == INT32_MIN && d == -1) { q = (s64)(u32)INT32_MIN; r = 0; }
-        else { q = n / d; r = n % d; }
-        break;
-    }
-    case 1: case 3: {
-        s32 d = (s32)den;
-        if (d == 0) { q = num < 0 ? 1 : -1; r = num; }
-        else if (num == INT64_MIN && d == -1) { q = INT64_MIN; r = 0; }
-        else { q = num / d; r = num % d; }
-        break;
-    }
-    default:
-        if (den == 0) { q = num < 0 ? 1 : -1; r = num; }
-        else if (num == INT64_MIN && den == -1) { q = INT64_MIN; r = 0; }
-        else { q = num / den; r = num % den; }
-        break;
+    const bool by_zero = den == 0;
+    if (mode == 0) num = (s32)num;
+    if (mode != 2) den = (s32)den;
+    if (den == 0) {
+        q = num < 0 ? 1 : -1;
+        if (mode == 0) q ^= (s64)-1 << 32;   /* (the sign's half the other way round) */
+        r = num;
+    } else {
+        u64 rest;
+        q = (s64)divide64(num < 0 ? -(u64)num : (u64)num, den < 0 ? -(u64)den : (u64)den, &rest);
+        if ((num ^ den) < 0) q = -q;
+        r = num < 0 ? -(s64)rest : (s64)rest;
+        if (mode == 0 && num == INT32_MIN && den == -1) q = (s64)(u32)INT32_MIN;
     }
     memcpy(&regs[0x2A0], &q, 8);
     memcpy(&regs[0x2A8], &r, 8);
-    if (den == 0) REG16(0x280) |= 1 << 14;
+    if (by_zero) REG16(0x280) |= 1 << 14;
     else REG16(0x280) &= ~(1 << 14);
 }
 
@@ -484,14 +516,25 @@ static void math_sqrt(void) {
     u64 v;
     memcpy(&v, &regs[0x2B8], 8);
     if (!(REG16(0x2B0) & 1)) v &= 0xFFFFFFFFu;
-    u64 res = 0, bit = 1ull << 62;
-    while (bit > v) bit >>= 2;
-    while (bit) {
-        if (v >= res + bit) { v -= res + bit; res = (res >> 1) + bit; }
-        else res >>= 1;
-        bit >>= 2;
+    REG32(0x2B4) = root64(v);
+}
+
+/* The game's vectors made one long (NitroSDK's VEC_Normalize, a few hundred times a frame), without
+ * going through the registers: 1 / length as (2^56 / length^2) * 2 length. */
+void O_Normalize(void);
+
+void hook_Normalize(void) {
+    const u32 from = cpu.r[0], to = cpu.r[1];
+    const s64 x = (s32)RD32A(from), y = (s32)RD32A(from + 4), z = (s32)RD32A(from + 8);
+    const u64 length2 = (u64)(x * x) + (u64)(y * y) + (u64)(z * z);
+    if (!length2 || length2 >> 63) {
+        O_Normalize();
+        return;
     }
-    REG32(0x2B4) = (u32)res;
+    u64 rest;
+    const u64 scale = divide64(1ull << 56, length2, &rest) * (u64)(s64)(s32)root64(length2 << 2);
+    for (u32 i = 0; i < 12; i += 4)
+        WR32A(to + i, (u32)((s64)(scale * (u64)(s64)(s32)RD32A(from + i) + (1ull << 44)) >> 45));
 }
 
 /* The results, before register `off` is read. */

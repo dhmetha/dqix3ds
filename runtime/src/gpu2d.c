@@ -1181,6 +1181,7 @@ static u64 last_wait;               /* how long the game waited for the thread a
 static bool shown_drawn;            /* the frame the screens get at this VBlank was drawn */
 static bool shown_new_3d;           /* ... with a new 3D picture in it */
 static u64 busy_drops;              /* frames not drawn: the thread was still on the one before */
+static volatile u64 lines_ticks;    /* the same without handing the pictures over */
 static volatile u64 worker_ticks;   /* drawing time, for the profile */
 
 static void draw_frame(const FrameRegs *fr) {
@@ -1225,14 +1226,26 @@ static void worker_main(void *arg) {
             g_overlay.sees_3d = has & OVER_SEEN;
             g_overlay.blends_3d = has & OVER_BLENDS;
         }
-        if (!fr->skip) {
+        const bool drawn = !fr->skip;
+        lines_ticks += svcGetSystemTick() - t0;
+        /* The lines drawn, nothing here reads the copy nor the registers any more: they are the game's
+         * again. (Kept until the pictures were shown, at a refresh, they made the game wait, and drop a
+         * picture when one of its frames was long.) */
+        const bool early = g_direct3d;
+        if (early) {
+            worker_ticks += svcGetSystemTick() - t0;
+            __atomic_store_n(&frames_done, done + 1, __ATOMIC_RELEASE);
+            LightEvent_Signal(&done_ev);
+        }
+        if (drawn) {
             g_core2_2d = C2_2D_PICTURES;
             platform_pictures(top);
         }
-        worker_ticks += svcGetSystemTick() - t0;
-        const bool drawn = !fr->skip;   /* (fr is the game's again from here) */
-        __atomic_store_n(&frames_done, done + 1, __ATOMIC_RELEASE);
-        LightEvent_Signal(&done_ev);
+        if (!early) {
+            worker_ticks += svcGetSystemTick() - t0;
+            __atomic_store_n(&frames_done, done + 1, __ATOMIC_RELEASE);
+            LightEvent_Signal(&done_ev);
+        }
         if (drawn) platform_pictures_second(top);
     }
 }
@@ -1362,6 +1375,12 @@ u64 gpu2d_sync_skips(void) {
 void gpu2d_copy_stats(double *ms, double *kib) {
     *ms = copy_frames ? (double)copy_ticks * 1000.0 / (double)g_host_tick_hz / (double)copy_frames : 0;
     *kib = copy_frames ? (double)copy_bytes / 1024.0 / (double)copy_frames : 0;
+}
+
+u64 gpu2d_lines_ticks(void) {
+    u64 t = lines_ticks;
+    lines_ticks = 0;
+    return t;
 }
 
 u64 gpu2d_take_worker_ticks(void) {

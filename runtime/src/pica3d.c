@@ -354,8 +354,7 @@ static void send_batches(const Vtx *v) {
     frame_draw_ticks += svcGetSystemTick() - t0;
 }
 
-/* The polygons that follow are drawn with state s. */
-static void use_state(const State *s) {
+static void put_state(const State *s) {
     if (nrec) {
         Batch *b = &rec[nrec - 1];
         if (memcmp(s, &b->s, sizeof *s) == 0) return;
@@ -366,6 +365,27 @@ static void use_state(const State *s) {
     }
     memcpy(&rec[nrec].s, s, sizeof *s);
     rec[nrec++].first = ni;
+}
+
+/* The insides of the opaque polygons with holes that follow each other in one state (polygon()), kept
+ * until it changes: two batches for all of them, the depth test putting them in order. */
+#define MAX_HELD 6144
+static u16 held[MAX_HELD];
+static u32 nheld;
+static State held_state, held_inside;
+
+static void put_held(void) {
+    if (!nheld) return;
+    put_state(&held_inside);
+    memcpy(&ibuf[ni], held, nheld * sizeof *held);
+    ni += nheld;
+    nheld = 0;
+}
+
+/* The polygons that follow are drawn with state s. */
+static void use_state(const State *s) {
+    if (nheld && memcmp(s, &held_state, sizeof *s)) put_held();
+    put_state(s);
 }
 
 /* ---------------------------------------------------------------------------------------------
@@ -545,47 +565,73 @@ static GPU_TEXTURE_WRAP_PARAM wrap_mode(u32 tex, int axis) {
 
 static inline u8 to8(u32 v6) { return (u8)(v6 << 2 | v6 >> 4); }   /* 0-63 to 0-255 */
 
+/* How a polygon is drawn: mostly as the one before it. */
+typedef struct {
+    u32 tex, pal, attr;
+    bool translucent, opaque_tex;
+    bool again;            /* holds for the next polygon that has the same four */
+    float su, sv;          /* texture coordinates to the GPU's */
+    State s;
+} Look;
+static Look look;
+
+static void look_of(const GxList *l, const GxPolygon *p) {
+    const u32 attr = p->attr, alpha = (attr >> 16) & 31, mode = (attr >> 4) & 3;
+    if (look.again && look.tex == p->tex && look.pal == p->pal && look.attr == attr && look.translucent == (p->translucent != 0)) return;
+    memset(&look, 0, sizeof look);
+    look.tex = p->tex;
+    look.pal = p->pal;
+    look.attr = attr;
+    look.translucent = p->translucent != 0;
+    look.again = true;
+    State *s = &look.s;
+    u32 fmt = (p->tex >> 26) & 7, tw = 1, th = 1;
+    if ((l->disp3dcnt & 1) && fmt) {
+        tw = 8u << ((p->tex >> 20) & 7);
+        th = 8u << ((p->tex >> 23) & 7);
+        if (direct_frame && !((attr >> 15) & 1) && tw <= 256 && th <= 256 && mode != 1) {
+            s->flat = render3d_is_flat(l, p);
+            look.again = false;   /* (it depends on the vertices) */
+        }
+        GTex *t = texture(l, p->tex, p->pal, tw, th, s->flat);
+        if (t) {
+            s->tex = &t->tex;
+            s->wrap = GPU_TEXTURE_WRAP_S(wrap_mode(p->tex, 0)) | GPU_TEXTURE_WRAP_T(wrap_mode(p->tex, 1));
+            look.opaque_tex = t->opaque;
+        }
+    }
+    look.su = 1.0f / (16.0f * (float)tw);
+    look.sv = 1.0f / (16.0f * (float)th);
+    s->env = !s->tex ? ENV_COLOR : mode == 1 ? ENV_DECAL : ENV_TEX;
+    s->ref = (u8)(0x80 | ((attr >> 15) & 1) << 6 | ((attr >> 24) & 0x3F));
+    if (direct_frame) {
+        s->ref = s->flat ? 0 : outline_ref((attr >> 24) & 0x3F);
+        s->fog = fog_on && ((attr >> 15) & 1);
+    }
+    if (!s->tex) s->flat = 0;
+    s->equal = (attr >> 14) & 1;
+    if (p->translucent) {
+        s->pass = alpha == 31 && !s->flat ? PASS_BOTH : PASS_TRANS;
+        s->depth_write = (attr >> 11) & 1;
+    } else {
+        s->pass = PASS_OPAQUE;
+    }
+}
+
 /* A polygon of the list; `mid`: where its vertices are in the halfway picture (NULL: none wanted). */
 static void polygon(const GxList *l, const GxPolygon *p, const GxPoint *mid) {
     u32 attr = p->attr, alpha = (attr >> 16) & 31, mode = (attr >> 4) & 3;
     if (alpha == 0 || mode == 3 || p->count < 3) return;   /* wireframe, shadows: not drawn */
-    State s;
-    memset(&s, 0, sizeof s);
-    u32 fmt = (p->tex >> 26) & 7, tw = 1, th = 1;
-    bool opaque_tex = false;
-    if ((l->disp3dcnt & 1) && fmt) {
-        tw = 8u << ((p->tex >> 20) & 7);
-        th = 8u << ((p->tex >> 23) & 7);
-        s.flat = direct_frame && !((attr >> 15) & 1) && tw <= 256 && th <= 256 && mode != 1 && render3d_is_flat(l, p);
-        GTex *t = texture(l, p->tex, p->pal, tw, th, s.flat);
-        if (t) {
-            s.tex = &t->tex;
-            s.wrap = GPU_TEXTURE_WRAP_S(wrap_mode(p->tex, 0)) | GPU_TEXTURE_WRAP_T(wrap_mode(p->tex, 1));
-            opaque_tex = t->opaque;
-        }
-    }
-    s.env = !s.tex ? ENV_COLOR : mode == 1 ? ENV_DECAL : ENV_TEX;
-    s.ref = (u8)(0x80 | ((attr >> 15) & 1) << 6 | ((attr >> 24) & 0x3F));
-    if (direct_frame) {
-        s.ref = s.flat ? 0 : outline_ref((attr >> 24) & 0x3F);
-        s.fog = fog_on && ((attr >> 15) & 1);
-    }
-    if (!s.tex) s.flat = 0;
-    s.equal = (attr >> 14) & 1;
-    if (p->translucent) {
-        s.pass = alpha == 31 && !s.flat ? PASS_BOTH : PASS_TRANS;
-        s.depth_write = (attr >> 11) & 1;
-    } else {
-        s.pass = PASS_OPAQUE;
-    }
+    look_of(l, p);
+    const State s = look.s;
     /* a polygon with holes: the ring of its edge pixels, which may get an outline, then its inside
      * (stencil without 0x80), which may not (render3d_inset) */
     /* (a texture whose format allows holes but that has none is drawn whole: same outlines) */
     const u32 n = p->count, base = nv;
-    const bool split = !opaque_tex && !s.flat && render3d_has_holes(l, p) && nv + 2u * n <= MAX_VERTS - 64 &&
-                       ni + 9u * n <= MAX_INDICES - 64;
+    const bool split = !look.opaque_tex && !s.flat && render3d_has_holes(l, p) && nv + 2u * n <= MAX_VERTS - 64 &&
+                       ni + nheld + 9u * n <= MAX_INDICES - 64;
     set_view(p->viewport);
-    const float su = 1.0f / (16.0f * (float)tw), sv = 1.0f / (16.0f * (float)th);
+    const float su = look.su, sv = look.sv;
     const u8 va = (u8)a8(alpha);
     const GxVertex *v = &l->v[p->first];
     Vtx *o = &vbuf[base], *m = &vbuf[MAX_VERTS + base];
@@ -647,6 +693,24 @@ static void polygon(const GxList *l, const GxPolygon *p, const GxPoint *mid) {
             nv += n;
             State inside = s;
             inside.ref = direct_frame ? 0 : inside.ref & (u8)~0x80;
+            if (s.pass == PASS_OPAQUE) {
+                if (nheld + 3 * (n - 2) > MAX_HELD) put_held();
+                use_state(&s);
+                for (u32 k = 0; k < n; k++) {
+                    const u32 j = k + 1 < n ? k + 1 : 0;
+                    triangle(base + k, base + j, base + n + j);
+                    triangle(base + k, base + n + j, base + n + k);
+                }
+                held_state = s;
+                held_inside = inside;
+                for (u32 k = 1; k + 1 < n; k++) {
+                    held[nheld++] = (u16)(base + n);
+                    held[nheld++] = (u16)(base + n + k);
+                    held[nheld++] = (u16)(base + n + k + 1);
+                }
+                frame_split_ticks += svcGetSystemTick() - t_split;
+                return;
+            }
             /* every other polygon starts with its inside: consecutive ones share their batches */
             bool inside_first = (edge_splits & 1) != 0;
             for (int part = 0; part < 2; part++) {
@@ -927,9 +991,11 @@ static void scene_polygons(const GxList *l, const GxPoint *mid) {
     blend_on = (l->disp3dcnt >> 3) & 1;
     alpha_ref8 = (l->disp3dcnt >> 2) & 1 ? a8(l->alpha_ref & 31) : 0;
     view.ready = false;   /* (x_scale) */
-    nv = ni = nrec = 0;
+    nv = ni = nrec = nheld = 0;
+    look.again = false;   /* (the textures) */
     for (u32 k = 0; k < l->np; k++)
         if (!l->p[k].translucent) polygon(l, &l->p[k], mid);
+    put_held();
     static const GxPolygon *order[GX_LIST_POLYS];
     u32 nt = render3d_translucent_order(l, order);
     for (u32 k = 0; k < nt; k++) polygon(l, order[k], mid);
@@ -1207,10 +1273,20 @@ static void outlines(const GxList *l, int w, bool fogged_too) {
 }
 
 /* Until the GPU has finished what it was given: a new frame can begin. */
+static int gpu_kind = -1;                 /* what the GPU was last given: 0 scenes, 1 screens */
+static volatile float gpu_ms[2];
+void pica3d_take_times(float *scenes, float *screens) {
+    *scenes = gpu_ms[0];
+    *screens = gpu_ms[1];
+    gpu_ms[0] = gpu_ms[1] = 0;
+}
 static volatile bool scenes_sent;   /* the GPU may still be at the last scenes: their vertices and textures are its own */
 static u64 gpu_wait(void) {
     u64 t0 = svcGetSystemTick();
+    if (!in_frame) in_frame = C3D_FrameBegin(0);   /* (asleep until the GPU is done) */
     while (!in_frame && !(in_frame = C3D_FrameBegin(C3D_FRAME_NONBLOCK))) svcSleepThread(100000);
+    if (gpu_kind >= 0) gpu_ms[gpu_kind] += C3D_GetDrawingTime();
+    gpu_kind = -1;
     scenes_sent = false;
     nq = 0;
     return svcGetSystemTick() - t0;
@@ -1311,6 +1387,7 @@ bool pica3d_draw_scenes(const GxList *l, int scene, const GxPoint *mid, int mid_
     if (usage > cmdbuf_peak) cmdbuf_peak = usage;
     C3D_FrameEnd(GX_CMDLIST_FLUSH);
     in_frame = false;
+    gpu_kind = 0;
     scenes_sent = true;
     step = "scene : fin";
     LightLock_Unlock(&gpu_lock);
@@ -1365,7 +1442,7 @@ static void doubled(C3D_Tex *t, C3D_FrameBuf *fb, float y0, float y1) {
     draw_quad(quad_at(-1.0f, 2.0f * a - 1.0f, 1.0f, 2.0f * b - 1.0f, -0.5f, uv, 0xFFFFFFFFu));
 }
 
-void pica3d_compose(int scene, bool see_under, bool wide, int top_engine, u16 *top_out, u16 *bottom_out) {
+void pica3d_compose(int scene, bool see_under, bool wide, int top_engine, unsigned screens, u16 *top_out, u16 *bottom_out) {
     Overlay *o = &g_overlay;
     LightLock_Lock(&gpu_lock);
     step = "composition : attente";
@@ -1406,6 +1483,7 @@ void pica3d_compose(int scene, bool see_under, bool wide, int top_engine, u16 *t
         const int sw = s ? 320 : 400, x0 = s ? 0 : 40;
         const bool is_a = (s == 0) == (top_engine == 0);
         C3D_FrameBuf *fb = s ? &bottom_fbuf : &top_fbuf;
+        if (!((screens >> s) & 1)) continue;
         if (!s || is_a) C3D_FrameBufClear(fb, C3D_CLEAR_COLOR, 0x000000FF, 0);
         C3D_SetFrameBuf(fb);
         C3D_SetViewport(0, 0, 240, (u32)sw);
@@ -1446,20 +1524,21 @@ void pica3d_compose(int scene, bool see_under, bool wide, int top_engine, u16 *t
     send_quads();
     C3D_FrameSplit(GX_CMDLIST_FLUSH);
     for (int s = 0; s < 2; s++)
-        GX_DisplayTransfer((s ? &bottom_fbuf : &top_fbuf)->colorBuf, GX_BUFFER_DIM(240, s ? 320 : 400),
+        if ((screens >> s) & 1) GX_DisplayTransfer((s ? &bottom_fbuf : &top_fbuf)->colorBuf, GX_BUFFER_DIM(240, s ? 320 : 400),
                            (u32 *)(void *)(s ? bottom_out : top_out), GX_BUFFER_DIM(240, s ? 320 : 400),
                            GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(0) | GX_TRANSFER_RAW_COPY(0) |
                                GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) | GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB565) |
                                GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO));
     C3D_FrameEnd(GX_CMDLIST_FLUSH);
     in_frame = false;
+    gpu_kind = 1;
     compose_ticks += svcGetSystemTick() - t0;
     step = "composition : fin";
     waited += gpu_wait();
     compose_wait += waited;
     composed++;
-    GSPGPU_InvalidateDataCache(top_out, 400 * 240 * 2);
-    GSPGPU_InvalidateDataCache(bottom_out, 320 * 240 * 2);
+    if (screens & 1) GSPGPU_InvalidateDataCache(top_out, 400 * 240 * 2);
+    if (screens & 2) GSPGPU_InvalidateDataCache(bottom_out, 320 * 240 * 2);
     LightLock_Unlock(&gpu_lock);
 }
 

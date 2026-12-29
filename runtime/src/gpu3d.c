@@ -38,6 +38,13 @@ static inline void gx_hit(int id) {
     else diag_hit(id);
 }
 
+/* The part of the engine running, for the console's profiler (debug build). */
+#if defined(__3DS__) && defined(DQIX_DEBUG)
+#define GEO_PART(id) do { if (!async) g_prof_fn = (void (*)(void))(uintptr_t)(id); } while (0)
+#else
+#define GEO_PART(id) ((void)0)
+#endif
+
 /* Parameters of each command (0 for the numbers that are not commands). */
 static const u8 param_count[256] = {
     [0x10] = 1, [0x12] = 1, [0x13] = 1, [0x14] = 1, [0x16] = 16, [0x17] = 12, [0x18] = 16, [0x19] = 12,
@@ -141,6 +148,19 @@ static void mtx_mult(s32 *m, const s32 *n) {
 }
 
 static void update_clip(Matrices *m) {   /* clip = pos x proj */
+    if (!(m->pos[3] | m->pos[7] | m->pos[11]) && m->pos[15] == 4096) {   /* (nearly always: 3 products a cell) */
+        const s32 *q = m->proj;
+        for (int i = 0; i < 4; i++) {
+            const s32 a = m->pos[i * 4], b = m->pos[i * 4 + 1], c = m->pos[i * 4 + 2];
+            for (int j = 0; j < 4; j++) {
+                const s64 sum = (s64)a * q[j] + (s64)b * q[4 + j] + (s64)c * q[8 + j];
+                m->clip[i * 4 + j] = (s32)(sum >> 12) + (i == 3 ? q[12 + j] : 0);
+            }
+        }
+        m->clip_dirty = false;
+        m->clip_new = true;
+        return;
+    }
     Mtx r;
     for (int i = 0; i < 4; i++)
         for (int j = 0; j < 4; j++) {
@@ -279,6 +299,32 @@ static void transform3(s32 out[3], const s32 in[3], const s32 *m) {
         out[c] = (s32)(((s64)in[0] * m[c] + (s64)in[1] * m[4 + c] + (s64)in[2] * m[8 + c]) >> 12);
 }
 
+/* What the lighting of a vertex takes from the material and the lights, worked out when one of them
+ * changes: the colours multiplied (31 x 31 at most: the sums below fit in 32 bits), and what does not
+ * depend on the normal (the emission, the ambient light). */
+static u32 light_lit = ~0u;          /* the lights of the polygons it was done for; ~0: to do again */
+static s32 light_half[4][3];         /* half vector between the light and the line of sight (0, 0, -1) */
+static s32 light_spe[4][3], light_dif[4][3], light_base[3];
+
+static void light_terms(void) {
+    light_lit = attr_cur & 15;
+    const u32 dif = dif_amb & 0x7FFF, amb = (dif_amb >> 16) & 0x7FFF, spe = spe_emi & 0x7FFF, emi = (spe_emi >> 16) & 0x7FFF;
+    for (int c = 0; c < 3; c++) light_base[c] = (s32)(((emi >> (5 * c)) & 31) << 17);
+    for (int i = 0; i < 4; i++) {
+        if (!(light_lit & (1u << i))) continue;
+        const s32 *l = light_dir[i];
+        light_half[i][0] = l[0] / 2;
+        light_half[i][1] = l[1] / 2;
+        light_half[i][2] = (l[2] - 4096) / 2;
+        for (int c = 0; c < 3; c++) {
+            const s32 lc = (light_color[i] >> (5 * c)) & 31;
+            light_spe[i][c] = lc * (s32)((spe >> (5 * c)) & 31);
+            light_dif[i][c] = lc * (s32)((dif >> (5 * c)) & 31);
+            light_base[c] += (lc * (s32)((amb >> (5 * c)) & 31)) << 12;
+        }
+    }
+}
+
 /* NORMAL: texture coordinates from the normal (mode 2), and the lighting of the vertex. */
 static void normal_cmd(u32 p) {
     s32 n[3] = {sext10(p) << 3, sext10(p >> 10) << 3, sext10(p >> 20) << 3};   /* 1.0 = 4096 */
@@ -289,34 +335,24 @@ static void normal_cmd(u32 p) {
     }
     s32 nt[3];
     transform3(nt, n, E.vec);
-    u32 dif = dif_amb & 0x7FFF, amb = (dif_amb >> 16) & 0x7FFF;
-    u32 spe = spe_emi & 0x7FFF, emi = (spe_emi >> 16) & 0x7FFF;
-    bool table = spe_emi & 0x8000;
-    s64 acc[3];
-    for (int c = 0; c < 3; c++) acc[c] = (s64)((emi >> (5 * c)) & 31) << 17;
-    for (int i = 0; i < 4; i++) {
-        if (!(attr_cur & (1u << i))) continue;
-        const s32 *l = light_dir[i];
+    if (light_lit != (attr_cur & 15)) light_terms();
+    s32 acc[3] = {light_base[0], light_base[1], light_base[2]};
+    for (u32 lit = light_lit, i = 0; lit; lit >>= 1, i++) {
+        if (!(lit & 1)) continue;
+        const s32 *l = light_dir[i], *h = light_half[i];
         s32 diff = -(s32)(((s64)l[0] * nt[0] + (s64)l[1] * nt[1] + (s64)l[2] * nt[2]) >> 12);
         if (diff < 0) diff = 0;
         if (diff > 4096) diff = 4096;
-        /* half vector between the light and the line of sight (0, 0, -1) */
-        s32 h[3] = {l[0] / 2, l[1] / 2, (l[2] - 4096) / 2};
         s32 spec = -(s32)(((s64)h[0] * nt[0] + (s64)h[1] * nt[1] + (s64)h[2] * nt[2]) >> 12);
         if (spec < 0) spec = 0;
         if (spec > 4096) spec = 4096;
-        spec = (s32)(((s64)spec * spec) >> 12);
-        if (table) spec = shininess[spec >> 5] << 4;
-        u32 lc = light_color[i];
-        for (int c = 0; c < 3; c++) {
-            s64 lcc = (lc >> (5 * c)) & 31;
-            acc[c] += lcc * ((spe >> (5 * c)) & 31) * spec + lcc * ((dif >> (5 * c)) & 31) * diff +
-                      ((lcc * ((amb >> (5 * c)) & 31)) << 12);
-        }
+        spec = (spec * spec) >> 12;
+        if (spe_emi & 0x8000) spec = shininess[spec >> 5] << 4;
+        for (int c = 0; c < 3; c++) acc[c] += light_spe[i][c] * spec + light_dif[i][c] * diff;
     }
     u32 rgb = 0;
     for (int c = 0; c < 3; c++) {
-        s64 v = acc[c] >> 17;
+        s32 v = acc[c] >> 17;
         rgb |= (u32)(v > 31 ? 31 : v) << (5 * c);
     }
     set_color(rgb);
@@ -325,8 +361,17 @@ static void normal_cmd(u32 p) {
 /* ---------------------------------------------------------------------------------------------
  * Polygons */
 
+/* A vertex of the polygon being built, with what each polygon it belongs to asks of it (two or three
+ * in a strip): worked out once. */
+typedef struct {
+    GxVertex v;
+    u8 code, wide_code;   /* outcode(), outcode_wide() */
+    double x, y, w;       /* for the facing */
+} PrimVertex;
+
 static u32 prim_type;
-static GxVertex prim[4];
+static PrimVertex prim_store[4];
+static PrimVertex *prim[4] = {&prim_store[0], &prim_store[1], &prim_store[2], &prim_store[3]};
 static int prim_n;
 static bool strip_odd;
 
@@ -417,12 +462,48 @@ static GxVertex *clip_polygon(GxVertex *in, int *n, int codes, bool wide, GxVert
     return cur;
 }
 
+/* The same for the DS's own clipping when another one is kept: where its vertices are is all that is
+ * asked of it (their count, which the game reads, and their rows). */
+typedef struct { s32 x, y, z, w; } ClipPos;
+
+static inline s64 pos_dist(const ClipPos *v, int plane) {
+    const s32 c = plane < 2 ? v->x : plane < 4 ? v->y : v->z;
+    return plane & 1 ? (s64)v->w - c : (s64)v->w + c;
+}
+
+static ClipPos pos_lerp(const ClipPos *a, const ClipPos *b, s64 da, s64 db) {
+    const s64 f = (da << 30) / (da - db);
+    return (ClipPos){lerp(a->x, b->x, f), lerp(a->y, b->y, f), lerp(a->z, b->z, f), lerp(a->w, b->w, f)};
+}
+
+static ClipPos *clip_positions(ClipPos *in, int *n, int codes, ClipPos *a, ClipPos *b) {
+    ClipPos *cur = in, *other = a;
+    for (int plane = 0; plane < 6 && *n >= 3; plane++) {
+        if (!(codes & (1 << plane))) continue;
+        int m = 0;
+        s64 d0 = pos_dist(&cur[0], plane), da = d0;
+        for (int i = 0; i < *n; i++) {
+            const bool last = i + 1 == *n;
+            const ClipPos *p = &cur[i], *q = last ? &cur[0] : p + 1;
+            const s64 db = last ? d0 : pos_dist(q, plane);
+            if (da >= 0) other[m++] = *p;
+            if ((da >= 0) != (db >= 0)) other[m++] = da >= 0 ? pos_lerp(p, q, da, db) : pos_lerp(q, p, db, da);
+            da = db;
+        }
+        *n = m;
+        ClipPos *t = cur;
+        cur = other;
+        other = t == in ? b : t;
+    }
+    return cur;
+}
+
 /* The screen row of a vertex, for the order of the translucent polygons. */
-static int screen_row(const GxVertex *v) {
-    if (v->w <= 0) return 0;
+static int screen_row(s32 y, s32 w) {
+    if (w <= 0) return 0;
     int y1 = (viewport >> 8) & 0xFF, y2 = viewport >> 24;
     float h = (float)(y2 - y1 + 1);
-    return 191 - (int)(((float)v->y + (float)v->w) * h / (2.0f * (float)v->w)) - y1;
+    return 191 - (int)(((float)y + (float)w) * h / (2.0f * (float)w)) - y1;
 }
 
 /* An orthographic polygon across the DS's whole width, in a wide picture (a backdrop, something
@@ -475,7 +556,7 @@ static GxList *new_list(void) {
     return l;
 }
 
-static void polygon(const GxVertex *const *vs, int n) {
+static void polygon(const PrimVertex *const *vs, int n) {
     frame_polygons++;
     gx_hit(DIAG_3D_POLY);
     if (list_full) {
@@ -483,54 +564,50 @@ static void polygon(const GxVertex *const *vs, int n) {
         return;
     }
     if (!(attr_cur & (31u << 16))) gx_hit(DIAG_3D_WIREFRAME);
-
-    /* Facing, from the sign of the polygon's area as seen on screen (x, y over w). */
-    double det = 0;
-    for (int i = 1; i + 1 < n; i++) {
-        const GxVertex *a = vs[0], *b = vs[i], *c = vs[i + 1];
-        det += (double)a->x * ((double)b->y * c->w - (double)c->y * b->w) -
-               (double)a->y * ((double)b->x * c->w - (double)c->x * b->w) +
-               (double)a->w * ((double)b->x * c->y - (double)c->x * b->y);
-    }
-    bool front = det >= 0;
-    if (!(attr_cur & (front ? 0x80u : 0x40u))) return;
+    if (!(attr_cur & 0xC0u)) return;   /* (neither face shows) */
 
     /* a wide picture: the scene's polygons (perspective, the whole width) are kept as far as its
      * own edges, the DS's clipping only counted (what the game reads) */
     const s32 *cm = (list->wide || g_direct3d) && (viewport & 0x00FF00FFu) == 0x00FF0000u ? clip_of(&E) : NULL;
     const bool wide = cm && (cm[3] | cm[7] | cm[11]) != 0;
-    if (g_direct3d) {
-        keep_x = list->wide ? 6 : 5;
-        keep_y = 5;
-    }
     int code_or = 0, code_and = 0x3F, wide_or = 0, wide_and = 0x3F;
     for (int i = 0; i < n; i++) {
-        int c = outcode(vs[i]);
-        code_or |= c;
-        code_and &= c;
-        if (wide) {
-            c = outcode_wide(vs[i]);
-            wide_or |= c;
-            wide_and &= c;
-        }
+        code_or |= vs[i]->code;
+        code_and &= vs[i]->code;
+        wide_or |= vs[i]->wide_code;
+        wide_and &= vs[i]->wide_code;
     }
     const bool far_cut = (code_or & 32) && !(attr_cur & (1u << 12));   /* crosses the far plane: not drawn */
     const bool ds_in = !code_and && !far_cut;                        /* (code_and: wholly outside) */
     if (!ds_in && !(wide && !wide_and && !far_cut)) return;
 
-    GxVertex in[12], a[12], b[12], wa[12], wb[12];
-    for (int i = 0; i < n; i++) in[i] = *vs[i];
-    int n_ds = 0;
-    GxVertex *ds = NULL;
-    if (ds_in) {
-        n_ds = n;
-        ds = clip_polygon(in, &n_ds, code_or, false, a, b);
+    /* Facing, from the sign of the polygon's area as seen on screen (x, y over w). */
+    if ((attr_cur & 0xC0u) != 0xC0u) {
+        double det = 0;
+        for (int i = 1; i + 1 < n; i++) {
+            const PrimVertex *a = vs[0], *b = vs[i], *c = vs[i + 1];
+            det += a->x * (b->y * c->w - c->y * b->w) - a->y * (b->x * c->w - c->x * b->w) +
+                   a->w * (b->x * c->y - c->x * b->y);
+        }
+        if (!(attr_cur & (det >= 0 ? 0x80u : 0x40u))) return;
     }
-    int n_keep = n_ds;
-    GxVertex *keep = ds;
-    if (wide && (!ds_in || (code_or & (keep_y > 4 ? 15 : 3)))) {   /* (otherwise the DS's clipping gives the same) */
-        n_keep = n;
-        keep = clip_polygon(in, &n_keep, wide_or, true, wa, wb);
+
+    /* The DS's polygon (its vertices are counted), and the one kept for the picture: the same, unless
+     * the picture goes on beyond the DS's edges there. Most of them cross no edge at all. */
+    const bool apart = wide && (!ds_in || (code_or & (keep_y > 4 ? 15 : 3)));
+    GxVertex in[12], a[12], b[12], *cut = NULL;   /* (cut: NULL, the vertices as they are) */
+    ClipPos pin[12], pa[12], pb[12], *ds = NULL;
+    int n_ds = ds_in ? n : 0, n_keep = apart ? n : n_ds;
+    const int keep_codes = apart ? wide_or : code_or;
+    if (keep_codes) {
+        for (int i = 0; i < n; i++) in[i] = vs[i]->v;
+        cut = clip_polygon(in, &n_keep, keep_codes, apart, a, b);
+    }
+    if (ds_in && apart && code_or) {
+        for (int i = 0; i < n; i++) pin[i] = (ClipPos){vs[i]->v.x, vs[i]->v.y, vs[i]->v.z, vs[i]->v.w};
+        ds = clip_positions(pin, &n_ds, code_or, pa, pb);
+    } else if (ds_in) {
+        n_ds = n_keep;
     }
     if (n_ds >= 3) {
         if (list->ds_np >= GX_MAX_POLYS || list->ds_nv + (u32)n_ds > GX_MAX_VERTS) {
@@ -541,9 +618,7 @@ static void polygon(const GxVertex *const *vs, int n) {
         list->ds_nv += (u32)n_ds;
     }
     if (n_keep < 3 || list->np >= GX_LIST_POLYS || list->nv + (u32)n_keep > GX_MAX_VERTS) return;
-    GxVertex *cur = keep;
     n = n_keep;
-    if (cm && !wide && list->wide) widen_across(cur, n);   /* (orthographic: only what spans the DS's whole width goes on; its rows stay) */
 
     GxPolygon *p = &list->p[list->np++];
     p->attr = attr_cur;
@@ -554,14 +629,16 @@ static void polygon(const GxVertex *const *vs, int n) {
     p->count = (u8)n;
     u32 alpha = (attr_cur >> 16) & 31, fmt = (tex_param >> 26) & 7, mode = (attr_cur >> 4) & 3;
     p->translucent = (alpha != 0 && alpha != 31) || fmt == 1 || fmt == 6 || mode == 3;
-    memcpy(&list->v[list->nv], cur, (size_t)n * sizeof *cur);
+    GxVertex *cur = &list->v[list->nv];
+    for (int i = 0; i < n; i++) cur[i] = cut ? cut[i] : vs[i]->v;
     list->nv += (u32)n;
+    if (cm && !wide && list->wide) widen_across(cur, n);   /* (orthographic: only what spans the DS's whole width goes on; its rows stay) */
     p->ymin = p->ymax = 0;
     if (p->translucent) {   /* (the rows of the DS's polygon, for the DS's order) */
-        const GxVertex *rv = n_ds >= 3 ? ds : cur;
+        const bool own = ds && n_ds >= 3;
         int ymin = 1 << 30, ymax = -(1 << 30);
-        for (int i = 0; i < (n_ds >= 3 ? n_ds : n); i++) {
-            int y = screen_row(&rv[i]);
+        for (int i = 0; i < (own ? n_ds : n); i++) {
+            int y = own ? screen_row(ds[i].y, ds[i].w) : screen_row(cur[i].y, cur[i].w);
             if (y < ymin) ymin = y;
             if (y > ymax) ymax = y;
         }
@@ -575,23 +652,34 @@ static void vertex(s32 x, s32 y, s32 z) {
     vtx_last[1] = y;
     vtx_last[2] = z;
     frame_vertices++;
+    GEO_PART(PH_GEO_VERTEX);
     const s32 *clip = clip_of(&E);
-    GxVertex v;
-    v.x = (s32)(((s64)x * clip[0] + (s64)y * clip[4] + (s64)z * clip[8]) >> 12) + clip[12];
-    v.y = (s32)(((s64)x * clip[1] + (s64)y * clip[5] + (s64)z * clip[9]) >> 12) + clip[13];
-    v.z = (s32)(((s64)x * clip[2] + (s64)y * clip[6] + (s64)z * clip[10]) >> 12) + clip[14];
-    v.w = (s32)(((s64)x * clip[3] + (s64)y * clip[7] + (s64)z * clip[11]) >> 12) + clip[15];
+    PrimVertex *pv = prim[prim_n];
+    GxVertex *v = &pv->v;
+    v->x = (s32)(((s64)x * clip[0] + (s64)y * clip[4] + (s64)z * clip[8]) >> 12) + clip[12];
+    v->y = (s32)(((s64)x * clip[1] + (s64)y * clip[5] + (s64)z * clip[9]) >> 12) + clip[13];
+    v->z = (s32)(((s64)x * clip[2] + (s64)y * clip[6] + (s64)z * clip[10]) >> 12) + clip[14];
+    v->w = (s32)(((s64)x * clip[3] + (s64)y * clip[7] + (s64)z * clip[11]) >> 12) + clip[15];
+    if (g_direct3d) {
+        keep_x = list->wide ? 6 : 5;
+        keep_y = 5;
+    }
+    pv->code = (u8)outcode(v);
+    pv->wide_code = (u8)(pv->code && (list->wide || g_direct3d) ? outcode_wide(v) : 0);   /* (inside the DS's view: inside the wider one) */
+    pv->x = v->x;
+    pv->y = v->y;
+    pv->w = v->w;
     if ((tex_param >> 30) == 3) {
         cur_s = raw_s + (s32)(((s64)x * E.tex[0] + (s64)y * E.tex[4] + (s64)z * E.tex[8]) >> 24);
         cur_t = raw_t + (s32)(((s64)x * E.tex[1] + (s64)y * E.tex[5] + (s64)z * E.tex[9]) >> 24);
     }
-    v.s = cur_s;
-    v.t = cur_t;
-    v.r = cur_r;
-    v.g = cur_g;
-    v.b = cur_b;
-    v.pad = 0;
-    v.group = 0;
+    v->s = cur_s;
+    v->t = cur_t;
+    v->r = cur_r;
+    v->g = cur_g;
+    v->b = cur_b;
+    v->pad = 0;
+    v->group = 0;
     if (g_direct3d) {
         if (E.clip_new || !list->ng) {
             E.clip_new = false;
@@ -607,48 +695,54 @@ static void vertex(s32 x, s32 y, s32 z) {
         GxGroup *g = &list->g[list->ng - 1];
         g->key = (g->key ^ ((u32)x + (u32)y * 0x9E3779B1u + (u32)z * 0x85EBCA6Bu)) * 16777619u;
         g->verts++;
-        v.group = list->ng - 1;
+        v->group = list->ng - 1;
     }
 
-    prim[prim_n++] = v;
-    const GxVertex *vs[4];
+    prim_n++;
+    const PrimVertex *vs[4];
+    PrimVertex *first = prim[0], *second = prim[1];
+    GEO_PART(PH_GEO_POLYGON);
     switch (prim_type) {
     case 0:   /* separate triangles */
         if (prim_n == 3) {
-            vs[0] = &prim[0], vs[1] = &prim[1], vs[2] = &prim[2];
+            vs[0] = first, vs[1] = second, vs[2] = prim[2];
             polygon(vs, 3);
             prim_n = 0;
         }
         break;
     case 1:   /* separate quads */
         if (prim_n == 4) {
-            vs[0] = &prim[0], vs[1] = &prim[1], vs[2] = &prim[2], vs[3] = &prim[3];
+            vs[0] = first, vs[1] = second, vs[2] = prim[2], vs[3] = prim[3];
             polygon(vs, 4);
             prim_n = 0;
         }
         break;
     case 2:   /* triangle strip: every other one turned round, so that all face the same way */
         if (prim_n == 3) {
-            if (strip_odd) vs[0] = &prim[1], vs[1] = &prim[0];
-            else vs[0] = &prim[0], vs[1] = &prim[1];
-            vs[2] = &prim[2];
+            if (strip_odd) vs[0] = second, vs[1] = first;
+            else vs[0] = first, vs[1] = second;
+            vs[2] = prim[2];
             polygon(vs, 3);
             strip_odd = !strip_odd;
-            prim[0] = prim[1];
+            prim[0] = second;   /* (the next one begins with the last two) */
             prim[1] = prim[2];
+            prim[2] = first;
             prim_n = 2;
         }
         break;
     default:  /* quad strip: 0 1 3 2, then 2 3 5 4... */
         if (prim_n == 4) {
-            vs[0] = &prim[0], vs[1] = &prim[1], vs[2] = &prim[3], vs[3] = &prim[2];
+            vs[0] = first, vs[1] = second, vs[2] = prim[3], vs[3] = prim[2];
             polygon(vs, 4);
             prim[0] = prim[2];
             prim[1] = prim[3];
+            prim[2] = first;
+            prim[3] = second;
             prim_n = 2;
         }
         break;
     }
+    GEO_PART(PH_GPU3D);
 }
 
 /* ---------------------------------------------------------------------------------------------
@@ -700,6 +794,18 @@ static void matrix_or_test(Matrices *m, u32 cmd, const u32 *p) {
 /* ---------------------------------------------------------------------------------------------
  * Commands */
 
+static inline void texcoord(u32 p) {
+    raw_s = (s16)p;
+    raw_t = (s16)(p >> 16);
+    if ((tex_param >> 30) == 1) {
+        cur_s = (s32)(((s64)raw_s * E.tex[0] + (s64)raw_t * E.tex[4] + E.tex[8] + E.tex[12]) >> 12);
+        cur_t = (s32)(((s64)raw_s * E.tex[1] + (s64)raw_t * E.tex[5] + E.tex[9] + E.tex[13]) >> 12);
+    } else {
+        cur_s = raw_s;
+        cur_t = raw_t;
+    }
+}
+
 static u32 swaps_waiting, swap_polys[4], swap_verts[4];   /* SWAP_BUFFERS on the worker, for the report */
 
 static void execute(u32 cmd, const u32 *p) {
@@ -707,21 +813,13 @@ static void execute(u32 cmd, const u32 *p) {
     switch (cmd) {
     case 0x10: case 0x11: case 0x12: case 0x13: case 0x14: case 0x15: case 0x16: case 0x17:
     case 0x18: case 0x19: case 0x1A: case 0x1B: case 0x1C:
+        GEO_PART(PH_GEO_MATRIX);
         matrix_cmd(&E, cmd, p);
+        GEO_PART(PH_GPU3D);
         break;
     case 0x20: set_color(p[0]); break;
-    case 0x21: normal_cmd(p[0]); break;
-    case 0x22:   /* TEXCOORD */
-        raw_s = (s16)p[0];
-        raw_t = (s16)(p[0] >> 16);
-        if ((tex_param >> 30) == 1) {
-            cur_s = (s32)(((s64)raw_s * E.tex[0] + (s64)raw_t * E.tex[4] + E.tex[8] + E.tex[12]) >> 12);
-            cur_t = (s32)(((s64)raw_s * E.tex[1] + (s64)raw_t * E.tex[5] + E.tex[9] + E.tex[13]) >> 12);
-        } else {
-            cur_s = raw_s;
-            cur_t = raw_t;
-        }
-        break;
+    case 0x21: GEO_PART(PH_GEO_LIGHT); normal_cmd(p[0]); GEO_PART(PH_GPU3D); break;
+    case 0x22: texcoord(p[0]); break;
     case 0x23: vertex((s16)p[0], (s16)(p[0] >> 16), (s16)p[1]); break;
     case 0x24: vertex(sext10(p[0]) << 6, sext10(p[0] >> 10) << 6, sext10(p[0] >> 20) << 6); break;
     case 0x25: vertex((s16)p[0], (s16)(p[0] >> 16), vtx_last[2]); break;
@@ -736,15 +834,17 @@ static void execute(u32 cmd, const u32 *p) {
     case 0x2B: pal_base = p[0] & 0x1FFF; break;
     case 0x30:   /* DIF_AMB */
         dif_amb = p[0];
+        light_lit = ~0u;
         if (p[0] & 0x8000) set_color(p[0] & 0x7FFF);
         break;
-    case 0x31: spe_emi = p[0]; break;
+    case 0x31: spe_emi = p[0]; light_lit = ~0u; break;
     case 0x32: {   /* LIGHT_VECTOR: kept transformed by the vector matrix of the moment */
         s32 l[3] = {sext10(p[0]) << 3, sext10(p[0] >> 10) << 3, sext10(p[0] >> 20) << 3};
         transform3(light_dir[p[0] >> 30], l, E.vec);
+        light_lit = ~0u;
         break;
     }
-    case 0x33: light_color[p[0] >> 30] = (u16)(p[0] & 0x7FFF); break;
+    case 0x33: light_color[p[0] >> 30] = (u16)(p[0] & 0x7FFF); light_lit = ~0u; break;
     case 0x34:
         for (int i = 0; i < 32; i++)
             for (int b = 0; b < 4; b++) shininess[i * 4 + b] = (u8)(p[i] >> (8 * b));
@@ -824,6 +924,44 @@ static inline void fifo_word(u32 word) {
     }
 }
 
+/* The same for words that follow one another, from a word of command numbers: the parameters are read
+ * where they are, and the commands that models are made of (a texture coordinate, a vertex) go
+ * straight to what they do. Returns the words taken: up to a command whose parameters are not all
+ * there, which waits for them as fifo_next() leaves it. */
+static u32 fifo_block(const u32 *w, u32 n) {
+    u32 i = 0;
+    while (i < n) {
+        for (u32 cmds = w[i++]; cmds; cmds >>= 8) {
+            const u32 cmd = cmds & 0xFF, need = param_count[cmd];
+            if (need > n - i) {
+                fifo_cmds = cmds >> 8;
+                fifo_left = 3;
+                fifo_cmd = cmd;
+                fifo_need = (int)need;
+                fifo_have = 0;
+                return i;
+            }
+            const u32 *p = &w[i];
+            i += need;
+            if (async) {
+                if (cmd) run(cmd, p);
+                continue;
+            }
+            switch (cmd) {
+            case 0: break;
+            case 0x20: cmd_counts[cmd]++; set_color(p[0]); break;
+            case 0x22: cmd_counts[cmd]++; texcoord(p[0]); break;
+            case 0x23: cmd_counts[cmd]++; vertex((s16)p[0], (s16)(p[0] >> 16), (s16)p[1]); break;
+            case 0x25: cmd_counts[cmd]++; vertex((s16)p[0], (s16)(p[0] >> 16), vtx_last[2]); break;
+            case 0x26: cmd_counts[cmd]++; vertex((s16)p[0], vtx_last[1], (s16)(p[0] >> 16)); break;
+            case 0x27: cmd_counts[cmd]++; vertex(vtx_last[0], (s16)p[0], (s16)(p[0] >> 16)); break;
+            default: execute(cmd, p); break;
+            }
+        }
+    }
+    return i;
+}
+
 void gpu3d_fifo_write(u32 word) {
     PROF_PHASE(PH_GPU3D);
     diag_hit(DIAG_3D_WORDS);
@@ -837,9 +975,72 @@ void gpu3d_fifo_write(u32 word) {
 void gpu3d_fifo_write_words(const u32 *words, u32 n) {
     PROF_PHASE(PH_GPU3D);
     diag_add(DIAG_3D_WORDS, n);
-    for (u32 i = 0; i < n; i++) fifo_word(words[i]);
+    for (u32 i = 0; i < n;) {
+        if (fifo_need == 0) i += fifo_block(words + i, n - i);
+        else fifo_word(words[i++]);
+    }
     if (async) publish();
     PROF_END();
+}
+
+void O_SendWords(void);   /* the game's own (recomp.py, original_name) */
+
+/* NitroSDK's loop that sends r2 bytes from r0 to the register r1, a word at a time: most of the 3D models
+ * go to the FIFO by it. As many words at once as the time given lets pass before the next event: the
+ * game sees the same registers at the same times as with its own code (8 instructions a word). */
+void hook_SendWords(void) {
+    if ((cpu.r[1] & ~0x3Fu) != 0x04000400u || ((cpu.r[0] | cpu.r[2]) & 3) || (s32)cpu.r[2] <= 0 || (cpu.r[0] >> 24) != 2) {
+        O_SendWords();
+        return;
+    }
+    u32 end = cpu.r[0] + cpu.r[2];
+    while ((s32)cpu.r[0] < (s32)end) {
+        const u32 src = cpu.r[0], room = (PAGE_MASK + 1 - (src & PAGE_MASK)) / 4;
+        u32 n = (end - src) / 4;
+        const u32 k = g_budget > 0 ? ((u32)g_budget + 7) / 8 : 1;   /* until the budget runs out */
+        if (n > k) n = k;
+        if (n > room) n = room;
+        const u32 *words = (const u32 *)(const void *)(g_rpage[src >> PAGE_SHIFT] + (src & PAGE_MASK));
+        gpu3d_fifo_write_words(words, n);
+        g_slow_accesses += n;
+        cpu.r[0] = src + 4 * n;
+        cpu.r[2] = words[n - 1];
+        cpu.r[12] = end;
+        if ((g_budget -= (s32)(8 * n)) <= 0) {
+            const u32 d = cpu.r[0] - 4 - end;   /* the flags of the loop's comparison (before the last word) */
+            cpu.fn = d >> 31, cpu.fz = 0, cpu.fc = 0, cpu.fv = 0;
+            rt_tick(cpu.r[14]);
+            end = cpu.r[12];
+        }
+    }
+    cpu.fn = 0, cpu.fz = 1, cpu.fc = 1, cpu.fv = 0;
+}
+
+void O_SendModel(void);
+
+/* NitroSDK's DMA of a model's commands to the geometry FIFO (r1: source, r2: bytes), which calls r3 with the
+ * argument on the stack once they are sent: 472 bytes at a time, an interrupt after each, to keep pace with the
+ * DS's FIFO. Ours takes everything at once: the whole model goes in one piece, then the call, from here, as the
+ * game's code does itself for an empty one. */
+void hook_SendModel(void) {
+    u32 src = cpu.r[1], n = cpu.r[2] / 4;
+    if (n == 0 || (cpu.r[2] & 3)) {
+        O_SendModel();
+        return;
+    }
+    const u32 callback = cpu.r[3], arg = RD32A(cpu.r[13]);
+    diag_hit(DIAG_3D_DMA);
+    while (n) {
+        const u8 *page = g_rpage[src >> PAGE_SHIFT];
+        const u32 at = src & PAGE_MASK & ~3u, room = (PAGE_MASK + 1 - at) / 4, k = !page ? 1 : n < room ? n : room;
+        if (page) gpu3d_fifo_write_words((const u32 *)(const void *)(page + at), k);
+        else gpu3d_fifo_write(RD32A(src & ~3u));
+        src += 4 * k;
+        n -= k;
+    }
+    if (!callback) return;
+    cpu.r[0] = arg;
+    rt_call(callback);
 }
 
 /* Command ports: a write per parameter; a command without parameters runs on any write. */
@@ -1028,7 +1229,8 @@ static void async_start(void) {
 #if defined(__3DS__) && defined(DQIX_GX_ASYNC)
     /* Off by default: on the New 3DS the third core already draws the 2D and the 3D, and
      * is what limits the pictures shown (field, 2026-12-20: 2D 4.6 -> 13 ms and 3D 15 -> 26 ms
-     * per picture with the geometry there, 30 -> 15-25 pictures shown per second). */
+     * per picture with the geometry there, 30 -> 15-25 pictures shown per second; again on 2026-12-29 with
+     * the screens put together by the GPU: 57 -> 29 in a town). */
     bool n3ds = false;
     APT_CheckNew3DS(&n3ds);
     if (!n3ds) return;

@@ -97,6 +97,16 @@ What does not exist yet, and this is the bulk of the work, is a runtime for the 
 local variables, which the compiler places in the ARM11's registers. Direct calls become C
 calls. Indirect jumps (function pointers, jump tables) go through a "DS address → C function"
 lookup table. A fallback interpreter executes any code that was not found ahead of time.
+At a call or a return, only the registers and flags that changed and that somebody may read are
+put back in the CPU state (`_Needs` in `recomp.py` works out, over the whole program, what each
+function reads and leaves): 3.6 words on average instead of 17.
+
+**Functions answered by the runtime.** A few of the game's library functions, listed in
+`config/game.toml` for each version, call the runtime first (`hook_...`), which does the same work
+natively or shortens it: 3D commands sent in blocks (`gpu3d.c`), vectors made one long (`io.c`),
+files looked for by name (`cart.c`: the names that cannot be the one sought are passed over, and
+a search in an archive in memory starts at the right file). In the searches, the game still checks
+what it is given.
 
 **Overlays.** Each overlay is recompiled separately. The runtime knows which overlay occupies
 each region, and the lookup table picks the right function.
@@ -149,6 +159,10 @@ changes nothing lets time advance to the next interrupt.
     GPU, so the 2D's thread can put the screens together meanwhile.
   - The top screen is wide as described below (`g_wide3d`), its polygons kept a little further out
     on all sides, for what enters the halfway pictures by an edge.
+  - A screen whose picture did not change is not put together again (`screens_changed`): it keeps the
+    one it shows.
+  - The insides of opaque polygons with holes are drawn together while they share their settings, not one by one
+    (`pica3d.c`).
   - Each screen has three buffers: a picture handed over is shown at the next refresh, and until
     then the one before is still on the screen; with two, the next one was drawn over it.
   - If a start with this way stops within its first ten seconds (`ecrans.essai` is still there), the

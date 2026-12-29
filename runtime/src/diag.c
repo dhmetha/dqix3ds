@@ -511,12 +511,18 @@ void diag_3d_frame(u32 polygons, u32 vertices) {
     if (vertices > s->max_vertices) s->max_vertices = vertices;
 }
 
+static R3dStats r3d_window;
+R3dStats *diag_r3d_window(void) { return &r3d_window; }
+
 static double ms(u64 ticks, u32 frames) {
     return frames ? (double)ticks * 1000.0 / (double)g_host_tick_hz / frames : 0.0;
 }
 
 static void speed_second(void) {
     render3d_take_stats(&sec.r3d);
+    r3d_window.prep += sec.r3d.prep;
+    r3d_window.gpu += sec.r3d.gpu;
+    r3d_window.gpu_frames += sec.r3d.gpu_frames;
     sec.r3d_ticks = sec.r3d.ticks;
     sec.r3d_frames = sec.r3d.frames;
     sec.r3d_max = sec.r3d.max;

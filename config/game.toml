@@ -74,6 +74,19 @@ hook_IrqThreadSwitch = { YDQP = "itcm:01FF8068", YDQE = "itcm:01FF8068", YDQJ = 
 # The background loader's thread (BackgroundLoaderThreadFunction): it polls while it waits for
 # the main thread; the runtime lets the time go on to the next interrupt instead.
 hook_BackgroundLoaderThread = { YDQP = "main:0202F754", YDQE = "main:0202F744", YDQJ = "main:0202F2B4" }
+# Words sent one by one to the same register (NitroSDK): the 3D models' commands, to the geometry FIFO.
+hook_SendWords = { YDQP = "main:020CA440", YDQE = "main:020CA430", YDQJ = "main:020CBEFC" }
+# The same by DMA, piece by piece with an interrupt after each (NitroSDK).
+hook_SendModel = { YDQP = "main:020CA0B8", YDQE = "main:020CA0A8", YDQJ = "main:020CBB74" }
+# A file looked for by its path, the path of a file given its number, and the next name read in a
+# directory (NitroSDK): the names that cannot be the one sought are passed over at once (runtime/src/cart.c).
+hook_FindPath = { YDQP = "main:020CB590", YDQE = "main:020CB580", YDQJ = "main:020CD04C" }
+hook_GetPath = { YDQP = "main:020CB774", YDQE = "main:020CB764", YDQJ = "main:020CD230" }
+hook_NextName = { YDQP = "main:020CB464", YDQE = "main:020CB454", YDQJ = "main:020CCF20" }
+# A file looked for by its path in an archive in memory: the search starts at the right one (runtime/src/cart.c).
+hook_FileInNarc = { YDQP = "main:02075258", YDQE = "main:02075248", YDQJ = "main:02076378" }
+# A vector made one long (NitroSDK), through the DS's divider and square root (runtime/src/io.c).
+hook_Normalize = { YDQP = "main:020C2F28", YDQE = "main:020C2F18", YDQJ = "main:020C49E4" }
 # The hero's controls in the field (D-pad in eight directions, or a stylus drag at any angle):
 # the 3DS circle pad steers at any angle too (runtime/src/stick.c).
 hook_HeroControl = { YDQP = "main:02038148", YDQE = "main:02038138", YDQJ = "main:02037B90" }
