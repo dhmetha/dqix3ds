@@ -102,6 +102,7 @@ static void thread_main(void *arg) {
     u32 cpsr = RD32A(ctx + CTX_CPSR);
     cpu_set_cpsr(cpsr);
     for (int i = 0; i < 15; i++) cpu.r[i] = RD32A(ctx + CTX_R0 + 4 * i);
+    SP_SET(cpu.r[13]);
     u32 pc = RD32A(ctx + CTX_PC) - 4;   /* stored +4: the SDK resumes with subs pc, lr, #4 */
     u32 lr = cpu.r[14];
     t->entry = pc;

@@ -267,6 +267,10 @@ of its time is spent in the interpreter (see the lead in phase 2).
       21 (39); in the field 59.8 pictures a second, none late. In battle, the 3D pictures are as
       many as on PC, where the game's work takes no time: the longer ones are the game's own
       pace. The longest frame when a battle starts: 74 ms (87 to 95 before), and its loading remains.
+      Then the translated code itself (2026-12-29): memory at a fixed place, fewer checks per access,
+      registers that a function gives back not read again, signed comparisons made by the processor's
+      own condition. Measured on New 3DS over a fixed route (town, field, a battle), three runs against
+      one before: 6.8 ms per frame instead of 8.05, the game's code alone 3.1 instead of 4.4.
       Tried without gain, and not kept: the game's code compiled for size, its most used functions
       side by side, vertices shared between polygons, the processor at 268 MHz (same battery use
       as at 804 MHz).

@@ -113,17 +113,33 @@ const char *guest_name(u32 addr) { return dispatch_describe(addr); }
 
 static int call_depth;
 
+/* The code that calls through a pointer goes on with its own r4-r11 and sp, by the calling convention. A function
+ * for which it is not proven: said once in the log if it did not keep them. */
+static void call_unproven(const GuestFunc *f, u32 target) {
+    u32 before[8], sp = cpu.r[13];
+    static u32 said[16];
+    memcpy(before, &cpu.r[4], sizeof before);
+    if (f) f->fn();
+    else interp_run(target);
+    if (LIKELY(sp == cpu.r[13] && memcmp(before, &cpu.r[4], sizeof before) == 0)) return;
+    unsigned k = 0;
+    while (k < 16 && said[k] && said[k] != target) k++;
+    if (k == 16 || said[k]) return;
+    said[k] = target;
+    LOGW("flot", "%s ne rend pas les registres comme il les a reçus", dispatch_describe(target));
+}
+
 void rt_call(u32 target) {
     u32 addr = target & ~1u;
     const GuestModule *m = NULL;
     const GuestFunc *f = dispatch_lookup(addr, &m);
     if (UNLIKELY(++call_depth > 4000)) fatal("pile d'appels trop profonde en appelant %s", dispatch_describe(addr));
-    if (LIKELY(f != NULL)) {
+    if (LIKELY(f != NULL && !f->unproven)) {
         f->fn();
     } else {
-        /* Code decrypted at run time, or found where no function was: interpret it. */
-        if (!mem_ptr(addr)) fatal("appel d'une adresse hors mémoire : %08X (lr=%s)", target, dispatch_describe(cpu.r[14]));
-        interp_run(target);
+        /* (no function: code decrypted at run time, or found where none was; it is interpreted) */
+        if (!f && !mem_ptr(addr)) fatal("appel d'une adresse hors mémoire : %08X (lr=%s)", target, dispatch_describe(cpu.r[14]));
+        call_unproven(f, target);
     }
     call_depth--;
 }
@@ -194,6 +210,10 @@ void rt_bad_jump(u32 site, u32 target) {
 
 void rt_unimplemented(u32 addr, u32 raw) {
     fatal("instruction non traduite en %s : %08X", dispatch_describe(addr), raw);
+}
+
+void rt_bad_stack(u32 sp) {
+    fatal("pile hors de la mémoire principale : %08X", sp);
 }
 
 /* Overlays in memory (bit = overlay number), for the scenes of the report (diag.c). */

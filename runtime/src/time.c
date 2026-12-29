@@ -9,8 +9,7 @@
 #define MAX_SLICE 4096
 #define HBLANK_START 1606
 
-s32 g_budget = 1;
-static s32 budget_start = 1;
+static s32 budget_start = 1;   /* (and g_budget, mem_init) */
 static u64 now_base;          /* time when the current budget was given */
 u64 g_frame;
 

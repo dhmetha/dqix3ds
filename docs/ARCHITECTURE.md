@@ -100,6 +100,10 @@ lookup table. A fallback interpreter executes any code that was not found ahead 
 At a call or a return, only the registers and flags that changed and that somebody may read are
 put back in the CPU state (`_Needs` in `recomp.py` works out, over the whole program, what each
 function reads and leaves): 3.6 words on average instead of 17.
+Most functions give back r4 to r11 and the stack pointer as they found them. `_Kept` proves it from
+their code (14,330 of 15,111), and their callers do not read these registers again. A function reached
+through a pointer is taken to do the same, by the calling convention; for those not proven, `rt_call`
+compares the registers and writes a warning in the log.
 
 **Functions answered by the runtime.** A few of the game's library functions, listed in
 `config/game.toml` for each version, call the runtime first (`hook_...`), which does the same work
@@ -115,6 +119,10 @@ each region, and the lookup table picks the right function.
 mirrors, ITCM, DTCM, WRAM. A read or a write to RAM costs a few instructions. Hardware
 addresses (registers, VRAM) go through dedicated functions. When the recompiler can prove that
 an access targets RAM, it generates a direct access.
+On 3DS, the main RAM, its mirror and the DTCM are also mapped at one fixed place, laid out as the DS
+sees them (`mem_window_init`). Nine accesses in ten fall there: one comparison instead of the table, and
+one for all the fields of an object. Accesses to the stack need none: the stack pointer is checked where
+it is set.
 
 **Threads.** The Nintendo SDK's small thread system is replaced by coroutines, each game
 thread having its own stack. The code that switches threads is replaced by a call into the

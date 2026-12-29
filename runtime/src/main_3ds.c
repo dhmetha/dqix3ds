@@ -1310,6 +1310,9 @@ static void measure_frame(u64 spent) {
          share[PH_GEO_LIGHT], share[PH_WAIT_GEO], ticks_ms(r->prep) / frames, ticks_ms(gpu2d_lines_ticks()) / frames, scenes / frames,
          screens / frames, (unsigned long long)(screens_drawn - drawn), (unsigned long long)(screens_asked - asked), level[0] + level[1] / 256.0,
          volt * 20u, charge);
+    char line[512];
+    sampler_counters_line(line, sizeof line);
+    LOGI("compteurs", "%s", line);
     memset(r, 0, sizeof *r);
     drawn = screens_drawn;
     asked = screens_asked;
@@ -1510,6 +1513,7 @@ void platform_vblank(void) {
      * Faster than the DS, the frames that do not end at a VBlank go on at once. */
     now = svcGetSystemTick();
 #ifdef DQIX_DEBUG
+    if (new3ds) sampler_counters(1);
     measure_frame(now - run_start);
 #endif
     speed_credit += 2;
@@ -1533,10 +1537,14 @@ void platform_vblank(void) {
     /* Faster than the DS, only the frames the screens get are drawn: the last one before a VBlank
      * (with the 2D thread, the one before it: the thread draws it during that last frame). */
     if (!speed_waits(gpu2d_async() ? 2 : 1)) g_gpu2d_skip = true;
+#ifdef DQIX_DEBUG
+    if (new3ds) sampler_counters(0);
+#endif
     run_start = svcGetSystemTick();
 }
 
 int main(void) {
+    mem_window_init();
     gfxInit(GSP_RGB565_OES, GSP_RGB565_OES, false);
     screens_init();
     /* New 3DS: 804 MHz and the L2 cache. No effect on the other models. */

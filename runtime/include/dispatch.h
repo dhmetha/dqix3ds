@@ -29,6 +29,7 @@ typedef struct GuestFunc {
     u32 addr;
     GuestFn fn;
     u8 thumb;
+    u8 unproven;             /* it may not give back r4-r11 and sp as it found them (recomp.py, _Kept) */
     const char *name;
 } GuestFunc;
 

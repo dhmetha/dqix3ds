@@ -50,13 +50,13 @@ static u32 rnd_double_hi(void) {
 }
 
 static u8 *ram_before, *ram_after;
-static u8 dtcm_before[sizeof g_dtcm], dtcm_after[sizeof g_dtcm];
+static u8 dtcm_before[DTCM_SIZE], dtcm_after[DTCM_SIZE];
 static Cpu cpu_before, cpu_after;
 
 static int run_case(const char *name, u32 addr, int n_args, const u32 *args, void (*setup)(void)) {
     memcpy(&cpu, &cpu_before, sizeof cpu);
     memcpy(g_main_ram, ram_before, MAIN_RAM_SIZE);
-    memcpy(g_dtcm, dtcm_before, sizeof g_dtcm);
+    memcpy(g_dtcm, dtcm_before, DTCM_SIZE);
     if (setup) setup();
     for (int i = 0; i < n_args; i++) cpu.r[i] = args[i];
     cpu.r[13] = STACK_TOP;
@@ -69,11 +69,11 @@ static int run_case(const char *name, u32 addr, int n_args, const u32 *args, voi
     rt_call(addr);
     memcpy(&cpu_after, &cpu, sizeof cpu);
     memcpy(ram_after, g_main_ram, MAIN_RAM_SIZE);
-    memcpy(dtcm_after, g_dtcm, sizeof g_dtcm);
+    memcpy(dtcm_after, g_dtcm, DTCM_SIZE);
 
     cpu = start;
     memcpy(g_main_ram, ram_start, MAIN_RAM_SIZE);
-    memcpy(g_dtcm, dtcm_before, sizeof g_dtcm);
+    memcpy(g_dtcm, dtcm_before, DTCM_SIZE);
     free(ram_start);
     g_budget = 0x7FFFFFFF;
     g_interp_all = true;
@@ -97,7 +97,7 @@ static int run_case(const char *name, u32 addr, int n_args, const u32 *args, voi
             break;
         }
     }
-    if (memcmp(g_dtcm, dtcm_after, sizeof g_dtcm) != 0) {
+    if (memcmp(g_dtcm, dtcm_after, DTCM_SIZE) != 0) {
         LOGE("test", "%s : DTCM différente", name);
         bad = 1;
     }
@@ -130,7 +130,7 @@ void selftest_interp(void) {
     memcpy(&cpu_before, &cpu, sizeof cpu);
     cpu_before.cpsr_ctl = (cpu_before.cpsr_ctl & ~0x1Fu) | MODE_SYS;
     memcpy(ram_before, g_main_ram, MAIN_RAM_SIZE);
-    memcpy(dtcm_before, g_dtcm, sizeof g_dtcm);
+    memcpy(dtcm_before, g_dtcm, DTCM_SIZE);
 
     struct {
         const char *name;

@@ -48,7 +48,9 @@ void cpu_check_irq(void);
 #define MAIN_RAM_SIZE (4u << 20)
 extern u8 *g_main_ram;
 extern u8 g_itcm[0x8000];
-extern u8 g_dtcm[0x4000];
+#define DTCM_SIZE 0x4000u
+extern u8 *g_dtcm;
+void mem_window_init(void);   /* 3DS: before anything that touches the game's memory or CORE */
 extern u8 g_shared_wram[0x8000];
 extern u8 g_palette[0x4000];  /* 2 KiB used, the rest pads the page */
 extern u8 g_oam[0x4000];

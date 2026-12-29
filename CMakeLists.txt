@@ -99,7 +99,9 @@ endif()
 
 if(NINTENDO_3DS)
     # (-Os: a third smaller, and slower on the console, 4.44 ms a frame against 4.21)
-    target_compile_options(game_code PRIVATE -O2)
+    # What the compiler moves around loops and shares between branches costs more here than it saves: the flags
+    # kept for a rare branch, values kept in memory for want of registers (8 % fewer instructions run without).
+    target_compile_options(game_code PRIVATE -O2 -fno-tree-ch -fno-tree-pre -fno-gcse -fira-region=one)
     if(DQIX3DS_DEBUG)
         target_compile_definitions(dqix3ds PRIVATE DQIX_DEBUG)
         # The generated functions note which one is running, for the console's profiler

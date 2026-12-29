@@ -61,7 +61,7 @@ static bool is_stat(int c) {
            c == DIAG_3D_READ || c == DIAG_3D_SHOWN;
 }
 
-static bool active;
+static bool active, opened;
 static char dir[700];
 static FILE *keys_file, *speed_file, *hash_file;
 static char platform_name[32], session_name[32];
@@ -1044,7 +1044,7 @@ const char *diag_open(const DiagStart *st) {
     session_track(keys_file, "touches.txt", 0);
     session_track(hash_file, "empreintes.txt", 0);
     session_track(speed_file, "vitesse.csv", head > 0 ? (size_t)head : 0);
-    active = true;
+    active = opened = true;
     LOGI("diag", "session %s", dir);
 #ifdef __3DS__
     session_io_start();
@@ -1052,8 +1052,9 @@ const char *diag_open(const DiagStart *st) {
     return dir;
 }
 
-const char *diag_session_name(void) { return active && session_name[0] ? session_name : NULL; }
-const char *diag_session_dir(void) { return active ? dir : NULL; }
+/* (the session once closed keeps its name and its folder: the end screen still sends them) */
+const char *diag_session_name(void) { return opened ? session_name : NULL; }
+const char *diag_session_dir(void) { return opened ? dir : NULL; }
 void diag_flush(void) {
 #ifdef __3DS__
     if (io_ready) {

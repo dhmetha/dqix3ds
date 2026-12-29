@@ -101,6 +101,71 @@ void sampler_window(float *share) {
     for (int i = 0; i < PH_COUNT; i++) share[i] = all ? 100.0f * (float)d[i] / (float)all : 0;
 }
 
+/* What the processor of the game's core does and waits for. It counts the cycles and two kinds of events at a
+ * time: each pair gets two frames (one drawn by the game, one not) in turn. */
+static const struct { const char *name; PerfCounterEvent event; } counters[] = {
+    {"instr", PERFCOUNTEREVT_CORE_INST_EXECUTED},
+    {"attente_code", PERFCOUNTEREVT_CORE_STALL_BY_LACK_OF_INST},
+    {"attente_donnee", PERFCOUNTEREVT_CORE_STALL_BY_DATA_HAZARD},
+    {"attente_lsu", PERFCOUNTEREVT_CORE_STALL_BY_LSU_FULL},
+    {"defaut_code", PERFCOUNTEREVT_CORE_INST_CACHE_MISS},
+    {"defaut_lecture", PERFCOUNTEREVT_CORE_DATA_CACHE_READ_MISS},
+    {"defaut_ecriture", PERFCOUNTEREVT_CORE_DATA_CACHE_WRITE_MISS},
+    {"lectures", PERFCOUNTEREVT_CORE_DATA_CACHE_READ},
+    {"utlb_code", PERFCOUNTEREVT_CORE_INST_MICRO_TLB_MISS},
+    {"utlb_donnee", PERFCOUNTEREVT_CORE_DATA_MICRO_TLB_MISS},
+    {"tlb", PERFCOUNTEREVT_CORE_MAIN_TLB_MISS},
+    {"ecritures", PERFCOUNTEREVT_CORE_DATA_CACHE_WRITE},
+    {"sauts", PERFCOUNTEREVT_CORE_BRANCH_INST},
+    {"sauts_rates", PERFCOUNTEREVT_CORE_BRANCH_MISS_PREDICTED},
+};
+#define PAIRS (sizeof counters / sizeof counters[0] / 2)
+static u64 counted[PAIRS][3];   /* the two events, the cycles */
+static u32 counted_frames[PAIRS], counter_frame;
+
+static u32 counter_value(PerfCounterRegister reg) {
+    u64 v = 0;
+    svcControlPerformanceCounter(&v, PERFCOUNTEROP_GET_VALUE, reg, 0);
+    return (u32)v;
+}
+
+void sampler_counters(int end) {
+    static int state;   /* 0: not asked for yet; 1: counting; -1: refused */
+    static u32 before[3];
+    u64 out;
+    if (state < 0) return;
+    if (!state) {
+        const Result r = svcControlPerformanceCounter(&out, PERFCOUNTEROP_ENABLE, 0, 0);
+        state = R_SUCCEEDED(r) ? 1 : -1;
+        LOGI("profil", "compteurs du processeur : %08lX", (unsigned long)r);
+        if (state < 0) return;
+    }
+    const u32 pair = counter_frame / 2 % PAIRS;
+    if (!end) {
+        if (!(counter_frame & 1))
+            for (u32 i = 0; i < 2; i++)
+                svcControlPerformanceCounter(&out, PERFCOUNTEROP_SET_EVENT, PERFCOUNTERREG_CORE_COUNT_REG_0 + i, counters[2 * pair + i].event);
+        for (u32 i = 0; i < 3; i++) before[i] = counter_value(PERFCOUNTERREG_CORE_COUNT_REG_0 + i);
+        return;
+    }
+    for (u32 i = 0; i < 3; i++) counted[pair][i] += counter_value(PERFCOUNTERREG_CORE_COUNT_REG_0 + i) - before[i];
+    counted_frames[pair]++;
+    counter_frame++;
+}
+
+void sampler_counters_line(char *out, size_t size) {
+    size_t len = 0;
+    u64 cycles = 0;
+    u32 frames = 0;
+    for (u32 p = 0; p < PAIRS; p++) cycles += counted[p][2], frames += counted_frames[p];
+    len += (size_t)snprintf(out, size, "cycles %.0f", frames ? (double)cycles / frames : 0);
+    for (u32 i = 0; i < 2 * PAIRS && len < size; i++)
+        len += (size_t)snprintf(out + len, size - len, " %s %.0f", counters[i].name,
+                                counted_frames[i / 2] ? (double)counted[i / 2][i % 2] / counted_frames[i / 2] : 0);
+    memset(counted, 0, sizeof counted);
+    memset(counted_frames, 0, sizeof counted_frames);
+}
+
 #define TOP 60
 
 /* The names of the TOP functions, in one pass over the tables: the report is written by the

@@ -8,7 +8,9 @@
 #include "dispatch.h"
 #include "runtime.h"
 
-Cpu cpu;
+#ifndef __3DS__
+Core g_core;   /* (3DS: mem.c) */
+#endif
 
 /* Address the runtime gives as lr when it calls the game: code that returns there has
  * finished. It lies in the BIOS area, where no game code lives. */
@@ -189,7 +191,6 @@ void rt_tick(u32 loop_addr) {
 u64 g_prof_ticks[PROF_COUNT];
 u64 g_total_ticks[HT_COUNT];
 u64 g_halted_cycles;
-void (*volatile g_prof_fn)(void);
 u32 g_irq_count;
 char g_prof_summary[96];
 
