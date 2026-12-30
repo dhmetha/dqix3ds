@@ -85,7 +85,7 @@ void render3d_init(void);
 GxList *render3d_new_list(void);         /* an empty list to build a 3D frame into */
 void render3d_drop_list(GxList *list);   /* a list that will not be shown after all */
 void render3d_submit(GxList *list);      /* the frame to show from now on (VBlank); the renderer keeps it */
-void render3d_draw_queued(void);         /* g_fast_forward: the list handed over last is for a picture, draw it */
+void render3d_draw_queued(void);         /* fast_forward(): the list handed over last is for a picture, draw it */
 bool render3d_begin_frame(u32 seq);      /* line 0: takes the picture of list `seq` for this frame (or
                                           * the newest finished; 3DS) (true: one not shown before) */
 u64 render3d_frames_drawn(void);
@@ -192,9 +192,10 @@ typedef struct {
 extern Overlay g_overlay;
 void pica3d_state(char *out, size_t size);           /* where it is, for the note of a sudden stop */
 bool pica3d_direct_init(void);                       /* once, at the start: sets g_direct3d */
-/* A vertex of the list in the halfway picture: its clip coordinates there, 20.12. */
+/* A vertex of the list in a picture in between: its clip coordinates there, 20.12. */
 typedef struct { float x, y, z, w; } GxPoint;
-/* The list's picture into `scene` and, `mid` not NULL, the halfway one into `mid_scene`. */
+/* The list's picture into `scene` and, `mid` not NULL, the one in between into `mid_scene` (-1: into
+ * `scene`, instead of the list's own). */
 bool pica3d_draw_scenes(const GxList *l, int scene, const GxPoint *mid, int mid_scene, GpuPicture *out);
 /* `scene`: -1 for none; `see_under`: it has transparent pixels; `wide`: drawn WIDE_W pixels wide. */
 /* `screens`: those to put together (bit 0 the top one, bit 1 the bottom one); the other keeps its picture. */
@@ -206,6 +207,7 @@ int render3d_scene(bool *see_under, bool *wide);
 /* The scene of the moment halfway between the frame before and that one, or -1: shown first, it makes
  * 60 pictures a second of the game's 30. */
 #define MID_SCENE 3   /* and the next one, in turn: one is drawn while the other may still be shown */
+u64 render3d_scene_moment(int scene);   /* the moment a scene shows, in half frames */
 int render3d_mid_scene(void);
 /* One texel per DS pixel, not turned, no perspective: the game's text, icons and windows drawn with
  * the 3D, which are enlarged like the 2D. */

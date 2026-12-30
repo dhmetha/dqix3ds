@@ -31,7 +31,7 @@ QUEUE_DIR = PILOT_DIR / "file"
 STATE_PATH = PILOT_DIR / "etat.txt"
 DEFAULT_CIA = REPO_ROOT / "build" / "3ds-debug" / "dqix3ds.cia"
 
-KEYS = ("A", "B", "X", "Y", "L", "R", "START", "SELECT", "UP", "DOWN", "LEFT", "RIGHT")
+KEYS = ("A", "B", "X", "Y", "L", "R", "START", "SELECT", "UP", "DOWN", "LEFT", "RIGHT", "ZL", "ZR")
 _TOKEN = r"(?:%s|T\d{1,3},\d{1,3}|S\d{1,3})" % "|".join(KEYS)   # S<0-255>: circle pad direction (stick.c)
 STEP_RE = re.compile(r"(_|%s(?:\+%s)*):(\d{1,4})" % (_TOKEN, _TOKEN))
 NONCE_RE = re.compile(rb"DQIX3DS-DIRECT 2 ([0-9a-f]{32})\n")

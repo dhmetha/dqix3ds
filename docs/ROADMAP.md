@@ -5,7 +5,8 @@ having invested in the following ones.
 
 The target is the console: 3DS, 3DS XL, 2DS, New 3DS, New 3DS XL, New 2DS XL. Since
 phase 2, each step also produces the 3DS application, to measure the speed on each model as we
-go (an emulator does not measure it).
+go (an emulator does not measure it). So far only the New 3DS has been tested. The 3DS, 3DS XL
+and 2DS remain a target, without any guarantee of speed.
 
 ## Phase 1: extraction and analysis
 
@@ -30,8 +31,6 @@ go (an emulator does not measure it).
 
 **Result:** `python dqix3ds.py analyze` produces `build/analysis/report.txt`.
 
-Left for later: the ARM7 (sound, touch screen), to be analyzed when it is recompiled in phase 3.
-
 ## Phase 2: recompiler and minimal runtime (PC)
 
 - [x] C generation for every function (`recomp`): 14,809 functions, 727,594 instructions,
@@ -53,18 +52,11 @@ real console places in memory, including its MAC address (`OS_GetMacAddress`, 6 
 follows character creation. Startup (`runtime/src/boot.c`) provides it the way the firmware
 does, with an address that has a Nintendo prefix.
 
-Next:
-- the Mobiclip video decoder (overlay 16, hand-written assembly) jumps from one block to
-  another through computed jumps that do not return: only its entry point `02195F78` is
-  recompiled (`extra_functions` in `config/game.toml`), the rest goes through the interpreter.
-  To recompile it, it will have to be treated as a single function whose computed jumps become
-  a `switch` over their known targets. Seen on 2026-12-20: it also calls its routines by
-  setting lr itself (`add lr, pc, #4` then `add pc, r8, r3` through a table of offsets, or
-  `b` into the middle of another routine), so everything after the first such call is
-  interpreted; the opening video then runs at 22 to 30 frames per second on New 3DS. In the
-  single function, a call within the decoder becomes "set lr, goto the target" and every
-  return (`bx lr`, `pop {..., pc}`, `ldr pc, [sp], #4`) a `goto` through the `switch`; only
-  a return to the decoder's caller leaves the C function.
+Resolved on 2026-12-20: the Mobiclip video decoder (overlay 16, hand-written assembly) is
+recompiled as well. It goes from one block to another through computed jumps, and calls its
+routines by setting lr itself. The analysis now follows both (`tools/dqix3ds/analysis.py`), and
+such a jump no longer nests C calls (`tail_run`, `runtime/src/dispatch.c`). On New 3DS the
+opening video plays at 59.8 frames per second, without the interpreter (22 to 30 before).
 
 Resolved in phase 4: the game did not react to buttons because the simulated ARM7 wrote X, Y
 and the debug button in the layout of the hardware register; the game saw them as permanently
@@ -74,13 +66,15 @@ pressed and closed the title screen.
 
 - [x] SDK threads as coroutines, interrupts, VBlank, timers, memory transfers
 - [x] Cartridge: ROM reads, `.sav`-compatible save
-- [ ] Recompiled ARM7, communication between the two processors. For now, a simulated ARM7
+- [x] Communication between the two processors: a simulated ARM7
       (`runtime/src/arm7.c`) answers the startup synchronization, save requests, the touch
       screen, the clock (console date and time) and the sound command lists (without playing
       any sound). Since 2026-12-20 each music and jingle still lasts as long as on a DS (the
       sequences are timed, players active, tick counters and variables kept): the game waits on
       them, and the church save never completed while every tune ended at once. Sessions
-      recorded before replay with the old timing (`son=` line of `session.txt`)
+      recorded before replay with the old timing (`son=` line of `session.txt`). The ARM7 itself
+      will not be recompiled: in the 75 sessions recorded on the console up to 2026-12-29
+      (about 17 hours of play), the game asked it for nothing beyond this list. The sound is in phase 5
 
 **Expected result:** the game runs on PC, goes through its frames one after another and reads
 its files.
@@ -89,7 +83,7 @@ its files.
 
 - [x] 2D engines rendered in software, line by line (`runtime/src/gpu2d.c`): text, affine,
       bitmap and extended backgrounds, extended palettes, sprites (affine, bitmap, window),
-      windows, transparency, brightness. Mosaic and display capture are missing
+      windows, transparency, brightness. Without mosaic and display capture (see "Not planned")
 - [x] SDL3 window on PC, PNG screenshots and engine state for testing
 - [x] Controls and touch screen (keyboard, mouse)
 - [x] Geometry FIFO interrupt (the game was waiting for its 3D submissions to finish)
@@ -103,8 +97,8 @@ its files.
       with a replayed console session: village, cutscenes, battle. On PC, 1.3 ms per 3D frame
       for 1,800 polygons (about 150,000 pixels filled); one division every 16 pixels, the rest
       in fixed point, for the ARM11
-- [ ] 3D: anti-aliasing, wireframe polygons, 3D background taken from an image, lines (counted
-      in the report when the game uses them)
+- [ ] 3D: anti-aliasing. The game asks for it in 74 of the 75 console sessions. On New 3DS the
+      graphics chip seems to have time left for it (about 4 ms per 3D picture): to be tried
 
 **Result:** logos, opening credits, title screen, menus and character creation are displayed
 and respond to buttons (around frame 2000). Since 2026-12-20, 3D as well. Since 2026-12-19,
@@ -114,8 +108,7 @@ the ARM7 clock, then could not find the console data described in phase 2.
 
 **Expected result:** the game playable on PC, 3D included.
 
-The opening video (Mobiclip, overlay 16) already plays, in directly displayed VRAM; on PC, 80%
-of its time is spent in the interpreter (see the lead in phase 2).
+The opening video (Mobiclip, overlay 16) plays too, in directly displayed VRAM.
 
 ## Phase 5: the 3DS
 
@@ -125,7 +118,10 @@ of its time is spent in the interpreter (see the lead in phase 2).
 - [x] First launch on the console (New 3DS, installed as a `.cia`): same sequence as on PC
       up to overlay 4, 59.8 fps, 9.5% of a frame used in the overlay 17 loop (without
       rendering or sound, so not yet representative)
-- [ ] Same measurement on Old 3DS
+- [ ] Same measurement on Old 3DS: not tested yet, speed not guaranteed. For an idea of it, the
+      game's work was measured on a New 3DS slowed down to 268 MHz (2026-12-29, in the church):
+      14.5 ms per frame instead of 5.25. An Old 3DS also draws the 2D and prepares the 3D on
+      that same core
 - [x] Both DS screens on the console (software 2D rendering copied into the framebuffers),
       speed above, log by touching the bottom screen outside the image
 - [x] 3D on the console: the polygon list of each frame is drawn on the third core of the
@@ -144,11 +140,14 @@ of its time is spent in the interpreter (see the lead in phase 2).
       the line's registers; a thread draws the lines and converts the images for the screens;
       at VBlank, the game waits for the last line. On PC and Old 3DS, drawing remains
       immediate (pixel-identical images)
-- [ ] Sound via the DSP, on a separate core
+- [ ] Sound via the DSP, on a separate core: the main thing missing. `arm7.c` already times the
+      sequences. Left: their notes and instruments, the 16 channels, and the sound the game
+      plays without a sequence (seen in one video)
 - [x] Controls (buttons, circle pad) and touch screen
-- [ ] Sleep mode and HOME button: handled, still to be checked in every situation
+- [ ] Sleep mode and HOME button: handled, still to be checked in every situation, once there is
+      sound (it will have to stop and resume there)
 
-**Expected result:** the title screen on the console (New 3DS first, Old 3DS measured).
+**Expected result:** the title screen on the console (New 3DS first, Old 3DS still to be tested).
 
 ## Phase 6: playable
 
@@ -285,6 +284,11 @@ of its time is spent in the interpreter (see the lead in phase 2).
 - [ ] Import and export of your current save: the raw `.sav` format is already the runtime's
       (`/3ds/dqix3ds/dqix.sav`); still to be verified with a real save
 - [ ] Settings for Old 3DS based on the measurements, if it is playable
+- [ ] The game played from start to finish on the console: 15 of its 35 overlays have not been
+      loaded there yet (2026-12-30)
+- [ ] American and Japanese versions on the console: built, checked on PC only
+- [ ] Local multiplayer is out of scope: `arm7.c` does not answer the wireless requests. To be
+      checked: entering it must not freeze the game
 
 **Expected result:** DQIX installed like a 3DS game, played from start to finish.
 
@@ -306,12 +310,32 @@ of its time is spent in the interpreter (see the lead in phase 2).
 - [x] 60 pictures a second on New 3DS (2026-12-28): between two 3D frames of the game, a picture
       halfway, worked out from the movement of each group of vertices; the game itself still runs
       its 3D at 30, so its speed and the replays do not change
-- [ ] Smoother x2, x3 and x4 (2026-12-30): only the 3D lists a picture shows are drawn, no halfway
-      picture. Written without a console, checked on a model of the threads only: to be measured
-- [ ] 60 fps computed by the game itself, as an option (its logic has to be modified)
-- [ ] Fallback used after a start that stops too early: still to be tried on the console
-- [ ] Display options (sharp 1:1 pixels, enlarged)
-- [ ] Stereoscopic 3D (to be assessed)
+- [x] Smoother x2, x3 and x4 (2026-12-30): only the 3D lists a picture shows are drawn, no halfway
+      picture. Measured on New 3DS the same day, over a few seconds of walking at each step, with
+      about 1,800 polygons: 55 to 57 pictures a second, the slowest 1 % at 30. There the game runs
+      1.8 to 1.9 times as fast as on a DS at all three steps: its work takes about 8.9 ms per frame
+      on its core, which is the limit
+- [x] Even x1.5 (2026-12-30): each list gave two pictures, a third more than the refreshes, and the
+      ones left out made the world move by 1, 1, 1 then 3 frames. Each picture is now worked out for
+      the moment of its refresh, a frame and a half after the one before. Measured on the console:
+      the same step at every refresh in the church, at 88 to 99 % of them in a town
+      (x2: 94 to 99 %)
+- [ ] Fallback used after a start that stops too early: still to be tried on the console, by
+      putting an empty `ecrans.essai` file in the application's folder before a start
+
+## Not planned
+
+These points were on the list and left it on 2026-12-30:
+- 60 fps computed by the game itself: the screens already get 60 pictures a second. In the field
+  on New 3DS, a frame with a new 3D list often takes 15.5 ms or more of the 16.7 available: one
+  at every refresh would leave no margin. The game's logic would also have to be modified.
+- Sharp 1:1 pixels as an option on New 3DS: the pictures now fill the height of the screens.
+- Stereoscopic 3D: only the top screen can show it, and 23% of the 3D frames recorded on the
+  console are on that screen (battles, some scenes). Each would have to be drawn twice.
+- Mosaic, display capture, 3D background taken from an image: the game asked for none of them in
+  the 75 console sessions.
+- Wireframe polygons: 299 in a single session. Lines: not drawn, and the report does not count
+  them.
 
 ## Diagnostics
 

@@ -66,9 +66,10 @@ running. **No sound yet.** On New 3DS, the pictures fill the height of the scree
 whole bottom screen, the middle of the top one), with the 3D drawn at that size; when the 3D is on
 the top screen (battles), it fills its whole width (400×240). They are shown 60 times a second:
 measured on a New 3DS on 2026-12-28, 59.9 pictures a second walking in a town and in the field, 58 to
-59 in battle, with short pauses when a battle starts or the area changes. Old 3DS and 2DS have
-not been measured yet. In the debug build, the frames per second are shown over the top of the
-picture, and L+R+Y shows the log. See [docs/ROADMAP.md](docs/ROADMAP.md) for the milestones and
+59 in battle, with short pauses when a battle starts or the area changes. The game has not been
+tested on Old 3DS and 2DS yet, and its speed there is not guaranteed. In the debug build, the
+frames per second are shown over the top of the picture, and L+R+Y shows the log. See
+[docs/ROADMAP.md](docs/ROADMAP.md) for the milestones and
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the design.
 
 ## Building the application
@@ -221,7 +222,8 @@ network: accept for private networks.
 **Controlling the console from the PC** (to test a version without being in front of it): as
 long as the console is connected live, `python dqix3ds.py console touches "A:5 _:30 DOWN:4"`
 presses keys (key:frames; `_` none; `T128,96` touches the bottom screen; `S64` pushes the circle
-pad in direction 64 of 256: 0 toward the camera, 64 right, 128 away, 192 left), `console capture`
+pad in direction 64 of 256: 0 toward the camera, 64 right, 128 away, 192 left; `ZR` and `ZL`
+change the speed), `console capture`
 takes a capture, `console relancer` restarts the game, `console installer` installs the latest
 built version on it (the debug one: a normal version would end the link) then restarts it,
 `console etat` shows where things stand; `--attendre 30` follows the console's log. Each command is signed with a key

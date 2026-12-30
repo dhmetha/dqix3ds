@@ -130,8 +130,9 @@ void platform_note_exceptions(void);   /* debug build, 3DS: for the calling thre
 extern volatile int g_burst;           /* debug build: so many of the next shown pictures go to the PC ("rafale n") */
 extern int g_tune[8];                   /* debug build: settings changed live by the PC ("reglage n v") */
 extern bool g_gpu2d_skip;                /* frame not drawn (frame skipping, set by the platform) */
-extern bool g_fast_forward;              /* x2 or faster (set by the platform): the 3D lists come faster than the
-                                          * screens refresh, only those a picture shows are drawn (render3d.c) */
+extern u32 g_speed_halves;               /* DS frames per refresh of the screens, in halves (set by the platform; 2: x1) */
+/* x2 or faster: the 3D lists come faster than the screens refresh, only those a picture shows are drawn (render3d.c) */
+static inline bool fast_forward(void) { return g_speed_halves >= 4; }
 void gpu2d_affine_written(u32 off);      /* the game wrote a BG reference point */
 int gpu2d_top_engine(void);              /* engine shown on the top screen (POWCNT1 bit 15) */
 void gpu2d_describe(void);               /* state of both engines, in the log */

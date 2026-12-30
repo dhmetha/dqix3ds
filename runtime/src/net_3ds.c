@@ -552,6 +552,7 @@ static bool pilot_check(unsigned long counter, const char *cmd, size_t size, con
 static const struct { const char *name; u16 bit; } key_names[] = {
     {"A", KEY_A}, {"B", KEY_B}, {"SELECT", KEY_SELECT}, {"START", KEY_START}, {"RIGHT", KEY_DRIGHT},
     {"LEFT", KEY_DLEFT}, {"UP", KEY_DUP}, {"DOWN", KEY_DDOWN}, {"R", KEY_R}, {"L", KEY_L}, {"X", KEY_X}, {"Y", KEY_Y},
+    {"ZL", KEY_ZL}, {"ZR", KEY_ZR},
 };
 
 /* "A+B:5" or "S64+T128,96:3" -> one step; false if it does not read. */

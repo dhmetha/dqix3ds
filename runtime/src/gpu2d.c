@@ -45,7 +45,7 @@ u16 g_screen[2][192 * 256];
 u8 g_pure3d[192 * 256], g_pure3d_line[192];
 u32 g_side3d[192];
 bool g_gpu2d_skip;
-bool g_fast_forward;
+u32 g_speed_halves = 2;
 
 enum { LAYER_OBJ = 4, LAYER_BACKDROP = 5 };
 enum { BG_NONE, BG_TEXT, BG_AFFINE, BG_EXTENDED, BG_LARGE, BG_3D };
@@ -1020,7 +1020,7 @@ static void draw_line(const FrameRegs *fr, int line) {
         if (async) {   /* the list handed over last, being drawn: this frame shows it */
             g_core2_2d = C2_IDLE;
             /* (fast forward: it may have been started only now, and nothing newer is worth showing) */
-            render3d_wait_drawn(fr->list_seq, g_fast_forward ? 40000000 : 10000000);
+            render3d_wait_drawn(fr->list_seq, fast_forward() ? 40000000 : 10000000);
         }
         new_3d = render3d_begin_frame(fr->list_seq);
     }
@@ -1422,7 +1422,7 @@ void gpu2d_line(int line) {
     if (async && fr->skip) return;   /* (the thread never gets it) */
 #ifdef __3DS__
     /* the thread is free, it will get this frame: its 3D list may start */
-    if (line == 0 && g_fast_forward && __atomic_load_n(&frames_done, __ATOMIC_ACQUIRE) == frames_handed) render3d_draw_queued();
+    if (line == 0 && fast_forward() && __atomic_load_n(&frames_done, __ATOMIC_ACQUIRE) == frames_handed) render3d_draw_queued();
 #endif
     LineRegs *s = &fr->lines[line];
     memcpy(s->regs[0], io_regs16(0x0000), sizeof s->regs[0]);

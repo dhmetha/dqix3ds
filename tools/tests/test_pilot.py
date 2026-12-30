@@ -17,8 +17,8 @@ from dqix3ds import pilot, reports  # noqa: E402
 
 class KeysTest(unittest.TestCase):
     def test_keys_accepted(self):
-        self.assertEqual(pilot.check_keys("A:5  _:30 DOWN+B:4 T128,96:3 START+T0,191:1 S0:9 S255+B:2"),
-                         "A:5 _:30 DOWN+B:4 T128,96:3 START+T0,191:1 S0:9 S255+B:2")
+        self.assertEqual(pilot.check_keys("A:5  _:30 DOWN+B:4 T128,96:3 START+T0,191:1 S0:9 S255+B:2 ZR:3 L+ZL:1"),
+                         "A:5 _:30 DOWN+B:4 T128,96:3 START+T0,191:1 S0:9 S255+B:2 ZR:3 L+ZL:1")
 
     def test_keys_refused(self):
         for bad in ["", "A", "A:0", "A:6001", "Z:3", "a:3", "T256,10:2", "T10,192:2", "A+:3", "A:5;rm",

@@ -709,11 +709,26 @@ static volatile u32 shown_at;       /* the refresh count when the last pictures 
 static unsigned long unseen;        /* pictures replaced before the screens showed them */
 static void draw_notes(u16 *top_fb);
 static void show_pictures(u16 *top_fb, u16 *bot_fb, bool new_3d, unsigned screens);
-static void show_composed(u16 *top_fb, u16 *bot_fb, bool new_3d, unsigned screens);
+static void show_composed(u64 at, u16 *top_fb, u16 *bot_fb, bool new_3d, unsigned screens);
 static u32 notes_key(void);
 static volatile bool screens_kept;   /* the screens show what the GPU last put together */
 static u64 screens_asked, screens_drawn;   /* for the log */
 static bool showing_second;       /* these are the second pictures of a frame */
+#ifdef DQIX_DEBUG
+/* How far the world moves at each refresh: the steps between the moments of the 3D pictures shown, in
+ * half frames (the last one: 9 or more, or back). Even: the same step each time (2 at x1, 3 at x1.5). */
+#define STEP_BUCKETS 10
+static u32 world_steps[STEP_BUCKETS];
+
+static void world_step(u64 at, u32 refreshes) {
+    static u64 last_at;
+    const u64 step = at - last_at;
+    last_at = at;
+    if (!refreshes || refreshes > 30) return;
+    world_steps[0] += refreshes - 1;
+    world_steps[step < STEP_BUCKETS ? step : STEP_BUCKETS - 1]++;
+}
+#endif
 
 /* From the 2D thread (gpu2d.c), before the first line of a frame for the screens: the frame
  * before was shown (or replaced: it was late). */
@@ -795,8 +810,9 @@ static void compose_screens(int top_engine) {
     g_overlay.again = !g_overlay.over_new;
     g_overlay.over_new = false;
     const unsigned screens = screens_changed(scene, top_engine, gpu2d_drawing_new_3d());
+    const u64 at = scene >= 0 ? render3d_scene_moment(scene) : 0;   /* (before the scene is drawn over) */
     if (screens) pica3d_compose(scene, see_under, wide, top_engine, screens, top_fb, bot_fb);
-    show_composed(top_fb, bot_fb, gpu2d_drawing_new_3d(), screens);
+    show_composed(at, top_fb, bot_fb, gpu2d_drawing_new_3d(), screens);
 }
 
 /* Pictures put together by the GPU go to the screens from here, not from the game's thread: that one
@@ -804,12 +820,12 @@ static void compose_screens(int top_engine) {
  * the pictures handed over last were seen (they would replace them): right after that refresh.
  * Without a halfway picture (a menu, a cut), a game that draws its 3D every other frame gets one
  * picture every two refreshes: ready now before a refresh, now after it, they would last one to three.
- * (Not at x2 or faster, where it draws one for each refresh or more.) */
-static void show_composed(u16 *top_fb, u16 *bot_fb, bool new_3d, unsigned screens) {
+ * (Not faster than x1, where it draws more than that.) `at`: the moment of the 3D picture (0: none). */
+static void show_composed(u64 at, u16 *top_fb, u16 *bot_fb, bool new_3d, unsigned screens) {
     static bool single;             /* the pictures before were alone too */
     static u64 list_frame;
     const u64 frame = render3d_last_list_frame();
-    const bool alone = new_3d && second_scene < 0 && !showing_second, slow = !g_fast_forward && frame - list_frame == 2;
+    const bool alone = new_3d && second_scene < 0 && !showing_second, slow = g_speed_halves == 2 && frame - list_frame == 2;
     const u32 apart = alone && single && slow ? 2 : 1;
     single = alone;
     list_frame = frame;
@@ -824,6 +840,9 @@ static void show_composed(u16 *top_fb, u16 *bot_fb, bool new_3d, unsigned screen
         else svcSleepThread(300000);
         first = false;
     }
+#ifdef DQIX_DEBUG
+    if (at) world_step(at, pica3d_refreshes() - shown_at);
+#endif
     shown_at = pica3d_refreshes();
     seen_at = svcGetSystemTick();
     show_pictures(top_fb, bot_fb, new_3d, screens);
@@ -849,9 +868,10 @@ void platform_pictures_second(int top_engine) {
     g_overlay.other_changed = false;
     u16 *top_fb = screen_back(0), *bot_fb = screen_back(1);
     const unsigned screens = screens_changed(scene, top_engine, true);
+    const u64 at = render3d_scene_moment(scene);
     if (screens) pica3d_compose(scene, second_under, second_wide, top_engine, screens, top_fb, bot_fb);
     showing_second = true;
-    show_composed(top_fb, bot_fb, true, screens);
+    show_composed(at, top_fb, bot_fb, true, screens);
     showing_second = false;
 }
 
@@ -1388,6 +1408,10 @@ void platform_vblank(void) {
         pilot_save = true;
         arm7_redirect_save(pilot_save_path);
     }
+    static u32 pilot_z;   /* ZL and ZR from the PC: for the speed (below), not for the game */
+    down |= buttons & (KEY_ZL | KEY_ZR) & ~pilot_z;
+    pilot_z = buttons & (KEY_ZL | KEY_ZR);
+    buttons &= 0xFFF;
     input_set(buttons, touching, tx, ty, steer);
     live_frame();
     switch (pilot_take_action()) {
@@ -1421,7 +1445,7 @@ void platform_vblank(void) {
     if (want_speed >= SPEEDS) want_speed = SPEEDS - 1;
     if (want_speed != speed) {
         speed = want_speed;
-        g_fast_forward = speed_halves[speed] >= 4;
+        g_speed_halves = speed_halves[speed];
         speed_credit = speed_halves[speed] - 2;   /* this frame ends at a VBlank (below) */
         snprintf(notice_text, sizeof notice_text, "Vitesse %s  (ZR plus vite, ZL moins vite)", speed_names[speed]);
         notice_frame = g_frame + 60 * speed_halves[speed];   /* two seconds */
@@ -1467,6 +1491,12 @@ void platform_vblank(void) {
                 LOGI("fluidité", "%s", mid);
                 LOGI("fluidité", "%lu images remplacées avant d'être vues", unseen);
                 unseen = 0;
+#ifdef DQIX_DEBUG
+                int n = 0;
+                for (int i = 0; i < STEP_BUCKETS; i++) n += snprintf(mid + n, sizeof mid - (size_t)n, " %lu", (unsigned long)world_steps[i]);
+                memset(world_steps, 0, sizeof world_steps);
+                LOGI("fluidité", "pas du monde par rafraîchissement, de 0 à 9 demi-trames :%s", mid);
+#endif
                 pica3d_describe(mid, sizeof mid);
                 LOGI("fluidité", "%s", mid);
             }
@@ -1541,7 +1571,7 @@ void platform_vblank(void) {
      * console does not keep up, or when the thread could not take that one, the next frame is drawn
      * once half a refresh has gone by since the last one: the pictures do not get rarer with the
      * speed asked for. */
-    const bool due = g_fast_forward && gpu2d_async() && svcGetSystemTick() - gpu2d_handed_at() >= (u64)(FRAME_TICKS / 2);
+    const bool due = fast_forward() && gpu2d_async() && svcGetSystemTick() - gpu2d_handed_at() >= (u64)(FRAME_TICKS / 2);
     if (!due && !speed_waits(gpu2d_async() ? 2 : 1)) g_gpu2d_skip = true;
 #ifdef DQIX_DEBUG
     if (new3ds) sampler_counters(0);

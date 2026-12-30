@@ -14,8 +14,9 @@ dqix3ds splits the work into two parts:
 2. **The runtime** (C) replaces the DS hardware: memory, interrupts, timers, transfers,
    cartridge and save, 2D and 3D display on the 3DS graphics chip (PICA200), and sound.
 
-The target is the console itself: every step is validated on a real 3DS. The same runtime also
-compiles for PC, where development and debugging are faster; a 3DS emulator is not a target.
+The target is the console itself: every step is validated on a real one, so far a New 3DS. The
+same runtime also compiles for PC, where development and debugging are faster; a 3DS emulator is
+not a target.
 
 The split between platforms is clean: `boot.c` and the rest of the runtime are shared;
 `main_3ds.c` and `coro_ctr.c` (3DS), `main_pc.c` and `coro_win32.c` (PC) connect it to the
@@ -207,8 +208,12 @@ changes nothing lets time advance to the next interrupt.
     game waits for it only within the time left in the frame, otherwise the pictures go to the
     screens at the next VBlank. On the other models, the pictures are copied at their size.
 
-**Sound.** The ARM7 is recompiled like the ARM9. Its 16 sound channels are mixed by the runtime
-and then played by the 3DS DSP. All of this runs on a core separate from the game.
+**ARM7 and sound.** The ARM7 is not recompiled. The runtime answers in its place (`arm7.c`) what the
+game asks of it: the start-up exchange, the save, the touch screen, the buttons and the clock. It
+does not answer the wireless requests: local multiplayer is out of scope. For the sound, it runs each
+sequence for its length, because the game waits on it, but nothing is heard yet. What is planned: the
+notes and instruments of these sequences on the DS's 16 channels, played by the 3DS DSP, on a core
+separate from the game.
 
 **Controls.** The 3DS buttons are those of the DS. The game moves the hero either with the
 D-pad, in eight directions (turned by the camera, and pulled toward the line of the path), or
@@ -217,8 +222,11 @@ with a stylus drag on the bottom screen, at any angle. The circle pad gives the 
 own angle, as the stylus does (`stick.c`). The pad's direction, one of 256, is recorded with the
 buttons, so sessions replay exactly. ZL and ZR, which the DS does not have, set the speed
 (`main_3ds.c`): 1, 1.5, 2, 3 or 4 DS frames per VBlank of the console. Between two VBlanks the
-frames follow each other without waiting, and only the one the screens get is drawn. From x2 on
-(`g_fast_forward`), the game makes at least one 3D list per refresh: there is no halfway picture, and
+frames follow each other without waiting, and only the one the screens get is drawn. At x1.5, a
+refresh is a frame and a half after the one before: three 3D lists give four pictures, a quarter, a
+half and three quarters of the way back to the list before, then the third list's own
+(`first_picture`, render3d.c), so the world moves by the same step at each refresh. From x2 on
+(`fast_forward`), the game makes at least one 3D list per refresh: there is no halfway picture, and
 the third core draws only the lists a picture shows, when the 2D's thread is free to take it. When the
 console does not reach the speed asked for, the frames to draw are chosen by the time since the last
 one. The game itself sees the same frames at any speed, so the speed does not change a replay.
@@ -236,23 +244,21 @@ file is written once, 8 frames after the last page, and when the application is 
 | Processor | 268 MHz, 2 cores | 804 MHz, 4 cores, L2 cache |
 | Memory for the game | ~64 MiB | ~124 MiB (178 MiB in extended mode) |
 | Screens | 400×240 and 320×240 | identical |
-| Goal | as good as possible, to be assessed once performance is measured | 60 pictures a second, reached in towns and in the field (2026-12-28) |
+| Goal | as good as possible; not tested yet, speed not guaranteed | 60 pictures a second, reached in towns and in the field (2026-12-28) |
 
 The XL models have the same screens, only larger: nothing to adapt. The only difference that
 matters is the power of the New 3DS. A single application for all of them: it requests the
-804 MHz and the L2 cache when they exist, and displays its speed so that each model can be
-measured. On Old 3DS, the translated code (33 MiB) fits in the available memory; the speed will
-tell how far we can go.
+804 MHz and the L2 cache when they exist, and its debug build displays the speed so that each model
+can be measured. On Old 3DS, the application's code (13 MiB) should fit in the available memory. The
+speed is the open question: there, the game, the 2D and the 3D's preparation all run on one core.
 
 ## What will come on top
 
 Once the game is faithful to the original:
 - on the wide top screen, the objects the game leaves out beyond the DS's view (its own culling);
-- 60 fps computed by the game itself, as an option, instead of a picture halfway between two of its
-  own: the game's speed depends on the number of frames, so the game logic has to be modified, as
-  DQ9Recompiled did;
-- choice of rendering: sharp 1:1 pixels or enlarged;
-- possibly stereoscopic 3D.
+- the 3D's anti-aliasing, which the game asks for and neither renderer does yet.
+
+What was considered and left out, with the reasons, is in [ROADMAP.md](ROADMAP.md#not-planned).
 
 ## License
 
