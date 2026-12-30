@@ -137,7 +137,7 @@ def _run(cmd: list[str], env: dict[str, str]) -> None:
 
 
 def build(rom_path: Path, target: str = "3ds", jobs: int | None = None, copy_rom: bool = True,
-          banner: str = "jour", debug: bool = False) -> Path:
+          banner: str = "jeu", debug: bool = False, banner_lang: str = "") -> Path:
     """`debug`: the 3DS application with the developers' tools (reports, captures, live link
     with the PC, remote control, profiler); without it, the game alone. The PC build always has
     its tools (replay, profiler): it is for development."""
@@ -233,11 +233,13 @@ def build(rom_path: Path, target: str = "3ds", jobs: int | None = None, copy_rom
     try:
         with NdsRom(rom_path) as rom:
             cia, langs = make_cia(rom, program_path(version, "3ds", debug), smdh_path, REPO_ROOT / "config" / "dqix3ds.rsf",
-                                  out_dir, tools["makerom"], tools["bannertool"], banner, version.unique_id)
+                                  out_dir, tools["makerom"], tools["bannertool"], banner, version.unique_id,
+                                  banner_lang)
     except (RuntimeError, ValueError, KeyError) as e:
         raise BuildError(str(e)) from e
-    print(f"   bannière : écran titre de ta ROM ({banner}), "
-          + (f"en {langs} langues" if langs > 1 else "une seule langue"))
+    print(f"   bannière : décor et titre de ta ROM en 3D ({banner}), langue du titre : {langs[0]}"
+          if banner.startswith("jeu") else
+          f"   bannière : écran titre de ta ROM à plat ({banner}), langues : {', '.join(langs)}")
     print(f"   {cia.stat().st_size / 2**20:.0f} Mio")
     _done(t)
 
@@ -280,7 +282,7 @@ Ces fichiers contiennent le jeu : ils sont pour ta console, ne les partage pas."
 def cmd_build(args) -> int:
     try:
         build(Path(args.rom), target=args.target, jobs=args.jobs, copy_rom=not args.no_rom,
-              banner=args.banner, debug=args.debug)
+              banner=args.banner, debug=args.debug, banner_lang=args.banner_lang)
     except BuildError as e:
         print(f"\nErreur : {e}", file=sys.stderr)
         return 1

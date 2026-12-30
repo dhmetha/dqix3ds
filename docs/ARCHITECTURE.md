@@ -85,6 +85,16 @@ Found by `python dqix3ds.py analyze`:
 - **[dqix-decomp](https://github.com/DQIX/dqix-decomp)** (public domain): its European,
   American and Japanese configurations target exactly our ROMs. We import its function lists
   (`config/functions/`, via `import-functions`), which our analysis completes.
+- **pycgfx** (MIT, https://github.com/skyfloogle/pycgfx): layout of the 3D models the HOME Menu
+  shows. `tools/dqix3ds/cgfx.py` writes them with its own code. The scene is made on the
+  user's PC (`banner3d.py`) from the 3D models and pictures of their ROM (`nds3d.py` reads them,
+  `relief.py` prepares them).
+- **3dsDL** (https://github.com/ankushKun/3dsDL), **3ds-d2** (https://github.com/exsilium/3ds-d2),
+  **ClouDS Music FA** (https://github.com/Epic0522/ClouDS-Music-FA), **YANBF**
+  (https://github.com/lifehackerhansol/YANBF) and **Universal-Updater**
+  (https://github.com/Universal-Team/Universal-Updater): 3D models that the HOME Menu of a real console
+  shows, and notes on those that crash it. `cgfx.py` refuses what goes beyond them, and says what the
+  HOME Menu needs. Their code is not reused.
 - **DQ9Recompiled** (MIT) and **dqix-enhanced** (GPL-3.0): recompilations of DQIX for PC
   and Android. They prove that the game's code can be recompiled, and their fixes (60 fps
   mode) serve as a reference for understanding the game. Their code is not reused
@@ -210,10 +220,25 @@ changes nothing lets time advance to the next interrupt.
 
 **ARM7 and sound.** The ARM7 is not recompiled. The runtime answers in its place (`arm7.c`) what the
 game asks of it: the start-up exchange, the save, the touch screen, the buttons and the clock. It
-does not answer the wireless requests: local multiplayer is out of scope. For the sound, it runs each
-sequence for its length, because the game waits on it, but nothing is heard yet. What is planned: the
-notes and instruments of these sequences on the DS's 16 channels, played by the 3DS DSP, on a core
-separate from the game.
+does not answer the wireless requests: local multiplayer is out of scope.
+
+The sound is in three parts (`sound.h`), which share only the registers of the DS's 16 channels, one set
+for each sound frame (5.2 ms):
+- the driver (`sound.c`) runs the game's commands and sequences as the ARM7 does, on the game's thread and
+  in the game's time, because the game waits on them. It is written from the behaviour of the game's own
+  driver. Both were run side by side on a PC, on every sequence of the game and on random mixes: the
+  registers are the same, bit for bit (this test is not in the repository);
+- the mixer (`mixer.c`) turns these registers into samples: PCM, ADPCM, square waves and noise, without
+  interpolation, as on the DS;
+- each platform plays the samples. On the 3DS (`audio_3ds.c`), a thread mixes them on the third core
+  into a ring that two CSND channels play. The DSP would need a program that each user has to extract
+  from their console first; CSND needs nothing, and runs at the DS's own rate.
+
+The game gives its sound frames in bursts, once per picture. 20 ms of sound wait ahead of them. The mixer
+makes a frame a few samples longer or shorter to stay there, without changing the pitch; when the game is
+late, the last notes go on, then fade out. At x2 to x4 the frames are shorter: the music goes faster, at
+the same pitch. The opening video's music is a stream: the game refills its buffer as it is played, so it
+follows the game's time exactly.
 
 **Controls.** The 3DS buttons are those of the DS. The game moves the hero either with the
 D-pad, in eight directions (turned by the camera, and pulled toward the line of the path), or
@@ -221,11 +246,8 @@ with a stylus drag on the bottom screen, at any angle. The circle pad gives the 
 (menus), and in the field the runtime answers the game's hero-control function with the pad's
 own angle, as the stylus does (`stick.c`). The pad's direction, one of 256, is recorded with the
 buttons, so sessions replay exactly. ZL and ZR, which the DS does not have, set the speed
-(`main_3ds.c`): 1, 1.5, 2, 3 or 4 DS frames per VBlank of the console. Between two VBlanks the
-frames follow each other without waiting, and only the one the screens get is drawn. At x1.5, a
-refresh is a frame and a half after the one before: three 3D lists give four pictures, a quarter, a
-half and three quarters of the way back to the list before, then the third list's own
-(`first_picture`, render3d.c), so the world moves by the same step at each refresh. From x2 on
+(`main_3ds.c`): 1, 2, 3 or 4 DS frames per VBlank of the console. Between two VBlanks the
+frames follow each other without waiting, and only the one the screens get is drawn. From x2 on
 (`fast_forward`), the game makes at least one 3D list per refresh: there is no halfway picture, and
 the third core draws only the lists a picture shows, when the 2D's thread is free to take it. When the
 console does not reach the speed asked for, the frames to draw are chosen by the time since the last

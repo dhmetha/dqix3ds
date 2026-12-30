@@ -718,6 +718,9 @@ static bool pilot_run(int s, unsigned long counter, char *cmd) {
     } else if (strncmp(cmd, "rafale ", 7) == 0) {
         int n = atoi(cmd + 7);
         if (n > 0 && n <= 16) g_burst = n;
+    } else if (strncmp(cmd, "son ", 4) == 0) {
+        int n = atoi(cmd + 4);
+        if (n > 0 && n <= 20) g_sound_grab = n;
     } else if (strncmp(cmd, "reglage ", 8) == 0) {
         int n, v;
         if (sscanf(cmd + 8, "%d %d", &n, &v) == 2 && n >= 0 && n < 8) g_tune[n] = v;

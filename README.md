@@ -51,25 +51,25 @@ You bring what cannot be shared:
 - if you want, **your save** in raw `.sav` format (linker, nds-bootstrap, DS emulator).
 
 The tool builds everything else on your machine, from your ROM: the translated code, the icon
-and the titles (taken from the game's banner), the HOME Menu image (the top of the title
-screen, logo included, in your console's language), the 3DS application. What it produces
-contains the game: it is for your console, do not share it.
+and the titles (taken from the game's banner), the HOME Menu image (a 3D scene made of the
+game's own models and title), the 3DS application. What it produces contains the game: it is for
+your console, do not share it.
 
 ## Status
 
 Both DS 2D engines are drawn (software rendering), on PC and on the console: logos, opening
 credits, title screen, menus and character creation are displayed and respond to the buttons;
-the opening video plays. 3D has been drawn since 2026-12-20 (characters, scenery, battles: the
-DS geometry engine; on the console, polygons drawn by the 3DS graphics chip, software rendering
-as a fallback and on PC). On New 3DS, 2D is drawn on the third core while the game keeps
-running. **No sound yet.** On New 3DS, the pictures fill the height of the screens (320×240: the
-whole bottom screen, the middle of the top one), with the 3D drawn at that size; when the 3D is on
-the top screen (battles), it fills its whole width (400×240). They are shown 60 times a second:
-measured on a New 3DS on 2026-12-28, 59.9 pictures a second walking in a town and in the field, 58 to
-59 in battle, with short pauses when a battle starts or the area changes. The game has not been
-tested on Old 3DS and 2DS yet, and its speed there is not guaranteed. In the debug build, the
-frames per second are shown over the top of the picture, and L+R+Y shows the log. See
-[docs/ROADMAP.md](docs/ROADMAP.md) for the milestones and
+the opening video plays. 3D has been drawn since 2026-12-20 (characters, scenery, battles: the DS
+geometry engine; on the console, polygons drawn by the 3DS graphics chip, software rendering as a
+fallback and on PC). On New 3DS, 2D is drawn on the third core while the game keeps running. It has
+its sound since 2026-12-30: music, jingles, effects and the opening video's. On New 3DS, the
+pictures fill the height of the screens (320×240: the whole bottom screen, the middle of the top
+one), with the 3D drawn at that size; when the 3D is on the top screen (battles), it fills its whole
+width (400×240). They are shown 60 times a second: measured on a New 3DS on 2026-12-28, 59.9
+pictures a second walking in a town and in the field, 58 to 59 in battle, with short pauses when a
+battle starts or the area changes. The game has not been tested on Old 3DS and 2DS yet, and its
+speed there is not guaranteed. In the debug build, the frames per second are shown over the top of
+the picture, and L+R+Y shows the log. See [docs/ROADMAP.md](docs/ROADMAP.md) for the milestones and
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the design.
 
 ## Building the application
@@ -122,10 +122,17 @@ cias/dqix3ds.cia           the application, to install on the HOME Menu
 Japanese one.) Each version is built in its own folder (`build/` for the European one,
 `build/usa/` and `build/jpn/` for the others): building one does not undo the others.
 
-When the game is selected on the HOME Menu, the top screen shows the logo over the sky of the
-title screen (in the console's language for the European and American versions);
-`--banner soir` or `--banner nuit` uses the sunset or the night (the game chooses based on the
-console's clock) instead of the day.
+When the game is selected on the HOME Menu, the top screen shows a place and the title of the game in
+3D, made from your ROM. The window has a list to choose another image, the command an option, `--banner`:
+
+| `--banner` | HOME Menu image |
+|---|---|
+| `jeu` (default), `jeu-soir`, `jeu-nuit` | a place and the title of the game in 3D, from your ROM, by day, at sunset, at night; the title is in the language of your PC's regional settings, or in the one you choose (in the window, or with `--banner-lang`) |
+| `jour`, `soir`, `nuit` | the top of the title screen of your ROM, flat, in the console's language, by day, at sunset, at night |
+
+The HOME Menu keeps the images it has already shown: uninstall the application before you install one
+with another image (your save, `dqix.sav`, is in the game's folder on the SD card, outside the
+application).
 
 By default the application is the game alone: no file on the card but the save (and a marker
 during the first seconds, see "On the console"), no network, nothing on the screens but the
@@ -160,8 +167,8 @@ there). It is written a fraction of a second after the game has finished saving,
 application is closed. Language and player name are those of the console (the Japanese version
 is in Japanese whatever the language). The circle pad works as the D-pad in the menus; in the field it steers
 the hero at any angle, the way a stylus drag on the bottom screen does (the D-pad keeps its eight
-directions). ZR speeds the game up and ZL slows it back down, one step per press: x1, x1.5, x2,
-x3, x4 (New 3DS, or a Circle Pad Pro; the speed shows at the top right while it is not x1). The
+directions). ZR speeds the game up and ZL slows it back down, one step per press: x1, x2, x3,
+x4 (New 3DS, or a Circle Pad Pro; the speed shows at the top right while it is not x1). The
 game goes as fast as the console allows: a step the console cannot reach gives its top speed.
 L+R+START+SELECT quits.
 

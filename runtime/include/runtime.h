@@ -127,12 +127,13 @@ bool gpu2d_skip_helps(void);             /* not drawing a frame would let the ga
 u64 gpu2d_lines_ticks(void);             /* spent on the lines only, since the last call */
 u64 gpu2d_take_worker_ticks(void);       /* the thread's drawing time since the last call */
 void platform_note_exceptions(void);   /* debug build, 3DS: for the calling thread */
+extern volatile int g_sound_grab;      /* debug build: so many seconds of the sound go to the PC ("son n") */
 extern volatile int g_burst;           /* debug build: so many of the next shown pictures go to the PC ("rafale n") */
 extern int g_tune[8];                   /* debug build: settings changed live by the PC ("reglage n v") */
 extern bool g_gpu2d_skip;                /* frame not drawn (frame skipping, set by the platform) */
-extern u32 g_speed_halves;               /* DS frames per refresh of the screens, in halves (set by the platform; 2: x1) */
+extern u32 g_speed;                      /* DS frames per refresh of the screens (set by the platform; 1: x1) */
 /* x2 or faster: the 3D lists come faster than the screens refresh, only those a picture shows are drawn (render3d.c) */
-static inline bool fast_forward(void) { return g_speed_halves >= 4; }
+static inline bool fast_forward(void) { return g_speed >= 2; }
 void gpu2d_affine_written(u32 off);      /* the game wrote a BG reference point */
 int gpu2d_top_engine(void);              /* engine shown on the top screen (POWCNT1 bit 15) */
 void gpu2d_describe(void);               /* state of both engines, in the log */
@@ -187,7 +188,6 @@ enum {
     DIAG_CAPTURE,         /* display capture (DISPCAPCNT) */
     DIAG_MOSAIC,          /* mosaic on a displayed layer */
     DIAG_MAIN_MEM_DISPLAY,/* display from main memory */
-    DIAG_SND_SEQ,         /* sound sequences started (no sound yet) */
     DIAG_SND_LIST,        /* lists of sound commands */
     DIAG_COUNT
 };

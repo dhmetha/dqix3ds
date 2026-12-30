@@ -68,13 +68,11 @@ pressed and closed the title screen.
 - [x] Cartridge: ROM reads, `.sav`-compatible save
 - [x] Communication between the two processors: a simulated ARM7
       (`runtime/src/arm7.c`) answers the startup synchronization, save requests, the touch
-      screen, the clock (console date and time) and the sound command lists (without playing
-      any sound). Since 2026-12-20 each music and jingle still lasts as long as on a DS (the
-      sequences are timed, players active, tick counters and variables kept): the game waits on
-      them, and the church save never completed while every tune ended at once. Sessions
-      recorded before replay with the old timing (`son=` line of `session.txt`). The ARM7 itself
+      screen, the clock (console date and time) and the sound commands (phase 5). The game waits on its
+      tunes: the church save never completed while every tune ended at once, before 2026-12-20.
+      Sessions recorded before replay with that old timing (`son=` line of `session.txt`). The ARM7 itself
       will not be recompiled: in the 75 sessions recorded on the console up to 2026-12-29
-      (about 17 hours of play), the game asked it for nothing beyond this list. The sound is in phase 5
+      (about 17 hours of play), the game asked it for nothing beyond this list
 
 **Expected result:** the game runs on PC, goes through its frames one after another and reads
 its files.
@@ -140,12 +138,17 @@ The opening video (Mobiclip, overlay 16) plays too, in directly displayed VRAM.
       the line's registers; a thread draws the lines and converts the images for the screens;
       at VBlank, the game waits for the last line. On PC and Old 3DS, drawing remains
       immediate (pixel-identical images)
-- [ ] Sound via the DSP, on a separate core: the main thing missing. `arm7.c` already times the
-      sequences. Left: their notes and instruments, the 16 channels, and the sound the game
-      plays without a sequence (seen in one video)
+- [x] Sound (2026-12-30): music, jingles, effects, and the music the opening video plays without a
+      sequence. The driver, the mixer and the output are described in the architecture. Run on PC
+      beside the game's own driver, ours gives the same registers for the 16 channels, on the 1,964
+      sequences of the game. Measured on New 3DS, standing in the field: 0.1 ms per picture at most on
+      the game's core, 4% of the third core. Not tried on Old 3DS, where the mixing is on the game's core
 - [x] Controls (buttons, circle pad) and touch screen
-- [ ] Sleep mode and HOME button: handled, still to be checked in every situation, once there is
-      sound (it will have to stop and resume there)
+- [x] HOME button, and lid closed for a few seconds, while a music plays (2026-12-31, New 3DS): the
+      sound stops, then resumes with the game
+- [ ] Lid closed for long: still to be checked while a music plays, and several times. A console once
+      stayed stuck after a closing: the sound waited for an answer that did not come. It no longer
+      waits, and 17 minutes with the lid closed went well (2026-12-30)
 
 **Expected result:** the title screen on the console (New 3DS first, Old 3DS still to be tested).
 
@@ -278,6 +281,10 @@ The opening video (Mobiclip, overlay 16) plays too, in directly displayed VRAM.
       logo in the game's 5 languages), installed and launched on New 3DS; since 2026-12-19,
       it is the only form of the application (no more `.3dsx`), makerom and bannertool are
       required
+- [x] HOME Menu image in 3D (2026-12-30), the default: a place and the title of the game built from the
+      ROM's own models, seen on New 3DS. The first scenes froze the HOME Menu: their files
+      lacked things that the working ones have (list at the top of `cgfx.py`)
+- [ ] The same image at sunset and at night (`jeu-soir`, `jeu-nuit`): still to be seen on a console
 - [x] Window (Tkinter): ROM, build, then the files to copy to the SD card; on request only,
       installation over Wi-Fi with FBI (QR code or sending the address directly), the PC
       serving the `.cia` on the local network as long as this mode is open
@@ -315,11 +322,6 @@ The opening video (Mobiclip, overlay 16) plays too, in directly displayed VRAM.
       about 1,800 polygons: 55 to 57 pictures a second, the slowest 1 % at 30. There the game runs
       1.8 to 1.9 times as fast as on a DS at all three steps: its work takes about 8.9 ms per frame
       on its core, which is the limit
-- [x] Even x1.5 (2026-12-30): each list gave two pictures, a third more than the refreshes, and the
-      ones left out made the world move by 1, 1, 1 then 3 frames. Each picture is now worked out for
-      the moment of its refresh, a frame and a half after the one before. Measured on the console:
-      the same step at every refresh in the church, at 88 to 99 % of them in a town
-      (x2: 94 to 99 %)
 - [ ] Fallback used after a start that stops too early: still to be tried on the console, by
       putting an empty `ecrans.essai` file in the application's folder before a start
 
@@ -334,6 +336,10 @@ These points were on the list and left it on 2026-12-30:
   console are on that screen (battles, some scenes). Each would have to be drawn twice.
 - Mosaic, display capture, 3D background taken from an image: the game asked for none of them in
   the 75 console sessions.
+- x1.5, which existed until then: the game draws its 3D every other frame, so below x2 some
+  refreshes get no 3D list of their own. The pictures worked out for them made each list longer to
+  draw: with about 2,000 polygons, the world moved by the same step at about half of the refreshes
+  only (x2, same place: 85 to 99 %). Without them, one picture in four was shown twice.
 - Wireframe polygons: 299 in a single session. Lines: not drawn, and the report does not count
   them.
 

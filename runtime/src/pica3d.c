@@ -1317,10 +1317,10 @@ static void send_scene(const GxList *l, int scene, const Vtx *v) {
     }
 }
 
-/* The pictures of one list: its own into `scene`, and with `mid` the one in between into `mid_scene`
- * (mid_scene -1: that one alone, into `scene`). The polygons are gone through once, for both, and the
- * GPU is taken only to hand them over: meanwhile the 2D's thread can put together the screens of the
- * frame before (kept waiting, its second picture missed its refresh when a list took long). */
+/* The pictures of one list: its own into `scene`, and with `mid` the halfway one into `mid_scene`. The
+ * polygons are gone through once, for both, and the GPU is taken only to hand them over: meanwhile
+ * the 2D's thread can put together the screens of the frame before (kept waiting, its second picture
+ * missed its refresh when a list took long). */
 bool pica3d_draw_scenes(const GxList *l, int scene, const GxPoint *mid, int mid_scene, GpuPicture *out) {
     if (scenes_sent) {   /* (nearly always over: the screens were put together from them) */
         LightLock_Lock(&gpu_lock);
@@ -1374,13 +1374,13 @@ bool pica3d_draw_scenes(const GxList *l, int scene, const GxPoint *mid, int mid_
     const u64 t2 = svcGetSystemTick(), wait = t2 - t1;
     step = "scene : envoi";
     g_core2_3d = C2_3D_POLYGONS;
-    if (mid && mid_scene >= 0) {
+    if (mid) {
         send_scene(l, mid_scene, vbuf + MAX_VERTS);
         send_quads();
         /* (the clearing of the second one, queued at once, must come after the drawing of the first) */
         C3D_FrameSplit(GX_CMDLIST_FLUSH);
     }
-    send_scene(l, scene, mid && mid_scene < 0 ? vbuf + MAX_VERTS : vbuf);
+    send_scene(l, scene, vbuf);
     send_quads();
     direct_frame = false;
     float usage = C3D_GetCmdBufUsage();

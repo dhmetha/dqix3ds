@@ -39,15 +39,17 @@ set(RUNTIME_SOURCES
     runtime/src/io.c
     runtime/src/log.c
     runtime/src/mem.c
+    runtime/src/mixer.c
     runtime/src/png.c
     runtime/src/render3d.c
     runtime/src/selftest.c
+    runtime/src/sound.c
     runtime/src/stick.c
     runtime/src/threads.c
     runtime/src/time.c
 )
 if(NINTENDO_3DS)
-    list(APPEND RUNTIME_SOURCES runtime/src/coro_ctr.c runtime/src/main_3ds.c runtime/src/pica3d.c)
+    list(APPEND RUNTIME_SOURCES runtime/src/audio_3ds.c runtime/src/coro_ctr.c runtime/src/main_3ds.c runtime/src/pica3d.c)
     # The debug build (`python dqix3ds.py build --debug`) adds the developers' tools: the reports
     # and the log on the SD card, the captures, the live link with the PC over Wi-Fi and its
     # remote control (net_3ds.c), the sampling profiler (sampler_3ds.c), the speed and the load

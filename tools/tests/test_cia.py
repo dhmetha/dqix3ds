@@ -52,8 +52,9 @@ class CiaTest(unittest.TestCase):
         wav = silent_wav(0.1, 8000)
         self.assertEqual((wav[:4], wav[8:12]), (b"RIFF", b"WAVE"))
         self.assertEqual(struct.unpack_from("<I", wav, 4)[0], len(wav) - 8)
-        self.assertEqual(struct.unpack_from("<I", wav, 40)[0], 1600)
-        self.assertEqual(len(wav), 44 + 1600)
+        self.assertEqual(struct.unpack_from("<H", wav, 22)[0], 2)  # stereo
+        self.assertEqual(struct.unpack_from("<I", wav, 40)[0], 3200)
+        self.assertEqual(len(wav), 44 + 3200)
 
 
 if __name__ == "__main__":

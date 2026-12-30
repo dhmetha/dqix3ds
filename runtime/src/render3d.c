@@ -1325,22 +1325,17 @@ static u64 wide_lists, wide_polys;   /* for the report: lists for a wide picture
 /* ---------------------------------------------------------------------------------------------
  * The pictures in between (g_direct3d)
  *
- * The game draws its 3D 30 times a second. A moment between a frame and the one before is worked out
- * from their matrices: a group of vertices found in both (same vertices sent, nearest place) goes
- * between its two clip matrices; one found only in the last one moves as the largest group does (the
- * ground: the camera's movement). What has no perspective (the game's own text and windows) stays.
- * After a jump (another view, a door), there is none.
- *
- * At x1, a list gives two pictures: halfway, then its own. At x1.5, a refresh is a frame and a half
- * after the one before, so three lists give four pictures: a quarter, a half and three quarters of
- * the way back, then the third list's own. (Two for each list were a third too many: the ones left
- * out made the world move by 1, 1, 1 then 3 frames.) */
+ * The game draws its 3D 30 times a second. The moment halfway between a frame and the one before is
+ * worked out from their matrices: a group of vertices found in both (same vertices sent, nearest
+ * place) goes halfway between its two clip matrices; one found only in the last one moves as the
+ * largest group does (the ground: the camera's movement). What has no perspective (the game's own
+ * text and windows) stays. After a jump (another view, a door), there is none. Nor from x2 on: there
+ * the game makes a 3D frame for each refresh, or more. */
 static GxGroup before_g[GX_GROUPS];
 static u32 before_n;
 static int mid_slot;                /* the halfway scene drawn last */
 static u64 before_frame;
-static u64 next_at;                /* x1.5: the moment of the next picture, in half frames */
-static u64 scene_at[MID_SCENE + 2];   /* the moment each scene shows */
+static u64 scene_at[MID_SCENE + 2];   /* the moment each scene shows, in half frames */
 static GxPoint mid_v[GX_MAX_VERTS];   /* the list's vertices in the halfway picture */
 static u64 mids, mid_none, mid_cuts, mid_matched, mid_groups, mid_ticks;
 
@@ -1384,19 +1379,8 @@ static inline bool in_perspective(const s32 *m) { return (m[3] | m[7] | m[11]) !
 
 u64 render3d_scene_moment(int scene) { return scene_at[scene]; }
 
-/* The first picture a list gives, in half frames before the list's own moment (0: that one);
- * `two`: the list's own comes after it. */
-static u32 first_picture(const GxList *l, bool *two) {
-    const u64 own = 2 * l->frame, before = 2 * before_frame;
-    *two = true;
-    if (g_speed_halves == 2) return (u32)(own - before) / 2;
-    const u64 at = next_at > before && next_at <= own ? next_at : own;
-    *two = at + g_speed_halves <= own;
-    return (u32)(own - at);
-}
-
-/* Works out the list's vertices `back` of the way to the frame before (mid_v). */
-static bool mid_list(const GxList *l, float back) {
+/* Works out the list's vertices halfway back to the frame before (mid_v). */
+static bool mid_list(const GxList *l) {
     static float d[GX_GROUPS][16];
     static s16 way[GX_GROUPS];          /* the group whose d is used; -1: stays */
     static s16 head[512], next[GX_GROUPS];
@@ -1444,7 +1428,7 @@ static bool mid_list(const GxList *l, float back) {
             memcpy(d[i], d[last_g], sizeof d[i]);
         } else {
             for (int r = 0; r < 4; r++)
-                for (int c = 0; c < 4; c++) d[i][r * 4 + c] = still ? (float)(r == c) : (float)(back * all[r][c] + (1.0 - back) * (r == c));
+                for (int c = 0; c < 4; c++) d[i][r * 4 + c] = still ? (float)(r == c) : (float)(0.5 * (all[r][c] + (r == c)));
         }
         last_g = (int)i;
         last_b = b;
@@ -1455,7 +1439,7 @@ static bool mid_list(const GxList *l, float back) {
             const float *m = d[i], x = (float)v->x, y = (float)v->y, z = (float)v->z, w = (float)v->w;
             const float nx = x * m[0] + y * m[4] + z * m[8] + w * m[12], ny = x * m[1] + y * m[5] + z * m[9] + w * m[13];
             const float nw = x * m[3] + y * m[7] + z * m[11] + w * m[15];
-            if (nw <= 0 || fabsf(nx / nw - x / w) > 0.5f * back || fabsf(ny / nw - y / w) > 0.5f * back) continue;
+            if (nw <= 0 || fabsf(nx / nw - x / w) > 0.25f || fabsf(ny / nw - y / w) > 0.25f) continue;
         }
         way[i] = (s16)i;
         mid_matched++;
@@ -1481,7 +1465,7 @@ static bool mid_list(const GxList *l, float back) {
         }
         mid_v[i] = (GxPoint){nx, ny, nz, nw};
     }
-    if (seen && moved / (float)seen > 0.4f * back) {   /* (some 60 pixels from one frame to the next) */
+    if (seen && moved / (float)seen > 0.2f) {   /* (some 30 pixels) */
         mid_cuts++;
         return false;
     }
@@ -1504,28 +1488,24 @@ static void render(GxList *l, Picture *out) {
     if (g_direct3d) {
         u64 t = host_ticks();
         /* ("reglage 3 0": without them, 30 pictures a second, to compare) */
-        bool two = false;
-        const u32 back = g_tune[3] && !fast_forward() ? first_picture(l, &two) : 0;
-        const bool between = back && mid_list(l, (float)back / (float)(2 * (l->frame - before_frame)));
-        out->mid = between && two;
-        const u64 at = 2 * l->frame - (between && !two ? back : 0);   /* of its own scene */
-        next_at = at + g_speed_halves;
-        scene_at[out - pics] = at;
+        out->mid = g_tune[3] && !fast_forward() && mid_list(l);
+        scene_at[out - pics] = 2 * l->frame;
         mid_ticks += host_ticks() - t;
-        if (between) mids++;
-        else mid_none++;
         if (out->mid) {
             LOCK();
             mid_slot ^= 1;
             mid_of[mid_slot] = (int)(out - pics);
             if (mid_of[mid_slot ^ 1] == mid_of[mid_slot]) mid_of[mid_slot ^ 1] = -1;
             UNLOCK();
-            scene_at[MID_SCENE + mid_slot] = at - back;
+            scene_at[MID_SCENE + mid_slot] = l->frame + before_frame;
+            mids++;
+        } else {
+            mid_none++;
         }
         memcpy(before_g, l->g, l->ng * sizeof *l->g);
         before_n = l->ng;
         before_frame = l->frame;
-        gpu = pica3d_draw_scenes(l, (int)(out - pics), between ? mid_v : NULL, out->mid ? MID_SCENE + mid_slot : -1, &g);
+        gpu = pica3d_draw_scenes(l, (int)(out - pics), out->mid ? mid_v : NULL, MID_SCENE + mid_slot, &g);
         out->see_under = ((l->clear_color >> 16) & 31) < 31;
         out->wide = l->wide;
     } else {

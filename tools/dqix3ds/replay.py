@@ -131,7 +131,7 @@ def replay(session: Path, rom: Path | None, until: int | None, extra_frames: lis
     env["DQIX_MAX_FRAMES"] = str(until)
     if info.get("horloge"):
         env["DQIX_RTC"] = info["horloge"]
-    if info.get("son") != "durees":   # recorded before the sequences played out their length
+    if "son" not in info:   # recorded before the sequences played out their length
         env["DQIX_SND_INSTANT"] = "1"
     if info.get("empreintes") != "morceaux":   # recorded before the RAM was hashed in 16 pieces
         env["DQIX_HASH_WHOLE"] = "1"
@@ -162,6 +162,8 @@ def replay(session: Path, rom: Path | None, until: int | None, extra_frames: lis
         good = [f for f in common if f < diverged]
         print(f"Empreintes : différentes à partir de l'image {diverged}"
               + (f" (identiques jusqu'à l'image {good[-1]})" if good else " (dès le premier point)") + ".")
+        if info.get("son") != "canaux":
+            print("  (Session d'avant le son : l'état sonore du jeu a changé depuis. Compare plutôt les images.)")
     for n, f in captures:
         shot = out / f"shot_{f:06d}.png"
         if shot.exists():

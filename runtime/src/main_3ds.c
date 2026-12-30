@@ -20,8 +20,8 @@
  *
  * The game runs at the DS's pace, one frame per VBlank of the console; when the console runs late,
  * a frame in two at most is not drawn, so the game keeps its pace. ZR and ZL (the DS has
- * neither: the game never sees them) make it run faster or slower again, by steps: x1, x1.5,
- * x2, x3, x4, as far as the console keeps up. The load shows how much of each frame the console
+ * neither: the game never sees them) make it run faster or slower again, by steps: x1, x2,
+ * x3, x4, as far as the console keeps up. The load shows how much of each frame the console
  * needs at that speed (over 100 %: too slow), the line below it where the time goes: per frame,
  * the 2D engines, the display on the screens, and how busy the DS's processor is. */
 
@@ -71,27 +71,17 @@ static u32 stat_frames, stat_shown, stat_shown_3d;
 static u64 deadline;           /* when the current frame should end, VBlank of the console */
 #define FRAME_TICKS (TICKS_PER_SECOND / 59.8261)
 
-/* Speed (ZL, ZR): DS frames per VBlank of the console, counted in halves, so that x1.5 is three
- * DS frames every two VBlanks. Between two VBlanks, the DS frames follow each other at once; only
- * those the screens get are drawn. */
-static const u32 speed_halves[] = {2, 3, 4, 6, 8};
-static const char *const speed_names[] = {"x1", "x1,5", "x2", "x3", "x4"};
-#define SPEEDS (int)(sizeof speed_halves / sizeof speed_halves[0])
-static int speed;              /* index in speed_halves */
-static u32 speed_credit;       /* half frames run since the last VBlank, below speed_halves[speed] */
+/* Speed (ZL, ZR): g_speed DS frames per VBlank of the console. Between two VBlanks, the DS frames
+ * follow each other at once; only those the screens get are drawn. Nothing between x1 and x2: the
+ * game draws its 3D every other frame, so below x2 some refreshes get no 3D list of their own (the
+ * pictures worked out for them at x1.5 were uneven where the 3D is heavy). */
+static const char *const speed_names[] = {"x1", "x2", "x3", "x4"};   /* (from g_speed 1 on) */
+#define SPEEDS (u32)(sizeof speed_names / sizeof speed_names[0])
+static u32 speed_credit;       /* DS frames run since the last VBlank, below g_speed */
 static bool frame_waits = true;   /* the current DS frame ends at a VBlank of the console */
 
 /* Whether the DS frame `ahead` frames after the current one ends at a VBlank of the console. */
-static bool speed_waits(int ahead) {
-    u32 credit = speed_credit, halves = speed_halves[speed];
-    bool waits = false;
-    for (int i = 0; i < ahead; i++) {
-        credit += 2;
-        waits = credit >= halves;
-        if (waits) credit -= halves;
-    }
-    return waits;
-}
+static bool speed_waits(u32 ahead) { return (speed_credit + ahead) % g_speed == 0; }
 
 static bool file_exists(const char *path) {
     FILE *f = fopen(path, "rb");
@@ -716,7 +706,7 @@ static u64 screens_asked, screens_drawn;   /* for the log */
 static bool showing_second;       /* these are the second pictures of a frame */
 #ifdef DQIX_DEBUG
 /* How far the world moves at each refresh: the steps between the moments of the 3D pictures shown, in
- * half frames (the last one: 9 or more, or back). Even: the same step each time (2 at x1, 3 at x1.5). */
+ * half frames (the last one: 9 or more, or back). Even: the same step each time (2 at x1, 4 at x2). */
 #define STEP_BUCKETS 10
 static u32 world_steps[STEP_BUCKETS];
 
@@ -825,7 +815,7 @@ static void show_composed(u64 at, u16 *top_fb, u16 *bot_fb, bool new_3d, unsigne
     static bool single;             /* the pictures before were alone too */
     static u64 list_frame;
     const u64 frame = render3d_last_list_frame();
-    const bool alone = new_3d && second_scene < 0 && !showing_second, slow = g_speed_halves == 2 && frame - list_frame == 2;
+    const bool alone = new_3d && second_scene < 0 && !showing_second, slow = !fast_forward() && frame - list_frame == 2;
     const u32 apart = alone && single && slow ? 2 : 1;
     single = alone;
     list_frame = frame;
@@ -1020,7 +1010,7 @@ static bool grab_screens;
 static bool pending_new_3d;   /* the pictures to show bring a new 3D picture */
 /* The text over the top screen's picture. */
 static void draw_notes(u16 *top_fb) {
-    if (speed) draw_text(top_fb, 400 - 8 * (int)strlen(speed_names[speed]), 0, speed_names[speed], YELLOW);
+    if (g_speed > 1) draw_text(top_fb, 400 - 8 * (int)strlen(speed_names[g_speed - 1]), 0, speed_names[g_speed - 1], YELLOW);
 #ifdef DQIX_DEBUG
     draw_text(top_fb, 0, 0, title_line, GREY);
     draw_text(top_fb, 0, 8, status_text, WHITE);
@@ -1042,7 +1032,7 @@ static void draw_notes(u16 *top_fb) {
 static u32 notes_key(void) {
     u32 h = 0x811C9DC5u;
     const bool notice = !error_text[0][0] && notice_text[0] && g_frame < notice_frame;
-    const char *texts[] = {speed ? speed_names[speed] : "", error_text[0], error_text[1], error_text[2], notice ? notice_text : "",
+    const char *texts[] = {g_speed > 1 ? speed_names[g_speed - 1] : "", error_text[0], error_text[1], error_text[2], notice ? notice_text : "",
 #ifdef DQIX_DEBUG
                            status_text, g_prof_summary, net_status(&(int){0}),
 #endif
@@ -1269,6 +1259,7 @@ static void end_screen(bool error) {
 }
 
 void platform_exit(int code) {
+    audio_stop();
     arm7_save_now();
     if (!code) direct_proved();
     diag_close(code ? "arrêt sur erreur" : "fin normale");
@@ -1440,16 +1431,16 @@ void platform_vblank(void) {
     input_set(buttons, touching, tx, ty, steer);
 #endif
     /* ZR faster, ZL slower (New 3DS, or the Circle Pad Pro): one step a press */
-    int want_speed = speed + ((down & KEY_ZR) ? 1 : 0) - ((down & KEY_ZL) ? 1 : 0);
-    if (want_speed < 0) want_speed = 0;
-    if (want_speed >= SPEEDS) want_speed = SPEEDS - 1;
-    if (want_speed != speed) {
-        speed = want_speed;
-        g_speed_halves = speed_halves[speed];
-        speed_credit = speed_halves[speed] - 2;   /* this frame ends at a VBlank (below) */
-        snprintf(notice_text, sizeof notice_text, "Vitesse %s  (ZR plus vite, ZL moins vite)", speed_names[speed]);
-        notice_frame = g_frame + 60 * speed_halves[speed];   /* two seconds */
-        LOGI("vitesse", "%s à partir de l'image %llu", speed_names[speed], (unsigned long long)g_frame);
+    u32 want_speed = g_speed + ((down & KEY_ZR) ? 1 : 0) - ((down & KEY_ZL) ? 1 : 0);
+    if (want_speed < 1) want_speed = 1;
+    if (want_speed > SPEEDS) want_speed = SPEEDS;
+    if (want_speed != g_speed) {
+        g_speed = want_speed;
+        speed_credit = g_speed - 1;   /* this frame ends at a VBlank (below) */
+        const char *const name = speed_names[g_speed - 1];
+        snprintf(notice_text, sizeof notice_text, "Vitesse %s  (ZR plus vite, ZL moins vite)", name);
+        notice_frame = g_frame + 120 * g_speed;   /* two seconds */
+        LOGI("vitesse", "%s à partir de l'image %llu", name, (unsigned long long)g_frame);
     }
 
     const u32 quit = KEY_L | KEY_R | KEY_START | KEY_SELECT;
@@ -1466,7 +1457,7 @@ void platform_vblank(void) {
         double elapsed = (double)(now - stat_start) / TICKS_PER_SECOND;
         double fps = elapsed > 0 ? stat_frames / elapsed : 0;
         /* (of the time a frame has at the chosen speed) */
-        double load = 100.0 * (double)stat_busy / TICKS_PER_SECOND / (stat_frames / 59.8261) * speed_halves[speed] / 2;
+        double load = 100.0 * (double)stat_busy / TICKS_PER_SECOND / (stat_frames / 59.8261) * g_speed;
         double shown = elapsed > 0 ? stat_shown / elapsed : 0;
         /* the game's speed (100 % = the DS's 59.8 frames per second), then what reaches the
          * screens: pictures per second, new 3D pictures per second (the world), and the slowest
@@ -1548,9 +1539,8 @@ void platform_vblank(void) {
     if (new3ds) sampler_counters(1);
     measure_frame(now - run_start);
 #endif
-    speed_credit += 2;
-    bool at_vblank = speed_credit >= speed_halves[speed];
-    if (at_vblank) speed_credit -= speed_halves[speed];
+    const bool at_vblank = ++speed_credit >= g_speed;
+    if (at_vblank) speed_credit = 0;
     g_gpu2d_skip = false;
     if (at_vblank) {
         deadline += (u64)FRAME_TICKS;
@@ -1578,6 +1568,16 @@ void platform_vblank(void) {
 #endif
     run_start = svcGetSystemTick();
 }
+
+#ifdef DQIX_DEBUG
+/* How long the lid was closed. Nothing is logged as it closes: the console only sleeps once this has returned. */
+static void lid_event(APT_HookType what, void *param) {
+    static u64 closed_at;
+    (void)param;
+    if (what == APTHOOK_ONSLEEP) closed_at = osGetTime();
+    else if (what == APTHOOK_ONWAKEUP) LOGI("console", "réveil, capot fermé pendant %llu s", (unsigned long long)(osGetTime() - closed_at) / 1000);
+}
+#endif
 
 int main(void) {
     mem_window_init();
@@ -1630,6 +1630,12 @@ int main(void) {
     stop_report();
     net_init();   /* listens for the PC, for the live copy of the session */
     if (new3ds) sampler_console_start();
+#endif
+
+    audio_start();
+#ifdef DQIX_DEBUG
+    static aptHookCookie lid_cookie;
+    aptHook(&lid_cookie, lid_event, NULL);
 #endif
 
     run_start = stat_start = deadline = svcGetSystemTick();

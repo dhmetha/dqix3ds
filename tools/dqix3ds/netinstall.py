@@ -55,6 +55,11 @@ def local_addresses() -> list[str]:
     return result or ["127.0.0.1"]
 
 
+class _HttpServer(ThreadingHTTPServer):
+    # On Windows, this setting would let two programs listen on the same port, each getting some of the downloads.
+    allow_reuse_address = os.name != "nt"
+
+
 class CiaServer:
     """Serves one file, under its own name (/dqix3ds.cia), while it runs; cia_path may change
     between downloads (another version of the game). `events` receives what happens, for the
@@ -114,7 +119,7 @@ class CiaServer:
         self.httpd = None
         for p in (port, 0):            # the usual port, or any free one
             try:
-                self.httpd = ThreadingHTTPServer(("0.0.0.0", p), Handler)
+                self.httpd = _HttpServer(("0.0.0.0", p), Handler)
                 break
             except OSError:
                 continue

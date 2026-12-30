@@ -1,5 +1,5 @@
 /* PC entry point, for development: the same runtime as on 3DS, in an SDL window (both DS
- * screens, top over bottom), without sound yet.
+ * screens, top over bottom), with its sound.
  *
  *   dqix3ds <rom.nds> [-v|-vv] [--headless] [--scale N] [--save file.sav] [--lang N]
  *           [--name NAME | --name-utf16 HEX]
@@ -15,7 +15,8 @@
  * DQIX_MAX_FRAMES=n stops after n frames; DQIX_SHOTS=f1,f2,... saves the screens at those
  * frames (shot_<frame>.png); DQIX_KEYS scripts the buttons (see scripted_input), or
  * DQIX_KEYS=@file reads them from a file (touches.txt of a session); DQIX_RTC="2026-12-20
- * 14:03:22" sets the clock at the start; DQIX_DIAG=0 makes no session folder;
+ * 14:03:22" sets the clock at the start; DQIX_WAV=<file> records the sound (exactly the game's, without
+ * waiting for a sound card); DQIX_DIAG=0 makes no session folder;
  * DQIX_SELFTEST=interp checks the interpreter, then stops; DQIX_PROFILE=<file> samples where
  * the time goes (sampler_win.c, tools/profile.py). `python dqix3ds.py replay <session>` uses
  * these to replay a session recorded on the console. */
@@ -30,7 +31,6 @@
 #include "gx.h"
 #include "platform.h"
 #include "sampler.h"
-
 
 static bool headless;
 
@@ -49,7 +49,49 @@ void live_append(const char *name, const void *data, size_t size) { (void)name, 
 void live_file(const char *name) { (void)name; }
 void live_whole(const char *name, const void *data, size_t size) { (void)name, (void)data, (void)size; }
 
+/* The sound: to the PC's sound card, or to a file. */
+#define SOUND_LEAD 1300   /* samples waiting to be played: 40 ms */
+static SDL_AudioStream *speaker;
+static FILE *wav;
+
+static void wav_header(u32 samples) {
+    const u32 rate = 32728, bytes = samples * 4;
+    const u32 h[11] = {0x46464952, 36 + bytes, 0x45564157, 0x20746D66, 16, 2u << 16 | 1, rate, rate * 4, 16u << 16 | 4, 0x61746164, bytes};
+    fwrite(h, 1, sizeof h, wav);
+}
+
+static void sound_open(void) {
+    const char *path = getenv("DQIX_WAV");
+    if (path) {
+        if (!(wav = fopen(path, "wb"))) fatal("DQIX_WAV : impossible d'écrire %s", path);
+        wav_header(0);
+    } else if (!headless && SDL_InitSubSystem(SDL_INIT_AUDIO)) {
+        const SDL_AudioSpec spec = {SDL_AUDIO_S16LE, 2, 32728};
+        speaker = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, NULL, NULL);
+        if (speaker) SDL_ResumeAudioStreamDevice(speaker);
+        else LOGW("son", "pas de sortie sonore : %s", SDL_GetError());
+    }
+}
+
+void platform_sound(const SoundFrame *f) {
+    static s16 pcm[MIXER_MAX][2];
+    if (!speaker && !wav) return;
+    const s32 ahead = speaker ? SDL_GetAudioStreamQueued(speaker) / (s32)sizeof *pcm : SOUND_LEAD;
+    const u32 n = mixer_pace(ahead, SOUND_LEAD, g_speed);
+    mixer_frame(f, pcm, n);
+    if (wav) fwrite(pcm, sizeof *pcm, n, wav);
+    else if (ahead < 4 * SOUND_LEAD) SDL_PutAudioStreamData(speaker, pcm, (int)(n * sizeof *pcm));   /* (Tab: too many) */
+}
+
+void platform_sound_sync(u16 stopped) { mixer_stop(stopped); }   /* (mixed at once, above) */
+
 void platform_exit(int code) {
+    if (wav) {
+        const long size = ftell(wav);
+        rewind(wav);
+        wav_header((u32)(size - 44) / 4);
+        fclose(wav);
+    }
     arm7_save_now();
     diag_close(code ? "arrêt sur erreur" : "fin normale");
     fflush(stderr);
@@ -352,6 +394,7 @@ int main(int argc, char **argv) {
         DiagStart ds = {"PC", ".", save, opt.clock, opt.language, opt.user_name};
         diag_open(&ds);
     }
+    sound_open();
     runtime_run(&opt);
 }
 

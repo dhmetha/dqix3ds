@@ -51,7 +51,6 @@ static const char *const counter_names[DIAG_COUNT] = {
     [DIAG_CAPTURE] = "2D : capture d'écran demandée (DISPCAPCNT), non faite",
     [DIAG_MOSAIC] = "2D : mosaïque sur une couche affichée, non faite",
     [DIAG_MAIN_MEM_DISPLAY] = "2D : affichage depuis la mémoire principale, non fait",
-    [DIAG_SND_SEQ] = "son : séquences lancées (pas de son pour l'instant)",
     [DIAG_SND_LIST] = "son : listes de commandes du son",
 };
 
@@ -682,6 +681,8 @@ static void build_report(const char *end) {
 #ifdef __3DS__
     platform_smoothness(cmds, sizeof cmds);
     fprintf(f, "Fluidité sur la session : %s\n", cmds);
+    platform_sound_describe(cmds, sizeof cmds);
+    fprintf(f, "Son : %s\n", cmds);
     sampler_report(f);
 #endif
 
@@ -1017,7 +1018,7 @@ const char *diag_open(const DiagStart *st) {
     fprintf(f, "jeu=%s\n", g_version.code);   /* the version of the game: replay takes the same ROM */
     fprintf(f, "horloge=%04d-%02d-%02d %02d:%02d:%02d\n", y, mo, d, h, mi, s);
     fprintf(f, "langue=%d\n", st->language);
-    fprintf(f, "son=durees\n");   /* the sequences play out their length (an older session: at once) */
+    fprintf(f, "son=canaux\n");   /* the 16 channels play (older sessions: "durees", the sequences' lengths only) */
     hash_whole = getenv("DQIX_HASH_WHOLE") != NULL;   /* (replay of an older session) */
     if (!hash_whole) fprintf(f, "empreintes=morceaux\n");   /* RAM hashed in 16 pieces (ram_hash_part) */
     fprintf(f, "nom=");

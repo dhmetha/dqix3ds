@@ -192,10 +192,9 @@ typedef struct {
 extern Overlay g_overlay;
 void pica3d_state(char *out, size_t size);           /* where it is, for the note of a sudden stop */
 bool pica3d_direct_init(void);                       /* once, at the start: sets g_direct3d */
-/* A vertex of the list in a picture in between: its clip coordinates there, 20.12. */
+/* A vertex of the list in the halfway picture: its clip coordinates there, 20.12. */
 typedef struct { float x, y, z, w; } GxPoint;
-/* The list's picture into `scene` and, `mid` not NULL, the one in between into `mid_scene` (-1: into
- * `scene`, instead of the list's own). */
+/* The list's picture into `scene` and, `mid` not NULL, the halfway one into `mid_scene`. */
 bool pica3d_draw_scenes(const GxList *l, int scene, const GxPoint *mid, int mid_scene, GpuPicture *out);
 /* `scene`: -1 for none; `see_under`: it has transparent pixels; `wide`: drawn WIDE_W pixels wide. */
 /* `screens`: those to put together (bit 0 the top one, bit 1 the bottom one); the other keeps its picture. */

@@ -45,7 +45,7 @@ u16 g_screen[2][192 * 256];
 u8 g_pure3d[192 * 256], g_pure3d_line[192];
 u32 g_side3d[192];
 bool g_gpu2d_skip;
-u32 g_speed_halves = 2;
+u32 g_speed = 1;
 
 enum { LAYER_OBJ = 4, LAYER_BACKDROP = 5 };
 enum { BG_NONE, BG_TEXT, BG_AFFINE, BG_EXTENDED, BG_LARGE, BG_3D };

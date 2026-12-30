@@ -29,10 +29,20 @@ from tkinter import filedialog, messagebox, ttk
 from tkinter.scrolledtext import ScrolledText
 
 from . import netinstall, reports, versions
+from .cia import pc_language
 from .qr import qr_matrix
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SETTINGS = REPO_ROOT / "build" / "gui.json"
+BANNER_CHOICES = {  # build --banner
+    "Décor et titre de ta ROM en 3D (jour)": "jeu",
+    "Décor et titre de ta ROM en 3D (soir)": "jeu-soir",
+    "Décor et titre de ta ROM en 3D (nuit)": "jeu-nuit",
+    "Écran titre de ta ROM à plat (jour)": "jour",
+    "Écran titre de ta ROM à plat (soir)": "soir",
+    "Écran titre de ta ROM à plat (nuit)": "nuit",
+}
+BANNER_LANGUAGES = {"fr": "français", "en": "anglais", "de": "allemand", "it": "italien", "es": "espagnol"}
 KOFI_URL = "https://ko-fi.com/dhmetha"   # opened in the browser only on a click
 
 # Progress of the build: where each step starts (percent); the compilation goes by Ninja's [n/m].
@@ -128,6 +138,21 @@ class App:
         ttk.Label(row, foreground="gray", text=(
             "rapports et journal sur la carte SD, captures, liaison Wi-Fi avec le PC, images par seconde "
             "à l'écran (pour la mise au point ; décoché : le jeu seul)")).pack(side="left", padx=(6, 0))
+        # What the HOME Menu shows (build --banner)
+        row = ttk.Frame(f2)
+        row.pack(fill="x", padx=8, pady=(0, 6))
+        ttk.Label(row, text="Image du menu HOME").pack(side="left")
+        chosen = self.settings.get("banner")
+        self.banner_var = tk.StringVar(value=chosen if chosen in BANNER_CHOICES else next(iter(BANNER_CHOICES)))
+        self.banner_box = ttk.Combobox(row, textvariable=self.banner_var, values=list(BANNER_CHOICES), state="readonly",
+                                       width=44)
+        self.banner_box.pack(side="left", padx=(6, 0))
+        ttk.Label(row, text="Titre en").pack(side="left", padx=(12, 0))
+        chosen = self.settings.get("banner_lang") or pc_language()
+        self.banner_lang_var = tk.StringVar(value=BANNER_LANGUAGES.get(chosen, BANNER_LANGUAGES["en"]))
+        self.banner_lang_box = ttk.Combobox(row, textvariable=self.banner_lang_var, state="readonly", width=10,
+                                            values=list(BANNER_LANGUAGES.values()))
+        self.banner_lang_box.pack(side="left", padx=(6, 0))
         self.log = ScrolledText(f2, height=9, font="TkFixedFont", state="disabled", wrap="none")
         self.log.pack(fill="both", expand=True, padx=8, pady=(0, 8))
         self.log.tag_configure("error", foreground="#c00000")
@@ -228,9 +253,14 @@ class App:
         except (OSError, ValueError):
             return {}
 
+    def _banner_lang(self) -> str:
+        return next(k for k, name in BANNER_LANGUAGES.items() if name == self.banner_lang_var.get())
+
     def _save_settings(self) -> None:
         self.settings["rom"] = self.rom_var.get()
         self.settings["console_ip"] = self.console_var.get()
+        self.settings["banner"] = self.banner_var.get()
+        self.settings["banner_lang"] = self._banner_lang()
         try:
             SETTINGS.parent.mkdir(parents=True, exist_ok=True)
             SETTINGS.write_text(json.dumps(self.settings, indent=2), encoding="utf-8")
@@ -307,7 +337,10 @@ class App:
         cmd = [_python_for_children(), "-u", str(REPO_ROOT / "dqix3ds.py"), "build", self.rom_var.get().strip()]
         if self.debug_var.get():
             cmd.append("--debug")
+        cmd += ["--banner", BANNER_CHOICES[self.banner_var.get()], "--banner-lang", self._banner_lang()]
         self.debug_box.configure(state="disabled")
+        self.banner_box.configure(state="disabled")
+        self.banner_lang_box.configure(state="disabled")
         env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1")
         kwargs = {}
         if os.name == "nt":
@@ -360,6 +393,8 @@ class App:
         self.proc = None
         self.build_button.configure(text="Fabriquer")
         self.debug_box.configure(state="normal")
+        self.banner_box.configure(state="readonly")
+        self.banner_lang_box.configure(state="readonly")
         seconds = time.monotonic() - self.build_start
         took = f"{seconds:.0f} s" if seconds < 90 else f"{seconds / 60:.0f} min"
         if self.server:

@@ -4,6 +4,7 @@
  * instruction counts as CYCLES_PER_INSN cycles of the 33.51 MHz system clock. */
 
 #include "runtime.h"
+#include "sound.h"
 
 #define CYCLES_PER_INSN 1
 #define MAX_SLICE 4096
@@ -26,6 +27,7 @@ u64 io_timers_next_event(void);
 void frontend_vblank(void);
 void frontend_render3d(void);
 void arm7_vblank(void);
+void arm7_sound_due(void);
 
 u64 time_now(void) {
     return now_base + (u64)(s64)(budget_start - g_budget) * CYCLES_PER_INSN;
@@ -55,6 +57,7 @@ static void display_event(void) {
         frontend_render3d();
     }
     io_display_line(line);
+    if (UNLIKELY(now_base >= g_sound_alarm)) arm7_sound_due();
 }
 
 static u64 next_event(void) {

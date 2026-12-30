@@ -248,8 +248,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--debug", action="store_true",
                    help="version de mise au point : rapports et journal sur la carte SD, captures, liaison Wi-Fi avec "
                         "le PC et pilotage, profileur, images par seconde et charge à l'écran (sans : le jeu seul)")
-    p.add_argument("--banner", choices=["jour", "soir", "nuit"], default="jour",
-                   help="ciel de la bannière du menu HOME, tirée de l'écran titre (défaut : jour)")
+    p.add_argument("--banner", choices=["jeu", "jeu-soir", "jeu-nuit", "jour", "soir", "nuit"], default="jeu",
+                   help="image du menu HOME : un décor et le titre de ta ROM en 3D (jeu par défaut, jeu-soir, jeu-nuit) "
+                        "ou l'écran titre à plat (jour, soir, nuit)")
+    p.add_argument("--banner-lang", choices=["en", "fr", "de", "it", "es"], default="",
+                   help="langue du titre dans le décor en 3D (par défaut : celle de la région du PC)")
     p.set_defaults(func=_cmd_build)
 
     p = sub.add_parser("gui", help="fenêtre : choisir sa ROM, fabriquer, installer par QR code (FBI)")

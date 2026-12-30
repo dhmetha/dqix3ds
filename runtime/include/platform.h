@@ -2,6 +2,7 @@
 #pragma once
 
 #include "runtime.h"
+#include "sound.h"
 
 typedef struct {
     const char *rom_path;     /* the user's own dump of the game */
@@ -56,6 +57,11 @@ void platform_smoothness(char *out, size_t size);
  * it is late. */
 long long platform_frame_slack_ns(void);
 
+/* 3DS, the sound's output (audio_3ds.c): audio_start once the log is open, audio_stop before leaving. */
+void audio_start(void);
+void audio_stop(void);
+void platform_sound_describe(char *out, size_t size);   /* for the report */
+
 /* The interpreter self-test runs at frame 30 when this is set (selftest.c). */
 extern bool g_selftest_interp;
 
@@ -64,6 +70,11 @@ extern bool g_selftest_interp;
 /* Once per DS frame, at the start of VBlank, on the game's own stack: read the controls, keep
  * to real time, show the state. */
 void platform_vblank(void);
+/* The sound (sound.h), from the game's thread: a frame to play, as soon as it is known. platform_sound_sync
+ * returns once those handed over are mixed and the channels of `stopped` silent: the game may then reuse the
+ * memory of their samples. */
+void platform_sound(const SoundFrame *f);
+void platform_sound_sync(u16 stopped);
 /* A log message of a level the user asked to see (log.c also writes every message to the log
  * file). */
 void platform_log(int level, const char *cat, const char *msg);
