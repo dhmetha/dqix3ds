@@ -1484,7 +1484,7 @@ static void render(GxList *l, Picture *out) {
     if (g_direct3d) {
         u64 t = host_ticks();
         /* ("reglage 3 0": without them, 30 pictures a second, to compare) */
-        out->mid = g_tune[3] && mid_list(l);
+        out->mid = g_tune[3] && !g_fast_forward && mid_list(l);
         mid_ticks += host_ticks() - t;
         if (out->mid) {
             LOCK();
@@ -1883,7 +1883,19 @@ void render3d_submit(GxList *l) {
     if (queued) queued->state = L_FREE;   /* not drawn yet: the newer one replaces it */
     queued = l;
     UNLOCK();
-    LightEvent_Signal(&wake);
+    /* Faster than the screens, most lists are replaced before a picture needs them. All drawn, they
+     * kept the third core from the 2D's thread, which is below: it waits for render3d_draw_queued. */
+    if (!g_fast_forward) LightEvent_Signal(&wake);
+#endif
+}
+
+void render3d_draw_queued(void) {
+#ifdef __3DS__
+    if (!async) return;
+    LOCK();
+    const bool any = queued != NULL;
+    UNLOCK();
+    if (any) LightEvent_Signal(&wake);
 #endif
 }
 

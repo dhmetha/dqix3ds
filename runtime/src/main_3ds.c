@@ -803,12 +803,13 @@ static void compose_screens(int top_engine) {
  * reaches its own VBlank within a millisecond of the refresh, now before it, now after. Never before
  * the pictures handed over last were seen (they would replace them): right after that refresh.
  * Without a halfway picture (a menu, a cut), a game that draws its 3D every other frame gets one
- * picture every two refreshes: ready now before a refresh, now after it, they would last one to three. */
+ * picture every two refreshes: ready now before a refresh, now after it, they would last one to three.
+ * (Not at x2 or faster, where it draws one for each refresh or more.) */
 static void show_composed(u16 *top_fb, u16 *bot_fb, bool new_3d, unsigned screens) {
     static bool single;             /* the pictures before were alone too */
     static u64 list_frame;
     const u64 frame = render3d_last_list_frame();
-    const bool alone = new_3d && second_scene < 0 && !showing_second, slow = frame - list_frame == 2;
+    const bool alone = new_3d && second_scene < 0 && !showing_second, slow = !g_fast_forward && frame - list_frame == 2;
     const u32 apart = alone && single && slow ? 2 : 1;
     single = alone;
     list_frame = frame;
@@ -1420,6 +1421,7 @@ void platform_vblank(void) {
     if (want_speed >= SPEEDS) want_speed = SPEEDS - 1;
     if (want_speed != speed) {
         speed = want_speed;
+        g_fast_forward = speed_halves[speed] >= 4;
         speed_credit = speed_halves[speed] - 2;   /* this frame ends at a VBlank (below) */
         snprintf(notice_text, sizeof notice_text, "Vitesse %s  (ZR plus vite, ZL moins vite)", speed_names[speed]);
         notice_frame = g_frame + 60 * speed_halves[speed];   /* two seconds */
@@ -1535,8 +1537,12 @@ void platform_vblank(void) {
     }
     frame_waits = speed_waits(1);
     /* Faster than the DS, only the frames the screens get are drawn: the last one before a VBlank
-     * (with the 2D thread, the one before it: the thread draws it during that last frame). */
-    if (!speed_waits(gpu2d_async() ? 2 : 1)) g_gpu2d_skip = true;
+     * (with the 2D thread, the one before it: the thread draws it during that last frame). When the
+     * console does not keep up, or when the thread could not take that one, the next frame is drawn
+     * once half a refresh has gone by since the last one: the pictures do not get rarer with the
+     * speed asked for. */
+    const bool due = g_fast_forward && gpu2d_async() && svcGetSystemTick() - gpu2d_handed_at() >= (u64)(FRAME_TICKS / 2);
+    if (!due && !speed_waits(gpu2d_async() ? 2 : 1)) g_gpu2d_skip = true;
 #ifdef DQIX_DEBUG
     if (new3ds) sampler_counters(0);
 #endif

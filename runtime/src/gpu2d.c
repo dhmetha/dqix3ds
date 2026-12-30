@@ -45,6 +45,7 @@ u16 g_screen[2][192 * 256];
 u8 g_pure3d[192 * 256], g_pure3d_line[192];
 u32 g_side3d[192];
 bool g_gpu2d_skip;
+bool g_fast_forward;
 
 enum { LAYER_OBJ = 4, LAYER_BACKDROP = 5 };
 enum { BG_NONE, BG_TEXT, BG_AFFINE, BG_EXTENDED, BG_LARGE, BG_3D };
@@ -1018,7 +1019,8 @@ static void draw_line(const FrameRegs *fr, int line) {
     if (line == 0 && !fr->skip) {   /* (a frame not drawn takes no 3D picture) */
         if (async) {   /* the list handed over last, being drawn: this frame shows it */
             g_core2_2d = C2_IDLE;
-            render3d_wait_drawn(fr->list_seq, 10000000);
+            /* (fast forward: it may have been started only now, and nothing newer is worth showing) */
+            render3d_wait_drawn(fr->list_seq, g_fast_forward ? 40000000 : 10000000);
         }
         new_3d = render3d_begin_frame(fr->list_seq);
     }
@@ -1180,6 +1182,7 @@ static u64 last_wait;               /* how long the game waited for the thread a
 #endif
 static bool shown_drawn;            /* the frame the screens get at this VBlank was drawn */
 static bool shown_new_3d;           /* ... with a new 3D picture in it */
+static u64 handed_at;               /* when the thread last got a frame */
 static u64 busy_drops;              /* frames not drawn: the thread was still on the one before */
 static volatile u64 lines_ticks;    /* the same without handing the pictures over */
 static volatile u64 worker_ticks;   /* drawing time, for the profile */
@@ -1349,6 +1352,8 @@ void gpu2d_after_present(void) {
 #ifdef __3DS__
     if (!async || !hand_pending) return;
     hand_pending = false;
+    handed_at = host_ticks();
+    render3d_draw_queued();   /* (its 3D list, if it was not started at line 0) */
     __atomic_store_n(&frames_handed, frames_handed + 1, __ATOMIC_RELEASE);
     LightEvent_Signal(&taken_ev);
 #endif
@@ -1390,6 +1395,7 @@ u64 gpu2d_take_worker_ticks(void) {
 }
 
 bool gpu2d_async(void) { return async; }
+u64 gpu2d_handed_at(void) { return handed_at; }
 
 /* Not drawing the next frame helps only if the thread is what holds the game back. */
 bool gpu2d_skip_helps(void) { return !async; }   /* (the thread never holds the game back) */
@@ -1413,6 +1419,11 @@ void gpu2d_line(int line) {
             }
         }
     }
+    if (async && fr->skip) return;   /* (the thread never gets it) */
+#ifdef __3DS__
+    /* the thread is free, it will get this frame: its 3D list may start */
+    if (line == 0 && g_fast_forward && __atomic_load_n(&frames_done, __ATOMIC_ACQUIRE) == frames_handed) render3d_draw_queued();
+#endif
     LineRegs *s = &fr->lines[line];
     memcpy(s->regs[0], io_regs16(0x0000), sizeof s->regs[0]);
     memcpy(s->regs[1], io_regs16(0x1000), sizeof s->regs[1]);

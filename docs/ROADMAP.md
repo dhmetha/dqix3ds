@@ -306,6 +306,8 @@ of its time is spent in the interpreter (see the lead in phase 2).
 - [x] 60 pictures a second on New 3DS (2026-12-28): between two 3D frames of the game, a picture
       halfway, worked out from the movement of each group of vertices; the game itself still runs
       its 3D at 30, so its speed and the replays do not change
+- [ ] Smoother x2, x3 and x4 (2026-12-30): only the 3D lists a picture shows are drawn, no halfway
+      picture. Written without a console, checked on a model of the threads only: to be measured
 - [ ] 60 fps computed by the game itself, as an option (its logic has to be modified)
 - [ ] Fallback used after a start that stops too early: still to be tried on the console
 - [ ] Display options (sharp 1:1 pixels, enlarged)

@@ -85,6 +85,7 @@ void render3d_init(void);
 GxList *render3d_new_list(void);         /* an empty list to build a 3D frame into */
 void render3d_drop_list(GxList *list);   /* a list that will not be shown after all */
 void render3d_submit(GxList *list);      /* the frame to show from now on (VBlank); the renderer keeps it */
+void render3d_draw_queued(void);         /* g_fast_forward: the list handed over last is for a picture, draw it */
 bool render3d_begin_frame(u32 seq);      /* line 0: takes the picture of list `seq` for this frame (or
                                           * the newest finished; 3DS) (true: one not shown before) */
 u64 render3d_frames_drawn(void);

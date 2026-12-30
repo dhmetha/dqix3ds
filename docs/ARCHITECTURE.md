@@ -217,8 +217,11 @@ with a stylus drag on the bottom screen, at any angle. The circle pad gives the 
 own angle, as the stylus does (`stick.c`). The pad's direction, one of 256, is recorded with the
 buttons, so sessions replay exactly. ZL and ZR, which the DS does not have, set the speed
 (`main_3ds.c`): 1, 1.5, 2, 3 or 4 DS frames per VBlank of the console. Between two VBlanks the
-frames follow each other without waiting, and only the one the screens get is drawn. The game
-itself sees the same frames at any speed, so the speed does not change a replay.
+frames follow each other without waiting, and only the one the screens get is drawn. From x2 on
+(`g_fast_forward`), the game makes at least one 3D list per refresh: there is no halfway picture, and
+the third core draws only the lists a picture shows, when the 2D's thread is free to take it. When the
+console does not reach the speed asked for, the frames to draw are chosen by the time since the last
+one. The game itself sees the same frames at any speed, so the speed does not change a replay.
 
 **Cartridge and save.** Cartridge reads fetch the data from the SD card, in pieces of 16 KiB
 (`cart.c`); the last 8 MiB read stay in memory on New 3DS, and a thread reads ahead when a file

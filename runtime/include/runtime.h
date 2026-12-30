@@ -122,6 +122,7 @@ u64 gpu2d_sync_skips(void);              /* frames not drawn: no new 3D picture 
 bool gpu2d_may_skip(void);               /* the next frame may go undrawn */
 void gpu2d_copy_stats(double *ms, double *kib);   /* the copy at each VBlank: time, size */
 bool gpu2d_async(void);                  /* lines drawn by the thread */
+u64 gpu2d_handed_at(void);               /* when the thread last got a frame (host_ticks) */
 bool gpu2d_skip_helps(void);             /* not drawing a frame would let the game catch up */
 u64 gpu2d_lines_ticks(void);             /* spent on the lines only, since the last call */
 u64 gpu2d_take_worker_ticks(void);       /* the thread's drawing time since the last call */
@@ -129,6 +130,8 @@ void platform_note_exceptions(void);   /* debug build, 3DS: for the calling thre
 extern volatile int g_burst;           /* debug build: so many of the next shown pictures go to the PC ("rafale n") */
 extern int g_tune[8];                   /* debug build: settings changed live by the PC ("reglage n v") */
 extern bool g_gpu2d_skip;                /* frame not drawn (frame skipping, set by the platform) */
+extern bool g_fast_forward;              /* x2 or faster (set by the platform): the 3D lists come faster than the
+                                          * screens refresh, only those a picture shows are drawn (render3d.c) */
 void gpu2d_affine_written(u32 off);      /* the game wrote a BG reference point */
 int gpu2d_top_engine(void);              /* engine shown on the top screen (POWCNT1 bit 15) */
 void gpu2d_describe(void);               /* state of both engines, in the log */
