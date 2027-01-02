@@ -1560,7 +1560,6 @@ static void render(GxList *l, Picture *out) {
         stat.batches += g.batches;
         stat.splits += g.splits;
         stat.draw += g.draw_ticks;
-        stat.split += g.split_ticks;
     }
 #endif
     UNLOCK();

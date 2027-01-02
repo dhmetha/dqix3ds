@@ -122,7 +122,7 @@ void render3d_describe(char *out, size_t size);   /* for the report */
 /* Drawing time since the last call (host ticks), for the reports; prep/gpu/after split it when
  * the GPU draws (after: read-back pass with the outlines and the fog). */
 typedef struct {
-    u64 ticks, max, prep, gpu, after, draw, split;
+    u64 ticks, max, prep, gpu, after, draw;
     u64 batches, splits;
     u32 frames, gpu_frames;
 } R3dStats;
@@ -159,7 +159,6 @@ typedef struct {
     u64 prep_ticks;     /* host ticks: polygons and textures made ready for the GPU */
     u64 gpu_ticks;      /* waiting for the GPU (drawing, then the read-back) */
     u64 draw_ticks;     /* of prep_ticks: handing the batches to citro3d */
-    u64 split_ticks;    /* of prep_ticks: the polygons with holes */
     u32 batches;        /* draw calls */
     u32 splits;         /* polygons with holes drawn as two parts */
 } GpuPicture;

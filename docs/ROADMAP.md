@@ -322,6 +322,13 @@ The opening video (Mobiclip, overlay 16) plays too, in directly displayed VRAM.
       about 1,800 polygons: 55 to 57 pictures a second, the slowest 1 % at 30. There the game runs
       1.8 to 1.9 times as fast as on a DS at all three steps: its work takes about 8.9 ms per frame
       on its core, which is the limit
+- [x] Smooth in the heaviest places on New 3DS (2027-01-02): in a cave with 1,800 to 2,500 polygons
+      per 3D list, a list took about 34 ms from its polygons to the screens, more than the 33 ms
+      between two lists, and pictures were left out. The halfway picture is now shown without waiting
+      for the list's own, fewer polygons are drawn in two parts, and the geometry engine works less
+      per vertex. Measured in that cave at x1: about 20 ms; walking, 59.8 pictures a second instead of
+      45 to 59 (only seven seconds of walking measured after the change); at x2, 118 frames a second
+      instead of 112, of the 120 asked for
 - [ ] Fallback used after a start that stops too early: still to be tried on the console, by
       putting an empty `ecrans.essai` file in the application's folder before a start
 

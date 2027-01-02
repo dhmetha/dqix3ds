@@ -160,7 +160,8 @@ changes nothing lets time advance to the next interrupt.
   not use, are only drawn by the software renderer). Outlines (edge marking) and fog are worked
   out by the PICA200 when it puts the screens together (below); otherwise by the processor, on the image read back with its depth and stencil. As on a DS, only
   pixels on the edge of their polygon can be outlined: the stencil's top bit marks them, and a
-  polygon with transparent texels is drawn as an edge ring and an inside.
+  polygon with transparent texels is drawn as an edge ring and an inside. The PICA200's drawing
+  notes where each texture has them, in 16×16 cells: a polygon that shows none is drawn whole.
 - Screens put together by the PICA200 (`g_direct3d`, `pica3d_compose`), the usual way on New 3DS:
   - Nothing is read back. The 3D is drawn at the screens' size into a texture, its outlines worked
     out by the GPU from the polygon numbers in the stencil, its fog from a table. The compositor
@@ -175,7 +176,9 @@ changes nothing lets time advance to the next interrupt.
     list's own at the next refresh, each handed over just after a refresh so that none is replaced
     before it was seen.
     The polygons are gone through once for both pictures (`pica3d_draw_scenes`), without holding the
-    GPU, so the 2D's thread can put the screens together meanwhile.
+    GPU, so the 2D's thread can put the screens together meanwhile. The GPU gets the halfway picture
+    alone, and the list's own once the screens were put together from the first (`send_later`): in a
+    heavy place, waiting for both made the first one miss its refresh.
   - The top screen is wide as described below (`g_wide3d`), its polygons kept a little further out
     on all sides, for what enters the halfway pictures by an edge.
   - A screen whose picture did not change is not put together again (`screens_changed`): it keeps the

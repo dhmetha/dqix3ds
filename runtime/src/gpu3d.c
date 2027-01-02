@@ -38,6 +38,11 @@ static inline void gx_hit(int id) {
     else diag_hit(id);
 }
 
+static inline void gx_add(int id, u32 n) {
+    if (async) worker_hits[id] += n;
+    else diag_add(id, n);
+}
+
 /* The part of the engine running, for the console's profiler (debug build). */
 #if defined(__3DS__) && defined(DQIX_DEBUG)
 #define GEO_PART(id) do { if (!async) g_prof_fn = (void (*)(void))(uintptr_t)(id); } while (0)
@@ -54,8 +59,9 @@ static const u8 param_count[256] = {
     [0x71] = 2, [0x72] = 1,
 };
 
-/* Commands executed since the start, by number (for the report). */
+/* Commands executed since the start, by number (for the report), and those of the frame being built. */
 static u64 cmd_counts[256];
+static u32 cmd_now[256];
 
 /* ---------------------------------------------------------------------------------------------
  * Matrices: 4x4, row major, 20.12. A vertex is a row vector: v' = v x M. */
@@ -147,8 +153,26 @@ static void mtx_mult(s32 *m, const s32 *n) {
     memcpy(m, r, sizeof r);
 }
 
+static inline bool affine(const s32 *m) { return !(m[3] | m[7] | m[11]) && m[15] == 4096; }
+
+/* The same for n of 4 or 3 rows of 3 (MTX_MULT 4x3, 3x3), the rest as in the identity: what these
+ * cells multiply is known. */
+static void mtx_mult3(s32 *m, const s32 *n, int rows) {
+    Mtx r;
+    const int cols = affine(m) ? 3 : 4;
+    for (int i = 0; i < rows; i++, n += 3) {
+        const s32 a = n[0], b = n[1], c = n[2];
+        for (int j = 0; j < cols; j++) {
+            const s64 sum = (s64)a * m[j] + (s64)b * m[4 + j] + (s64)c * m[8 + j];
+            r[i * 4 + j] = (s32)(sum >> 12) + (i == 3 ? m[12 + j] : 0);
+        }
+    }
+    for (int i = 0; i < rows; i++)
+        for (int j = 0; j < cols; j++) m[i * 4 + j] = r[i * 4 + j];
+}
+
 static void update_clip(Matrices *m) {   /* clip = pos x proj */
-    if (!(m->pos[3] | m->pos[7] | m->pos[11]) && m->pos[15] == 4096) {   /* (nearly always: 3 products a cell) */
+    if (affine(m->pos)) {   /* (nearly always: 3 products a cell) */
         const s32 *q = m->proj;
         for (int i = 0; i < 4; i++) {
             const s32 a = m->pos[i * 4], b = m->pos[i * 4 + 1], c = m->pos[i * 4 + 2];
@@ -203,6 +227,16 @@ static void mtx_apply(Matrices *m, const Mtx n) {
     }
 }
 
+static void mtx_apply3(Matrices *m, const u32 *p, int rows) {
+    const s32 *n = (const s32 *)p;
+    switch (m->st.mode) {
+    case 0: mtx_mult3(m->proj, n, rows); m->clip_dirty = true; break;
+    case 1: mtx_mult3(m->pos, n, rows); m->clip_dirty = true; break;
+    case 2: mtx_mult3(m->pos, n, rows); mtx_mult3(m->vec, n, rows); m->clip_dirty = true; break;
+    default: mtx_mult3(m->tex, n, rows); break;
+    }
+}
+
 static void mtx_scale(s32 *m, const u32 *p) {
     for (int r = 0; r < 3; r++)
         for (int c = 0; c < 4; c++) m[r * 4 + c] = (s32)(((s64)(s32)p[r] * m[r * 4 + c]) >> 12);
@@ -245,8 +279,8 @@ static void matrix_cmd(Matrices *m, u32 cmd, const u32 *p) {
     case 0x16: expand(n, p, 4, 4); mtx_load(m, n); break;
     case 0x17: expand(n, p, 4, 3); mtx_load(m, n); break;
     case 0x18: expand(n, p, 4, 4); mtx_apply(m, n); break;
-    case 0x19: expand(n, p, 4, 3); mtx_apply(m, n); break;
-    case 0x1A: expand(n, p, 3, 3); mtx_apply(m, n); break;
+    case 0x19: mtx_apply3(m, p, 4); break;
+    case 0x1A: mtx_apply3(m, p, 3); break;
     case 0x1B:   /* MTX_SCALE: the vector matrix is not scaled */
         if (mode == 0) { mtx_scale(m->proj, p); m->clip_dirty = true; }
         else if (mode == 3) mtx_scale(m->tex, p);
@@ -365,7 +399,7 @@ static void normal_cmd(u32 p) {
  * in a strip): worked out once. */
 typedef struct {
     GxVertex v;
-    u8 code, wide_code;   /* outcode(), outcode_wide() */
+    u32 codes;            /* outcode(), and outcode_wide() from bit 8 */
     double x, y, w;       /* for the facing */
 } PrimVertex;
 
@@ -375,7 +409,7 @@ static PrimVertex *prim[4] = {&prim_store[0], &prim_store[1], &prim_store[2], &p
 static int prim_n;
 static bool strip_odd;
 
-static int outcode(const GxVertex *v) {
+static inline __attribute__((always_inline)) int outcode(const GxVertex *v) {
     int c = 0;
     if (v->x < -v->w) c |= 1;
     if (v->x > v->w) c |= 2;
@@ -391,9 +425,20 @@ static int outcode(const GxVertex *v) {
  * two frames (what comes in by an edge is already there), the GPU clipping to the picture. */
 static int keep_x = 5, keep_y = 4;
 
-static int outcode_wide(const GxVertex *v) {
+/* (`c`: its outcode()) */
+static inline int outcode_wide(const GxVertex *v, int c) {
+    const u32 most = (u32)(v->x ^ (v->x >> 31)) | (u32)(v->y ^ (v->y >> 31)) | (u32)(v->w ^ (v->w >> 31));
+    if (most < 1u << 28) {   /* (nearly always: the products fit in 32 bits) */
+        const s32 x4 = v->x * 4, y4 = v->y * 4, wx = v->w * keep_x, wy = v->w * keep_y;
+        c &= ~15;
+        if (x4 < -wx) c |= 1;
+        if (x4 > wx) c |= 2;
+        if (y4 < -wy) c |= 4;
+        if (y4 > wy) c |= 8;
+        return c;
+    }
     s64 x4 = (s64)v->x * 4, y4 = (s64)v->y * 4, wx = (s64)v->w * keep_x, wy = (s64)v->w * keep_y;
-    return (outcode(v) & ~15) | (x4 < -wx ? 1 : 0) | (x4 > wx ? 2 : 0) | (y4 < -wy ? 4 : 0) | (y4 > wy ? 8 : 0);
+    return (c & ~15) | (x4 < -wx ? 1 : 0) | (x4 > wx ? 2 : 0) | (y4 < -wy ? 4 : 0) | (y4 > wy ? 8 : 0);
 }
 
 /* Distance of a vertex to a plane of the view volume (>= 0 inside); planes 6 to 9: the
@@ -436,10 +481,15 @@ static GxVertex vlerp(const GxVertex *a, const GxVertex *b, s64 da, s64 db) {
     return r;
 }
 
+/* A convex polygon has up to 10 vertices once clipped. A quad whose edges cross one another (a strip turned
+ * over) can have more: room for them, and no further; the picture takes the first 10 (GX_KEPT). */
+#define CLIP_ROOM 20
+#define GX_KEPT 10
+
 /* Clips a convex polygon to one plane; returns the new vertex count. */
 static int clip_plane(GxVertex *out, const GxVertex *in, int n, int plane) {
     int m = 0;
-    for (int i = 0; i < n; i++) {
+    for (int i = 0; i < n && m + 2 <= CLIP_ROOM; i++) {
         const GxVertex *a = &in[i], *b = &in[(i + 1) % n];
         s64 da = plane_dist(a, plane), db = plane_dist(b, plane);
         if (da >= 0) out[m++] = *a;
@@ -482,7 +532,7 @@ static ClipPos *clip_positions(ClipPos *in, int *n, int codes, ClipPos *a, ClipP
         if (!(codes & (1 << plane))) continue;
         int m = 0;
         s64 d0 = pos_dist(&cur[0], plane), da = d0;
-        for (int i = 0; i < *n; i++) {
+        for (int i = 0; i < *n && m + 2 <= CLIP_ROOM; i++) {
             const bool last = i + 1 == *n;
             const ClipPos *p = &cur[i], *q = last ? &cur[0] : p + 1;
             const s64 db = last ? d0 : pos_dist(q, plane);
@@ -556,47 +606,55 @@ static GxList *new_list(void) {
     return l;
 }
 
-static void polygon(const PrimVertex *const *vs, int n) {
-    frame_polygons++;
-    gx_hit(DIAG_3D_POLY);
-    if (list_full) {
-        gx_hit(DIAG_3D_LIST_FULL);
-        return;
-    }
-    if (!(attr_cur & (31u << 16))) gx_hit(DIAG_3D_WIREFRAME);
-    if (!(attr_cur & 0xC0u)) return;   /* (neither face shows) */
-
-    /* a wide picture: the scene's polygons (perspective, the whole width) are kept as far as its
-     * own edges, the DS's clipping only counted (what the game reads) */
-    const s32 *cm = (list->wide || g_direct3d) && (viewport & 0x00FF00FFu) == 0x00FF0000u ? clip_of(&E) : NULL;
-    const bool wide = cm && (cm[3] | cm[7] | cm[11]) != 0;
-    int code_or = 0, code_and = 0x3F, wide_or = 0, wide_and = 0x3F;
-    for (int i = 0; i < n; i++) {
-        code_or |= vs[i]->code;
-        code_and &= vs[i]->code;
-        wide_or |= vs[i]->wide_code;
-        wide_and &= vs[i]->wide_code;
-    }
-    const bool far_cut = (code_or & 32) && !(attr_cur & (1u << 12));   /* crosses the far plane: not drawn */
-    const bool ds_in = !code_and && !far_cut;                        /* (code_and: wholly outside) */
-    if (!ds_in && !(wide && !wide_and && !far_cut)) return;
-
-    /* Facing, from the sign of the polygon's area as seen on screen (x, y over w). */
-    if ((attr_cur & 0xC0u) != 0xC0u) {
-        double det = 0;
-        for (int i = 1; i + 1 < n; i++) {
-            const PrimVertex *a = vs[0], *b = vs[i], *c = vs[i + 1];
-            det += a->x * (b->y * c->w - c->y * b->w) - a->y * (b->x * c->w - c->x * b->w) +
-                   a->w * (b->x * c->y - c->x * b->y);
+/* A polygon into the list: its n vertices, from `cut` or as they are in vs; ds[n_ds]: the DS's when they
+ * are others; `across`: see widen_across(). */
+static inline __attribute__((always_inline)) void keep_polygon(const PrimVertex *const *vs, const GxVertex *cut, int n, const ClipPos *ds, int n_ds, bool across) {
+    GxList *const l = list;
+    const u32 attr = attr_cur, tex = tex_param;
+    GxPolygon *p = &l->p[l->np++];
+    GxVertex *cur = &l->v[l->nv];
+    p->attr = attr;
+    p->tex = tex;
+    p->pal = pal_base;
+    p->viewport = viewport;
+    p->first = l->nv;
+    p->count = (u8)n;
+    l->nv += (u32)n;
+    const u32 alpha = (attr >> 16) & 31, fmt = (tex >> 26) & 7, mode = (attr >> 4) & 3;
+    const bool translucent = (alpha != 0 && alpha != 31) || fmt == 1 || fmt == 6 || mode == 3;
+    p->translucent = translucent;
+    for (int i = 0; i < n; i++) cur[i] = cut ? cut[i] : vs[i]->v;
+    if (across) widen_across(cur, n);
+    p->ymin = p->ymax = 0;
+    if (translucent) {   /* (the rows of the DS's polygon, for the DS's order) */
+        const bool own = ds && n_ds >= 3;
+        int ymin = 1 << 30, ymax = -(1 << 30);
+        for (int i = 0; i < (own ? n_ds : n); i++) {
+            int y = own ? screen_row(ds[i].y, ds[i].w) : screen_row(cur[i].y, cur[i].w);
+            if (y < ymin) ymin = y;
+            if (y > ymax) ymax = y;
         }
-        if (!(attr_cur & (det >= 0 ? 0x80u : 0x40u))) return;
+        p->ymin = (s16)ymin;
+        p->ymax = (s16)ymax;
     }
+}
 
-    /* The DS's polygon (its vertices are counted), and the one kept for the picture: the same, unless
-     * the picture goes on beyond the DS's edges there. Most of them cross no edge at all. */
-    const bool apart = wide && (!ds_in || (code_or & (keep_y > 4 ? 15 : 3)));
-    GxVertex in[12], a[12], b[12], *cut = NULL;   /* (cut: NULL, the vertices as they are) */
-    ClipPos pin[12], pa[12], pb[12], *ds = NULL;
+/* The DS's polygon memory: is there room for one more, of n vertices? */
+static inline bool ds_room(int n) {
+    if (list->ds_np >= GX_MAX_POLYS || list->ds_nv + (u32)n > GX_MAX_VERTS) {
+        list_full = true;
+        return false;
+    }
+    list->ds_np++;
+    list->ds_nv += (u32)n;
+    return true;
+}
+
+/* A polygon that crosses an edge of the view: the DS's one (its vertices are counted), and the one kept for
+ * the picture: the same, unless the picture goes on beyond the DS's edges there (`apart`). */
+static __attribute__((noinline)) void cut_polygon(const PrimVertex *const *vs, int n, int code_or, int wide_or, bool ds_in, bool apart, bool across) {
+    GxVertex in[CLIP_ROOM], a[CLIP_ROOM], b[CLIP_ROOM], *cut = NULL;   /* (cut: NULL, the vertices as they are) */
+    ClipPos pin[CLIP_ROOM], pa[CLIP_ROOM], pb[CLIP_ROOM], *ds = NULL;
     int n_ds = ds_in ? n : 0, n_keep = apart ? n : n_ds;
     const int keep_codes = apart ? wide_or : code_or;
     if (keep_codes) {
@@ -609,43 +667,62 @@ static void polygon(const PrimVertex *const *vs, int n) {
     } else if (ds_in) {
         n_ds = n_keep;
     }
-    if (n_ds >= 3) {
-        if (list->ds_np >= GX_MAX_POLYS || list->ds_nv + (u32)n_ds > GX_MAX_VERTS) {
-            list_full = true;
-            return;
-        }
-        list->ds_np++;
-        list->ds_nv += (u32)n_ds;
-    }
+    if (n_ds >= 3 && !ds_room(n_ds)) return;
+    if (n_keep > GX_KEPT) n_keep = GX_KEPT;
     if (n_keep < 3 || list->np >= GX_LIST_POLYS || list->nv + (u32)n_keep > GX_MAX_VERTS) return;
-    n = n_keep;
-
-    GxPolygon *p = &list->p[list->np++];
-    p->attr = attr_cur;
-    p->tex = tex_param;
-    p->pal = pal_base;
-    p->viewport = viewport;
-    p->first = list->nv;
-    p->count = (u8)n;
-    u32 alpha = (attr_cur >> 16) & 31, fmt = (tex_param >> 26) & 7, mode = (attr_cur >> 4) & 3;
-    p->translucent = (alpha != 0 && alpha != 31) || fmt == 1 || fmt == 6 || mode == 3;
-    GxVertex *cur = &list->v[list->nv];
-    for (int i = 0; i < n; i++) cur[i] = cut ? cut[i] : vs[i]->v;
-    list->nv += (u32)n;
-    if (cm && !wide && list->wide) widen_across(cur, n);   /* (orthographic: only what spans the DS's whole width goes on; its rows stay) */
-    p->ymin = p->ymax = 0;
-    if (p->translucent) {   /* (the rows of the DS's polygon, for the DS's order) */
-        const bool own = ds && n_ds >= 3;
-        int ymin = 1 << 30, ymax = -(1 << 30);
-        for (int i = 0; i < (own ? n_ds : n); i++) {
-            int y = own ? screen_row(ds[i].y, ds[i].w) : screen_row(cur[i].y, cur[i].w);
-            if (y < ymin) ymin = y;
-            if (y > ymax) ymax = y;
-        }
-        p->ymin = (s16)ymin;
-        p->ymax = (s16)ymax;
-    }
+    keep_polygon(vs, cut, n_keep, ds, n_ds, across);
 }
+
+static __attribute__((noinline)) void polygon(const PrimVertex *const *vs, int n) {
+    const u32 attr = attr_cur;
+    frame_polygons++;
+    if (list_full) {
+        gx_hit(DIAG_3D_LIST_FULL);
+        return;
+    }
+    if (!(attr & (31u << 16))) gx_hit(DIAG_3D_WIREFRAME);
+    if (!(attr & 0xC0u)) return;   /* (neither face shows) */
+
+    u32 some = 0, all = ~0u;
+    for (int i = 0; i < n; i++) {
+        some |= vs[i]->codes;
+        all &= vs[i]->codes;
+    }
+    /* a wide picture: the scene's polygons (perspective, the whole width) are kept as far as its
+     * own edges, the DS's clipping only counted (what the game reads) */
+    bool whole = false, wide = false, ds_in = true;
+    if ((some || list->wide) && (list->wide || g_direct3d) && (viewport & 0x00FF00FFu) == 0x00FF0000u) {
+        const s32 *cm = clip_of(&E);
+        whole = true;
+        wide = (cm[3] | cm[7] | cm[11]) != 0;
+    }
+    if (some) {
+        if ((some & 32) && !(attr & (1u << 12))) return;   /* crosses the far plane: not drawn */
+        ds_in = !(all & 0xFF);                             /* (or wholly outside) */
+        if (!ds_in && !(wide && !(all >> 8))) return;
+    }
+
+    /* Facing, from the sign of the polygon's area as seen on screen (x, y over w). */
+    if ((attr & 0xC0u) != 0xC0u) {
+        double det = 0;
+        for (int i = 1; i + 1 < n; i++) {
+            const PrimVertex *a = vs[0], *b = vs[i], *c = vs[i + 1];
+            det += a->x * (b->y * c->w - c->y * b->w) - a->y * (b->x * c->w - c->x * b->w) +
+                   a->w * (b->x * c->y - c->x * b->y);
+        }
+        if (!(attr & (det >= 0 ? 0x80u : 0x40u))) return;
+    }
+
+    const bool across = whole && !wide && list->wide;   /* (orthographic: only what spans the DS's whole width goes on; its rows stay) */
+    if (some) {
+        cut_polygon(vs, n, (int)(some & 0xFF), (int)(some >> 8), ds_in, wide && (!ds_in || (some & (keep_y > 4 ? 15 : 3))), across);
+        return;
+    }
+    if (!ds_room(n) || list->np >= GX_LIST_POLYS || list->nv + (u32)n > GX_MAX_VERTS) return;
+    keep_polygon(vs, NULL, n, NULL, n, across);
+}
+
+static GxGroup *group;   /* the last one of `list` */
 
 static void vertex(s32 x, s32 y, s32 z) {
     vtx_last[0] = x;
@@ -660,12 +737,15 @@ static void vertex(s32 x, s32 y, s32 z) {
     v->y = (s32)(((s64)x * clip[1] + (s64)y * clip[5] + (s64)z * clip[9]) >> 12) + clip[13];
     v->z = (s32)(((s64)x * clip[2] + (s64)y * clip[6] + (s64)z * clip[10]) >> 12) + clip[14];
     v->w = (s32)(((s64)x * clip[3] + (s64)y * clip[7] + (s64)z * clip[11]) >> 12) + clip[15];
-    if (g_direct3d) {
-        keep_x = list->wide ? 6 : 5;
-        keep_y = 5;
+    u32 codes = (u32)outcode(v);
+    if (codes && (list->wide || g_direct3d)) {   /* (inside the DS's view: inside the wider one) */
+        if (g_direct3d) {
+            keep_x = list->wide ? 6 : 5;
+            keep_y = 5;
+        }
+        codes |= (u32)outcode_wide(v, (int)codes) << 8;
     }
-    pv->code = (u8)outcode(v);
-    pv->wide_code = (u8)(pv->code && (list->wide || g_direct3d) ? outcode_wide(v) : 0);   /* (inside the DS's view: inside the wider one) */
+    pv->codes = codes;
     pv->x = v->x;
     pv->y = v->y;
     pv->w = v->w;
@@ -684,15 +764,15 @@ static void vertex(s32 x, s32 y, s32 z) {
         if (E.clip_new || !list->ng) {
             E.clip_new = false;
             if (list->ng < GX_GROUPS) {
-                GxGroup *g = &list->g[list->ng++];
+                GxGroup *g = group = &list->g[list->ng++];
                 memcpy(g->m, clip, sizeof g->m);
                 g->key = 0x811C9DC5u;
                 g->verts = 0;
             } else {
-                list->g[GX_GROUPS - 1].key = 0;   /* (mixed: not matched) */
+                group->key = 0;   /* (mixed: not matched) */
             }
         }
-        GxGroup *g = &list->g[list->ng - 1];
+        GxGroup *g = group;
         g->key = (g->key ^ ((u32)x + (u32)y * 0x9E3779B1u + (u32)z * 0x85EBCA6Bu)) * 16777619u;
         g->verts++;
         v->group = list->ng - 1;
@@ -809,7 +889,7 @@ static inline void texcoord(u32 p) {
 static u32 swaps_waiting, swap_polys[4], swap_verts[4];   /* SWAP_BUFFERS on the worker, for the report */
 
 static void execute(u32 cmd, const u32 *p) {
-    cmd_counts[cmd]++;
+    cmd_now[cmd]++;
     switch (cmd) {
     case 0x10: case 0x11: case 0x12: case 0x13: case 0x14: case 0x15: case 0x16: case 0x17:
     case 0x18: case 0x19: case 0x1A: case 0x1B: case 0x1C:
@@ -858,6 +938,11 @@ static void execute(u32 cmd, const u32 *p) {
     case 0x41: break;
     case 0x50:   /* SWAP_BUFFERS: the frame is complete; shown from the next VBlank */
         gx_hit(DIAG_3D_SWAP);
+        for (int i = 0; i < 256; i++) {
+            cmd_counts[i] += cmd_now[i];
+            cmd_now[i] = 0;
+        }
+        if (frame_polygons) gx_add(DIAG_3D_POLY, frame_polygons);
         if (!async) diag_3d_frame(frame_polygons, frame_vertices);
         else if (swaps_waiting < 4) {
             swap_polys[swaps_waiting] = frame_polygons;
@@ -949,12 +1034,12 @@ static u32 fifo_block(const u32 *w, u32 n) {
             }
             switch (cmd) {
             case 0: break;
-            case 0x20: cmd_counts[cmd]++; set_color(p[0]); break;
-            case 0x22: cmd_counts[cmd]++; texcoord(p[0]); break;
-            case 0x23: cmd_counts[cmd]++; vertex((s16)p[0], (s16)(p[0] >> 16), (s16)p[1]); break;
-            case 0x25: cmd_counts[cmd]++; vertex((s16)p[0], (s16)(p[0] >> 16), vtx_last[2]); break;
-            case 0x26: cmd_counts[cmd]++; vertex((s16)p[0], vtx_last[1], (s16)(p[0] >> 16)); break;
-            case 0x27: cmd_counts[cmd]++; vertex(vtx_last[0], (s16)p[0], (s16)(p[0] >> 16)); break;
+            case 0x20: cmd_now[cmd]++; set_color(p[0]); break;
+            case 0x22: cmd_now[cmd]++; texcoord(p[0]); break;
+            case 0x23: cmd_now[cmd]++; vertex((s16)p[0], (s16)(p[0] >> 16), (s16)p[1]); break;
+            case 0x25: cmd_now[cmd]++; vertex((s16)p[0], (s16)(p[0] >> 16), vtx_last[2]); break;
+            case 0x26: cmd_now[cmd]++; vertex((s16)p[0], vtx_last[1], (s16)(p[0] >> 16)); break;
+            case 0x27: cmd_now[cmd]++; vertex(vtx_last[0], (s16)p[0], (s16)(p[0] >> 16)); break;
             default: execute(cmd, p); break;
             }
         }

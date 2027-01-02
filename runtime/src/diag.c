@@ -537,7 +537,6 @@ static void speed_second(void) {
         s->r3d.batches += sec.r3d.batches;
         s->r3d.splits += sec.r3d.splits;
         s->r3d.draw += sec.r3d.draw;
-        s->r3d.split += sec.r3d.split;
     }
     if (!speed_file || !sec.frames) return;
     double secs = (double)sec.ticks / (double)g_host_tick_hz;
@@ -734,10 +733,10 @@ static void build_report(const char *end) {
                     ms(s->r3d_ticks, s->r3d_frames), ms(s->r3d_max, 1));
         if (s->r3d.gpu_frames) {
             u32 n = s->r3d.gpu_frames;
-            fprintf(f, "    par la puce graphique : préparation %.2f ms (dont lots envoyés %.2f ms, polygones à trous "
-                       "%.2f ms), attente de la puce %.2f ms, relecture (contours, brouillard, conversion) %.2f ms ; "
+            fprintf(f, "    par la puce graphique : préparation %.2f ms (dont lots envoyés %.2f ms), "
+                       "attente de la puce %.2f ms, relecture (contours, brouillard, conversion) %.2f ms ; "
                        "%.0f lots et %.0f polygones à trous par image\n",
-                    ms(s->r3d.prep, n), ms(s->r3d.draw, n), ms(s->r3d.split, n), ms(s->r3d.gpu, n),
+                    ms(s->r3d.prep, n), ms(s->r3d.draw, n), ms(s->r3d.gpu, n),
                     ms(s->r3d.after, n), (double)s->r3d.batches / n, (double)s->r3d.splits / n);
         }
         bool any = false;

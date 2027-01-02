@@ -85,12 +85,15 @@ static float cmdbuf_peak;
 /* ---------------------------------------------------------------------------------------------
  * Textures */
 
+#define HOLE_CELLS 16
 typedef struct {
     u32 key, pal, stamp;
     u64 hash;         /* render3d_texture_changed() */
     u32 last;         /* frame it was last used in */
     bool used;
     bool opaque;      /* every texel fully opaque: no holes (no need to draw in two parts) */
+    bool solid;       /* some texel is fully opaque */
+    u16 holes[HOLE_CELLS];   /* where the others are, in 16 x 16 cells: a row each, bit x its columns */
     bool flat;        /* for flat polygons: twice as large, smoothed, colour times alpha */
     C3D_Tex tex;
 } GTex;
@@ -165,6 +168,85 @@ static void double_texels(u32 *t, u32 w, u32 h) {
         }
 }
 
+static inline u32 log2_of(u32 v) { return 31u - (u32)__builtin_clz(v); }
+
+/* Where a decoded texture is not fully opaque. */
+static void find_holes(GTex *e, const u32 *t, u32 w, u32 h) {
+    const u32 lw = log2_of(w), lh = log2_of(h);
+    bool solid = false, any = false;
+    memset(e->holes, 0, sizeof e->holes);
+    for (u32 y = 0; y < h; y++) {
+        u32 row = 0;
+        for (u32 x = 0; x < w; x++) {
+            if (*t++ >> 24 == 31) solid = true;
+            else row |= 1u << ((x * HOLE_CELLS) >> lw);
+        }
+        e->holes[(y * HOLE_CELLS) >> lh] |= (u16)row;
+        any |= row != 0;
+    }
+    e->opaque = !any;
+    e->solid = solid || rgba8_broken;   /* (one bit of alpha: what is not clear comes out opaque) */
+}
+
+/* The cells that the texels from lo to hi (sixteenths of a texel) fall in along one axis of 1 << ln
+ * texels; `mode`: bit 0 repeated, bit 1 every other one turned round. */
+static u32 cells(s32 lo, s32 hi, u32 ln, u32 mode) {
+    const s32 n = 1 << ln, mask = n - 1;
+    s32 a = lo >> 4, b = ((hi + 15) >> 4) - 1;
+    if (b < a) b = a;
+    u32 wrapped = 0;
+    if (!(mode & 1)) {
+        a = a < 0 ? 0 : a > mask ? mask : a;
+        b = b < 0 ? 0 : b > mask ? mask : b;
+    } else {
+        const s32 turns = (b >> ln) - (a >> ln);
+        const bool odd = (a >> ln) & 1;
+        if (turns > 1) return 0xFFFF;
+        a &= mask;
+        b &= mask;
+        if (!(mode & 2)) {
+            if (turns) {   /* from a to the end, and from the start to b */
+                if (b >= a) return 0xFFFF;
+                wrapped = (2u << ((b * HOLE_CELLS) >> ln)) - 1;
+                b = mask;
+            }
+        } else if (!turns) {
+            if (odd) {
+                const s32 k = mask - a;
+                a = mask - b;
+                b = k;
+            }
+        } else if (odd) {   /* down to the start, then up again */
+            a = mask - a;
+            b = a > b ? a : b;
+            a = 0;
+        } else {            /* up to the end, then down again */
+            b = mask - b;
+            a = a < b ? a : b;
+            b = mask;
+        }
+    }
+    const u32 ca = (u32)(a * HOLE_CELLS) >> ln, cb = (u32)(b * HOLE_CELLS) >> ln;
+    return (((2u << cb) - 1) & ~((1u << ca) - 1)) | wrapped;
+}
+
+/* May the polygon show a texel that is not fully opaque? (By the cells its texels are in: yes when in
+ * doubt.) */
+static bool shows_hole(const GTex *e, const GxVertex *v, u32 n, u32 tex) {
+    s32 s0 = v[0].s, s1 = s0, t0 = v[0].t, t1 = t0;
+    for (u32 k = 1; k < n; k++) {
+        if (v[k].s < s0) s0 = v[k].s;
+        if (v[k].s > s1) s1 = v[k].s;
+        if (v[k].t < t0) t0 = v[k].t;
+        if (v[k].t > t1) t1 = v[k].t;
+    }
+    const u32 across = cells(s0, s1, 3 + ((tex >> 20) & 7), ((tex >> 16) & 1) | ((tex >> 17) & 2));
+    u32 down = cells(t0, t1, 3 + ((tex >> 23) & 7), ((tex >> 17) & 1) | ((tex >> 18) & 2));
+    for (const u16 *row = e->holes; down; down >>= 1, row++)
+        if ((down & 1) && (*row & across)) return true;
+    return false;
+}
+
 static GTex *texture(const GxList *l, u32 tex, u32 pal, u32 w, u32 h, bool flat) {
     u32 fmt = (tex >> 26) & 7;
     u32 key = tex & 0x3FF0FFFFu;   /* address, size, format, colour 0 */
@@ -211,9 +293,7 @@ static GTex *texture(const GxList *l, u32 tex, u32 pal, u32 w, u32 h, bool flat)
             if (!scratch) return NULL;
         }
         render3d_decode_texture(l, scratch, tex, pal, w, h);
-        u32 all = 0xFFFFFFFFu;
-        for (u32 i = 0; i < w * h; i++) all &= scratch[i];
-        slot->opaque = (all >> 24) == 31;
+        find_holes(slot, scratch, w, h);
         if (flat) double_texels(scratch, w, h);
         tex_store(&slot->tex, scratch, w * k, h * k, slot->tex.fmt == GPU_RGBA8);
         uploads++;
@@ -318,7 +398,7 @@ typedef struct {
 static Batch rec[2 * GX_LIST_POLYS + 1];
 static u32 nrec;
 static u32 frame_batches, frame_splits;   /* this frame's, for GpuPicture */
-static u64 frame_draw_ticks, frame_split_ticks;
+static u64 frame_draw_ticks;
 
 static void draw(const State *s, int pass, u32 first, u32 count) {
     apply(s, pass);
@@ -438,107 +518,72 @@ static inline void place(Vtx *o, float x, float y, float z, float w) {
 }
 
 /* The corners of the inside of a polygon with holes (render3d_inset), each as a mix of the polygon's
- * vertices: the same mix places it in the halfway picture. x, y: DS pixels; iw: 1 / w. False when
- * there is no inside. */
-static bool inset(const float *x, const float *y, const float *iw, int n, float mix[10][10]) {
-    float cx = 0, cy = 0, area2 = 0;
+ * vertex there and its two neighbours: the same mix places it in the halfway picture. An edge moves in
+ * by the larger of its two extents over its length (the row of its edge pixels); seen from a corner,
+ * that is this same extent, over the area the two edges there span, along the other edge: neither
+ * length nor normal to work out. x, y: DS pixels; iw: 1 / w. False when there is no inside. */
+typedef struct { float prev, own, next; } Corner;
+
+static bool inset(const float *x, const float *y, const float *iw, int n, Corner *out) {
+    float dx[10], dy[10], e[10], area2 = 0;
     for (int k = 0; k < n; k++) {
         const int j = k + 1 < n ? k + 1 : 0;
-        cx += x[k];
-        cy += y[k];
+        dx[k] = x[j] - x[k];
+        dy[k] = y[j] - y[k];
+        const float ax = fabsf(dx[k]), ay = fabsf(dy[k]);
+        e[k] = ax > ay ? ax : ay;
+        if (e[k] < 1e-3f) return false;
         area2 += x[k] * y[j] - x[j] * y[k];
     }
     if (area2 > -8.0f && area2 < 8.0f) return false;   /* (less than 4 pixels) */
-    const float in = 1.0f / (float)n;
-    cx *= in;
-    cy *= in;
-    float nx[10], ny[10], c[10];
-    for (int k = 0; k < n; k++) {
-        const int j = k + 1 < n ? k + 1 : 0;
-        const float dx = x[j] - x[k], dy = y[j] - y[k], len = sqrtf(dx * dx + dy * dy);
-        if (len < 1e-3f) return false;
-        const float il = 1.0f / len;
-        float ux = -dy * il, uy = dx * il;
-        if (ux * (cx - x[k]) + uy * (cy - y[k]) < 0) {   /* inwards */
-            ux = -ux;
-            uy = -uy;
-        }
-        const float ax = fabsf(ux), ay = fabsf(uy);
-        nx[k] = ux;
-        ny[k] = uy;
-        c[k] = ux * x[k] + uy * y[k] + (ax > ay ? ax : ay);
+    const float way = area2 > 0 ? 1.0f : -1.0f;
+    float shared = 0;
+    if (n == 3) {   /* (the same area at the three corners) */
+        if (e[0] + e[1] + e[2] > area2 * way) return false;   /* the inside folded over: none */
+        shared = way / area2;
     }
     for (int k = 0; k < n; k++) {
-        const int a = k ? k - 1 : n - 1;
-        const float det = nx[a] * ny[k] - ny[a] * nx[k];
-        if (det > -1e-3f && det < 1e-3f) return false;   /* (edges in a line) */
-        const float id = 1.0f / det, px = (c[a] * ny[k] - ny[a] * c[k]) * id, py = (nx[a] * c[k] - c[a] * nx[k]) * id;
-        for (int j = 0; j < n; j++)
-            if (nx[j] * px + ny[j] * py < c[j] - 1e-3f) return false;   /* the inside folded over: none */
-        /* the point along the edges, then along its row */
-        int la = 0, lb = 0, ra = 0, rb = 0, found = 0;
-        float lx = 0, lf = 0, rx = 0, rf = 0;
-        for (int i = 0; i < n; i++) {
-            int p = i, q = i + 1 < n ? i + 1 : 0;
-            if (y[p] > y[q]) {
-                const int t = p;
-                p = q;
-                q = t;
-            }
-            const float h = y[q] - y[p];
-            if (py < y[p] || py > y[q] || h < 1e-6f) continue;
-            const float f = (py - y[p]) / h, ex = x[p] + (x[q] - x[p]) * f;
-            if (!found || ex < lx) la = p, lb = q, lf = f, lx = ex;
-            if (!found || ex > rx) ra = p, rb = q, rf = f, rx = ex;
-            found++;
+        const int a = k ? k - 1 : n - 1, b = k + 1 < n ? k + 1 : 0;
+        float f = shared;
+        if (n > 3) {
+            const float span = (dx[a] * dy[k] - dy[a] * dx[k]) * way;
+            if (span < 1e-3f * e[a] * e[k]) return false;   /* (edges in a line) */
+            f = 1.0f / span;
         }
-        if (found < 2) return false;
-        const float w = rx - lx, f = w > 1e-6f ? (px - lx) / w : 0.0f;
-        float *m = mix[k];
-        for (int i = 0; i < n; i++) m[i] = 0;
-        m[la] += (1.0f - f) * (1.0f - lf);
-        m[lb] += (1.0f - f) * lf;
-        m[ra] += f * (1.0f - rf);
-        m[rb] += f * rf;
-        float sum = 0;   /* (on the screen the mix is of values over w) */
-        for (int i = 0; i < n; i++) sum += m[i] *= iw[i];
-        sum = 1.0f / sum;
-        for (int i = 0; i < n; i++) m[i] *= sum;
+        const float prev = e[k] * f, next = e[a] * f;
+        if (n > 3) {
+            const float px = x[k] - prev * dx[a] + next * dx[k], py = y[k] - prev * dy[a] + next * dy[k];
+            for (int j = b; j != a; j = j + 1 < n ? j + 1 : 0)   /* (the other edges) */
+                if ((dx[j] * (py - y[j]) - dy[j] * (px - x[j])) * way < e[j] * 0.999f) return false;   /* folded over */
+        }
+        /* (on the screen the mix is of values over w) */
+        const float ma = prev * iw[a], mk = (1.0f - prev - next) * iw[k], mb = next * iw[b], sum = ma + mk + mb;
+        if (sum <= 0) return false;
+        const float s = 1.0f / sum;
+        out[k] = (Corner){ma * s, mk * s, mb * s};
     }
     return true;
 }
 
-static void mix_position(Vtx *o, const Vtx *v, const float *m, int n) {
-    float x = 0, y = 0, z = 0, w = 0;
-    for (int i = 0; i < n; i++) {
-        if (m[i] == 0.0f) continue;
-        x += v[i].x * m[i];
-        y += v[i].y * m[i];
-        z += v[i].z * m[i];
-        w += v[i].w * m[i];
-    }
-    o->x = x;
-    o->y = y;
-    o->z = z;
-    o->w = w;
+static inline void mix_position(Vtx *o, const Vtx *a, const Vtx *v, const Vtx *b, const Corner *m) {
+    o->x = a->x * m->prev + v->x * m->own + b->x * m->next;
+    o->y = a->y * m->prev + v->y * m->own + b->y * m->next;
+    o->z = a->z * m->prev + v->z * m->own + b->z * m->next;
+    o->w = a->w * m->prev + v->w * m->own + b->w * m->next;
 }
 
-static void mix_colour(Vtx *o, const Vtx *v, const float *m, int n) {
-    float r = 0.5f, g = 0.5f, b = 0.5f, s = 0, t = 0;
-    for (int i = 0; i < n; i++) {
-        if (m[i] == 0.0f) continue;
-        r += (float)v[i].r * m[i];
-        g += (float)v[i].g * m[i];
-        b += (float)v[i].b * m[i];
-        s += v[i].u * m[i];
-        t += v[i].v * m[i];
-    }
-    o->r = r >= 255.0f ? 255 : r > 0 ? (u8)r : 0;
-    o->g = g >= 255.0f ? 255 : g > 0 ? (u8)g : 0;
-    o->b = b >= 255.0f ? 255 : b > 0 ? (u8)b : 0;
-    o->a = v[0].a;
-    o->u = s;
-    o->v = t;
+static inline u8 mix_u8(u32 a, u32 v, u32 b, const Corner *m) {
+    const s32 c = (s32)((float)a * m->prev + (float)v * m->own + (float)b * m->next + 0.5f);
+    return (u8)(c < 0 ? 0 : c > 255 ? 255 : c);
+}
+
+static inline void mix_colour(Vtx *o, const Vtx *a, const Vtx *v, const Vtx *b, const Corner *m) {
+    o->r = mix_u8(a->r, v->r, b->r, m);
+    o->g = mix_u8(a->g, v->g, b->g, m);
+    o->b = mix_u8(a->b, v->b, b->b, m);
+    o->a = v->a;
+    o->u = a->u * m->prev + v->u * m->own + b->u * m->next;
+    o->v = a->v * m->prev + v->v * m->own + b->v * m->next;
 }
 
 static inline void same_colour(Vtx *o, const Vtx *from) {
@@ -568,7 +613,8 @@ static inline u8 to8(u32 v6) { return (u8)(v6 << 2 | v6 >> 4); }   /* 0-63 to 0-
 /* How a polygon is drawn: mostly as the one before it. */
 typedef struct {
     u32 tex, pal, attr;
-    bool translucent, opaque_tex;
+    bool translucent;
+    const GTex *holed;     /* its texture, when it may leave holes among opaque pixels; else NULL */
     bool again;            /* holds for the next polygon that has the same four */
     float su, sv;          /* texture coordinates to the GPU's */
     State s;
@@ -597,7 +643,9 @@ static void look_of(const GxList *l, const GxPolygon *p) {
         if (t) {
             s->tex = &t->tex;
             s->wrap = GPU_TEXTURE_WRAP_S(wrap_mode(p->tex, 0)) | GPU_TEXTURE_WRAP_T(wrap_mode(p->tex, 1));
-            look.opaque_tex = t->opaque;
+            const bool none = !t->solid && p->translucent && mode != 1;
+            look.holed = t->opaque || none ? NULL : t;
+            if (none) s->pass = PASS_TRANS;
         }
     }
     look.su = 1.0f / (16.0f * (float)tw);
@@ -611,7 +659,8 @@ static void look_of(const GxList *l, const GxPolygon *p) {
     if (!s->tex) s->flat = 0;
     s->equal = (attr >> 14) & 1;
     if (p->translucent) {
-        s->pass = alpha == 31 && !s->flat ? PASS_BOTH : PASS_TRANS;
+        /* (a texture without one opaque texel, as the water's, has nothing to draw as opaque) */
+        s->pass = alpha == 31 && !s->flat && s->pass != PASS_TRANS ? PASS_BOTH : PASS_TRANS;
         s->depth_write = (attr >> 11) & 1;
     } else {
         s->pass = PASS_OPAQUE;
@@ -628,8 +677,9 @@ static void polygon(const GxList *l, const GxPolygon *p, const GxPoint *mid) {
      * (stencil without 0x80), which may not (render3d_inset) */
     /* (a texture whose format allows holes but that has none is drawn whole: same outlines) */
     const u32 n = p->count, base = nv;
-    const bool split = !look.opaque_tex && !s.flat && render3d_has_holes(l, p) && nv + 2u * n <= MAX_VERTS - 64 &&
-                       ni + nheld + 9u * n <= MAX_INDICES - 64;
+    /* (nor is one that only shows the whole part of its texture) */
+    const bool split = look.holed && !s.flat && render3d_has_holes(l, p) && shows_hole(look.holed, &l->v[p->first], n, p->tex) &&
+                       nv + 2u * n <= MAX_VERTS - 64 && ni + nheld + 9u * n <= MAX_INDICES - 64;
     set_view(p->viewport);
     const float su = look.su, sv = look.sv;
     const u8 va = (u8)a8(alpha);
@@ -672,8 +722,8 @@ static void polygon(const GxList *l, const GxPolygon *p, const GxPoint *mid) {
     nv += n;
     polys_drawn++;
     if (split) {
-        u64 t_split = svcGetSystemTick();
-        float x[10], y[10], iw[10], mix[10][10];
+        float x[10], y[10], iw[10];
+        Corner mix[10];
         for (u32 k = 0; k < n; k++) {
             iw[k] = 1.0f / (float)(v[k].w > 0 ? v[k].w : 1);
             x[k] = ((float)v[k].x * iw[k] + 1.0f) * view.hw + view.x1;
@@ -684,10 +734,11 @@ static void polygon(const GxList *l, const GxPolygon *p, const GxPoint *mid) {
             edge_splits++;
             frame_splits++;
             for (u32 k = 0; k < n; k++) {
-                mix_position(&o[n + k], o, mix[k], (int)n);
-                mix_colour(&o[n + k], o, mix[k], (int)n);
+                const u32 a = k ? k - 1 : n - 1, b = k + 1 < n ? k + 1 : 0;
+                mix_position(&o[n + k], &o[a], &o[k], &o[b], &mix[k]);
+                mix_colour(&o[n + k], &o[a], &o[k], &o[b], &mix[k]);
                 if (!mid) continue;
-                mix_position(&m[n + k], m, mix[k], (int)n);
+                mix_position(&m[n + k], &m[a], &m[k], &m[b], &mix[k]);
                 same_colour(&m[n + k], &o[n + k]);
             }
             nv += n;
@@ -708,7 +759,6 @@ static void polygon(const GxList *l, const GxPolygon *p, const GxPoint *mid) {
                     held[nheld++] = (u16)(base + n + k);
                     held[nheld++] = (u16)(base + n + k + 1);
                 }
-                frame_split_ticks += svcGetSystemTick() - t_split;
                 return;
             }
             /* every other polygon starts with its inside: consecutive ones share their batches */
@@ -727,7 +777,6 @@ static void polygon(const GxList *l, const GxPolygon *p, const GxPoint *mid) {
                 }
             }
         }
-        frame_split_ticks += svcGetSystemTick() - t_split;
         if (has_inside) return;
         /* (none: all edge) */
     }
@@ -979,8 +1028,8 @@ static bool init(void) {
     return true;
 }
 
-static u32 clear_depth24(const GxList *l) {
-    u32 d = l->clear_depth & 0x7FFF;
+static u32 clear_depth24(u32 clear_depth) {
+    u32 d = clear_depth & 0x7FFF;
     return d * 0x200 + ((d + 1) / 0x8000) * 0x1FF;
 }
 
@@ -1020,7 +1069,7 @@ bool pica3d_draw(const GxList *l, bool depth, GpuPicture *out) {
     x_off = wide ? (float)((WIDE_W - HIRES_W) * 256 / HIRES_W / 2) * x_scale - 1.0f : -1.0f;
     frames_wide += wide;
     frame_batches = frame_splits = 0;
-    frame_draw_ticks = frame_split_ticks = 0;
+    frame_draw_ticks = 0;
     tex_trim();
     scene_polygons(l, NULL);
 
@@ -1028,7 +1077,7 @@ bool pica3d_draw(const GxList *l, bool depth, GpuPicture *out) {
     u32 cc = l->clear_color;
     u32 clear = c8((cc & 31) * 2 + 1) << 24 | c8(((cc >> 5) & 31) * 2 + 1) << 16 | c8(((cc >> 10) & 31) * 2 + 1) << 8 |
                 a8((cc >> 16) & 31);
-    u32 cz = clear_depth24(l);
+    u32 cz = clear_depth24(l->clear_depth);
     u32 cs = ((cc >> 24) & 0x3F) | ((cc & 0x8000) ? 0x40 : 0);
     C3D_RenderTargetClear(target, C3D_CLEAR_ALL, clear, stencil_low ? cz << 8 | cs : cs << 24 | cz);
     C3D_FrameDrawOn(target);
@@ -1046,7 +1095,6 @@ bool pica3d_draw(const GxList *l, bool depth, GpuPicture *out) {
     out->batches = frame_batches;
     out->splits = frame_splits;
     out->draw_ticks = frame_draw_ticks;
-    out->split_ticks = frame_split_ticks;
     return true;
 }
 
@@ -1209,9 +1257,15 @@ static u32 lerp_rgb(u32 a, u32 b, u32 f) {   /* DS colours (15 bits); f: 0-128; 
     return out << 8 | 0xFF;
 }
 
+/* What a scene takes from its list besides the polygons. */
+typedef struct {
+    u32 clear_color, clear_depth, disp3dcnt, fog_color, edge_color;
+    bool wide;
+} SceneInfo;
+
 /* The outlines (DISP3DCNT bit 5): each pixel's stencil is compared with its right and lower
  * neighbours', read as the red of ids_tex. */
-static void outlines(const GxList *l, int w, bool fogged_too) {
+static void outlines(const SceneInfo *l, int w, bool fogged_too) {
     static C3D_TexEnv e[5];
     static bool ready;
     if (!ready) {
@@ -1263,7 +1317,7 @@ static void outlines(const GxList *l, int w, bool fogged_too) {
         }
         const GPU_WRITEMASK rgb = (GPU_WRITEMASK)(GPU_WRITE_RED | GPU_WRITE_GREEN | GPU_WRITE_BLUE);
         C3D_DepthTest(step != 0, GPU_LEQUAL, rgb);
-        draw_quad(quad_at(-1.0f, y0, x1, 1.0f, -(float)z / 1024.0f, uv, lerp_rgb(l->edge_color[0], l->fog_color & 0x7FFF, mid[step])));
+        draw_quad(quad_at(-1.0f, y0, x1, 1.0f, -(float)z / 1024.0f, uv, lerp_rgb(l->edge_color, l->fog_color, mid[step])));
         done++;
     }
     (void)done;
@@ -1292,19 +1346,19 @@ static u64 gpu_wait(void) {
     return svcGetSystemTick() - t0;
 }
 
-/* One picture of the list made ready, into a scene. */
-static void send_scene(const GxList *l, int scene, const Vtx *v) {
+/* One picture of the list made ready, into a scene, as a GPU frame of its own (gpu_wait() before). */
+static void send_scene(const SceneInfo *l, int scene, const Vtx *v) {
     frame_batches = 0;
     direct_scenes++;
     direct_wide += l->wide;
-    u32 cc = l->clear_color, cz = clear_depth24(l);
-    u32 clear = (lerp_rgb(cc & 0x7FFF, l->fog_color & 0x7FFF, fog_on && (cc & 0x8000) ? density[cz >> 14] : 0) & ~0xFFu) | a8((cc >> 16) & 31);
+    u32 cc = l->clear_color, cz = clear_depth24(l->clear_depth);
+    u32 clear = (lerp_rgb(cc & 0x7FFF, l->fog_color, fog_on && (cc & 0x8000) ? density[cz >> 14] : 0) & ~0xFFu) | a8((cc >> 16) & 31);
     C3D_FrameBufClear(&scene_fb[scene], C3D_CLEAR_ALL, clear, (u32)outline_ref((cc >> 24) & 0x3F) << 24 | cz);
     C3D_SetFrameBuf(&scene_fb[scene]);
     C3D_SetViewport(0, 0, (u32)W, HIRES_H);
     plain_state();
     if (fog_on) {
-        u32 f = lerp_rgb(l->fog_color & 0x7FFF, 0, 0);
+        u32 f = lerp_rgb(l->fog_color, 0, 0);
         C3D_FogColor(f >> 24 | ((f >> 16) & 0xFF) << 8 | ((f >> 8) & 0xFF) << 16);
         C3D_FogLutBind(&fog_lut);
     }
@@ -1315,19 +1369,49 @@ static void send_scene(const GxList *l, int scene, const Vtx *v) {
         C3D_SetViewport(0, 0, (u32)W, HIRES_H);
         outlines(l, W, fog_on);
     }
+    send_quads();
+    const float usage = C3D_GetCmdBufUsage();
+    if (usage > cmdbuf_peak) cmdbuf_peak = usage;
+    C3D_FrameEnd(GX_CMDLIST_FLUSH);
+    in_frame = false;
+    gpu_kind = 0;
+    scenes_sent = true;
 }
 
-/* The pictures of one list: its own into `scene`, and with `mid` the halfway one into `mid_scene`. The
- * polygons are gone through once, for both, and the GPU is taken only to hand them over: meanwhile
+/* A list's own picture when it has a halfway one, which goes on the screens first: it is sent once these
+ * were put together (pica3d_compose). Sent with it, it held them back by its own drawing, and in a heavy
+ * place the picture missed its refresh. (Under gpu_lock; `on` last when it ends: see vertices_free.) */
+static struct {
+    volatile bool on;
+    int scene, mid_scene;
+    SceneInfo info;
+} later;
+
+static void send_later(void) {
+    send_scene(&later.info, later.scene, vbuf);
+    later.on = false;
+}
+
+/* Until the GPU is done with the last list: its vertices and textures are its own. (Nearly always over:
+ * the screens were put together from its pictures.) */
+static void vertices_free(void) {
+    if (!later.on && !scenes_sent) return;
+    LightLock_Lock(&gpu_lock);
+    g_core2_3d = C2_3D_GPU;
+    gpu_wait();
+    if (later.on) {   /* (its halfway picture was not shown) */
+        send_later();
+        gpu_wait();
+    }
+    LightLock_Unlock(&gpu_lock);
+}
+
+/* The pictures of one list: its own into `scene`, and with `mid` the halfway one into `mid_scene`, sent
+ * first. The polygons are gone through once, for both, and the GPU is taken only to hand them over: meanwhile
  * the 2D's thread can put together the screens of the frame before (kept waiting, its second picture
  * missed its refresh when a list took long). */
 bool pica3d_draw_scenes(const GxList *l, int scene, const GxPoint *mid, int mid_scene, GpuPicture *out) {
-    if (scenes_sent) {   /* (nearly always over: the screens were put together from them) */
-        LightLock_Lock(&gpu_lock);
-        g_core2_3d = C2_3D_GPU;
-        gpu_wait();
-        LightLock_Unlock(&gpu_lock);
-    }
+    vertices_free();
     g_core2_3d = C2_3D_POLYGONS;
     u64 t0 = svcGetSystemTick();
     frames++;
@@ -1336,7 +1420,7 @@ bool pica3d_draw_scenes(const GxList *l, int scene, const GxPoint *mid, int mid_
     x_scale = l->wide ? 2.0f / (float)(WIDE_W * 256 / HIRES_W) : 1.0f / 128.0f;
     x_off = l->wide ? (float)((WIDE_W - HIRES_W) * 256 / HIRES_W / 2) * x_scale - 1.0f : -1.0f;
     frame_batches = frame_splits = 0;
-    frame_draw_ticks = frame_split_ticks = 0;
+    frame_draw_ticks = 0;
     tex_trim();
 
     /* the fog: the DS's table as the GPU's 128 steps by depth */
@@ -1374,21 +1458,16 @@ bool pica3d_draw_scenes(const GxList *l, int scene, const GxPoint *mid, int mid_
     const u64 t2 = svcGetSystemTick(), wait = t2 - t1;
     step = "scene : envoi";
     g_core2_3d = C2_3D_POLYGONS;
+    const SceneInfo info = {l->clear_color, l->clear_depth, l->disp3dcnt, l->fog_color & 0x7FFF, l->edge_color[0], l->wide};
     if (mid) {
-        send_scene(l, mid_scene, vbuf + MAX_VERTS);
-        send_quads();
-        /* (the clearing of the second one, queued at once, must come after the drawing of the first) */
-        C3D_FrameSplit(GX_CMDLIST_FLUSH);
+        send_scene(&info, mid_scene, vbuf + MAX_VERTS);
+        later.scene = scene;
+        later.mid_scene = mid_scene;
+        later.info = info;
+        later.on = true;
+    } else {
+        send_scene(&info, scene, vbuf);
     }
-    send_scene(l, scene, vbuf);
-    send_quads();
-    direct_frame = false;
-    float usage = C3D_GetCmdBufUsage();
-    if (usage > cmdbuf_peak) cmdbuf_peak = usage;
-    C3D_FrameEnd(GX_CMDLIST_FLUSH);
-    in_frame = false;
-    gpu_kind = 0;
-    scenes_sent = true;
     step = "scene : fin";
     LightLock_Unlock(&gpu_lock);
     wait_ticks += wait;
@@ -1400,7 +1479,6 @@ bool pica3d_draw_scenes(const GxList *l, int scene, const GxPoint *mid, int mid_
     out->batches = frame_batches;
     out->splits = frame_splits;
     out->draw_ticks = frame_draw_ticks;
-    out->split_ticks = frame_split_ticks;
     return true;
 }
 
@@ -1450,6 +1528,11 @@ void pica3d_compose(int scene, bool see_under, bool wide, int top_engine, unsign
     step = "composition : textures";
     if (scene >= MID_SCENE && render3d_mid_scene() != scene) scene = render3d_scene(&see_under, &wide);   /* (drawn over) */
     if (scene < 0 || !o->sees_3d) scene = -1;
+    const int shown = scene;
+    if (later.on && shown == later.scene) {   /* (without its halfway picture) */
+        send_later();
+        waited += gpu_wait();
+    }
     see_under = see_under && scene >= 0;
     const bool over = o->over_first < o->over_end;
     const int first = o->over_first, end = o->over_end;
@@ -1537,6 +1620,7 @@ void pica3d_compose(int scene, bool see_under, bool wide, int top_engine, unsign
     waited += gpu_wait();
     compose_wait += waited;
     composed++;
+    if (later.on && shown == later.mid_scene) send_later();
     if (screens & 1) GSPGPU_InvalidateDataCache(top_out, 400 * 240 * 2);
     if (screens & 2) GSPGPU_InvalidateDataCache(bottom_out, 320 * 240 * 2);
     LightLock_Unlock(&gpu_lock);
